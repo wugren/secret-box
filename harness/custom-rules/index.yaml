@@ -1,0 +1,9 @@
+schema_version: 1
+rules:
+  - id: task-document-language
+    file: harness/custom-rules/task-document-language.md
+    activation: always
+    tiers: [standard, high-risk]
+    stages: [general, proposal, design, implementation, testing, acceptance]
+    triggers: []
+    path_patterns: []

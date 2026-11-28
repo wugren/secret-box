@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "stage": "proposal",
+  "version": "v0.1.0",
+  "module": "app",
+  "submodule": "001-example-task",
+  "target_module": "app",
+  "baseline_manifest": null,
+  "change_ids": []
+}

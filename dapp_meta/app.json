@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "did": "did:bns:secret-box.wugren100",
+  "name": "secret-box",
+  "version": "0.1.1",
+  "owner": "did:bns:wugren100",
+  "author": "did:bns:wugren100",
+  "show_name": "Secret Box",
+  "presentation": {
+    "title": {
+      "en": "Secret Box",
+      "zh": "密匣",
+      "zh-CN": "密匣",
+      "zh-TW": "密匣"
+    },
+    "summary": {},
+    "description": {},
+    "icons": {},
+    "links": {},
+    "license": ""
+  },
+  "categories": [
+    "web"
+  ],
+  "permissions": [],
+  "selector_type": "static",
+  "service_config_tips": {
+    "storage_quota_mib": 64,
+    "buckets": {
+      "secret_box": {
+        "kind": "data",
+        "data_policy": "app_data",
+        "versioning": true,
+        "quota_mib": 32,
+        "max_objects": 4096
+      }
+    }
+  }
+}
