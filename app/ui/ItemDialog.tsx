@@ -10,7 +10,7 @@ import type {
   ItemSummary,
   ItemType,
   PasswordSecret,
-} from '../vault/types';
+} from '../../shared/vault/types';
 import {
   badgeFor,
   gradientFor,

@@ -59,7 +59,9 @@ Every subagent starts without parent history (`spawn_agent` uses `fork_turns: "n
 ## Project Map
 | Area | Purpose |
 |------|---------|
-| `src/` | React UI and BuckyOS browser-SDK identity client (`buckyos-client.ts`, `App.tsx`) |
+| `app/` | Web App entry, React UI, BuckyOS browser identity, and vault management workflows |
+| `shared/vault/` | Vault models, validation, cryptography, storage, sessions, and shared helpers |
+| `extension/` | Unpacked Manifest V3 scaffold with independent browser entry points |
 | `dapp_meta/` | PIKG AppDoc (`app.json`) and packaging config (`pikg.json`) |
 | `web/dist/` | Vite build output hosted by the Zone gateway (generated) |
 | `dapp_dist/` | PIKG packaging output and `.pikg` artifact (generated) |

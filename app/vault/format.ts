@@ -1,4 +1,6 @@
-import type { ContentBlock, ItemSummary } from './types';
+import type { ContentBlock, ItemSummary } from '../../shared/vault/types';
+import { matchesQuery } from '../../shared/vault/item-search';
+import { passwordStrengthScore } from '../../shared/vault/password-strength';
 import { translate } from '../i18n/catalog';
 import type { Locale } from '../i18n/catalog';
 
@@ -55,28 +57,9 @@ export function formatBytes(bytes: number, locale: Locale): string {
 }
 
 export function passwordStrength(password: string): { score: number; label: '很强' | '强' | '中等' | '弱' } {
-  let score = 0;
-  if (password.length >= 8) score += 18;
-  if (password.length >= 12) score += 18;
-  if (password.length >= 16) score += 14;
-  if (/[a-z]/.test(password)) score += 10;
-  if (/[A-Z]/.test(password)) score += 12;
-  if (/[0-9]/.test(password)) score += 12;
-  if (/[^A-Za-z0-9]/.test(password)) score += 16;
-  if (new Set(password).size >= Math.min(10, password.length)) score += 8;
-  const normalized = Math.max(0, Math.min(100, score));
+  const normalized = passwordStrengthScore(password);
   const label = normalized >= 85 ? '很强' : normalized >= 65 ? '强' : normalized >= 40 ? '中等' : '弱';
   return { score: normalized, label };
-}
-
-export function matchesQuery(summary: ItemSummary, query: string): boolean {
-  const value = query.trim().toLowerCase();
-  if (!value) {
-    return true;
-  }
-  return [summary.name, summary.account, summary.tag].some((field) =>
-    field.toLowerCase().includes(value),
-  );
 }
 
 export function filterItems(

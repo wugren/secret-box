@@ -5,7 +5,7 @@ import type { Identity } from '../buckyos-client';
 import { errorText, LocalizedError, message } from '../i18n/catalog';
 import type { LocalizedText, MessageKey } from '../i18n/catalog';
 import type { VaultSession } from '../vault/session';
-import { VaultError } from '../vault/errors';
+import { VaultError } from '../../shared/vault/errors';
 import type {
   ArticleInput,
   ArticleSecret,
@@ -16,7 +16,7 @@ import type {
   ItemSummary,
   ItemType,
   LoadIssue,
-} from '../vault/types';
+} from '../../shared/vault/types';
 import {
   filterItems,
   type NavKey,

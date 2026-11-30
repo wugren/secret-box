@@ -5,16 +5,17 @@
 - Current/Active Task: `001-password-vault`
 
 ## Responsibility
-The static Web App provides the React UI, BuckyOS identity integration, client-side vault cryptography, per-record history and recycle bin, ZIP backup and restore, standalone item recovery, and master-password changes.
+`app/` provides the static React UI, BuckyOS browser identity, per-record history and recycle bin, ZIP backup and restore, standalone item recovery, and master-password changes. `shared/vault/` provides the vault models, validation, cryptography, storage, sessions, error classification, bucket addressing, search, and password strength. `extension/` contains the unpacked Manifest V3 scaffold for the browser client.
 
 ## Inputs
-- BuckyOS browser SDK identity (`account` / `external` / `anonymous`, `restricted`) via `src/buckyos-client.ts`.
+- BuckyOS browser SDK identity (`account` / `external` / `anonymous`, `restricted`) via `app/buckyos-client.ts`.
 - Signed-in Zone `account` user id for the `secret_box` user bucket.
 - User master password, item edits, backup files, and explicit overwrite/change confirmations.
 - Vite environment and `base: './'` asset resolution.
 
 ## Outputs
 - Built static assets in `web/dist/` (consumed by the `packaging` module).
+- An unpacked extension scaffold loaded directly from `extension/` with an empty permission set.
 - Encrypted bucket objects:
   - `current.json` points to the active generation. Its Bucket binding version supplies the precondition for concurrent writes and generation changes.
   - `generations/<id>/keyring.json` contains the generation identity, salt, ordered KDF parameters, X25519 public key, and its SHA-256 fingerprint.
@@ -26,6 +27,7 @@ The static Web App provides the React UI, BuckyOS identity integration, client-s
 
 ## Dependencies
 - Internal: `packaging` module consumes the build output.
+- The Web App imports `shared/vault/` and supplies its authorized bucket client. The shared layer has no imports into either client. The extension scaffold has its own manifest and entry points.
 - External dependencies include the `buckyos` SDK, React, Vite, TypeScript, Web Crypto, `@noble/hashes` for Argon2id, and `@hpke/core` with `@hpke/dhkem-x25519` for record-key wrapping.
 
 ## Contracts
@@ -38,10 +40,10 @@ The static Web App provides the React UI, BuckyOS identity integration, client-s
 - ZIP restore verifies the archive and backup password, re-encrypts each version with a generation derived from the target master password, and publishes the verified generation with a pointer precondition. Only then does it clean up the former generation.
 - Master-password change verifies the current password, uses a fresh salt and key pair, and re-encrypts all accessible records and versions. It verifies them before the conditional pointer switch.
 - No plaintext or master-password material is written to localStorage, IndexedDB, cookies, URLs, or logs.
-- No automated tests are maintained; verification is typecheck/build, `pikg doctor`, and independent static acceptance.
+- Browser launch regression tests cover setup and unlock entry points, storage failure, and identity isolation.
 
 ## Scope Paths
-`src/**`, `index.html`, `vite.config.ts`, `tsconfig.json`
+`app/**`, `shared/**`, `extension/**`, `vite.config.ts`, `tsconfig.json`
 
 ## Verification
-`python harness/scripts/test-run.py app all` → `tsc --noEmit` and `npm run build` (build correctness only; no runtime tests).
+`python harness/scripts/test-run.py app all` runs type checking and the Web App build. The browser launch and package fixtures live in `tests/dv/secret-box/`.

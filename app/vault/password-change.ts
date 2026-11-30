@@ -1,8 +1,8 @@
-import { openItemRecord } from './backup';
-import { assertGeneration, canonicalJson, sealRecord } from './crypto';
-import { VaultError } from './errors';
-import { itemIdFromBinding, VaultStorage } from './storage';
-import type { ItemContainer, Keyring, StagedGeneration } from './types';
+import { openItemRecord } from '../../shared/vault/items';
+import { assertGeneration, canonicalJson, sealRecord } from '../../shared/vault/crypto';
+import { VaultError } from '../../shared/vault/errors';
+import { itemIdFromBinding, VaultStorage } from '../../shared/vault/storage';
+import type { ItemContainer, Keyring, StagedGeneration } from '../../shared/vault/types';
 
 interface ItemVersions {
   id: string;

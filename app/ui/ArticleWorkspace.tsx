@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import type { LocalizedText } from '../i18n/catalog';
 import { useLocale } from '../i18n/LocaleProvider';
 import { relativeTime } from '../vault/format';
-import type { ArticleInput, ArticleSecret, ItemSummary } from '../vault/types';
+import type { ArticleInput, ArticleSecret, ItemSummary } from '../../shared/vault/types';
 import { ArticleBody } from './ArticleBody';
 import { ArticleEditor } from './ArticleEditor';
 import { articleMarkdown, hasArticleContent } from './article-markdown';

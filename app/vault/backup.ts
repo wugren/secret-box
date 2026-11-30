@@ -2,23 +2,16 @@ import type { FileEntry } from '@zip.js/zip.js';
 import {
   assertGeneration,
   canonicalJson,
-  openRecordSection,
   parseKeyring,
   parseRecord,
   sha256Hex,
   unlockRecipient,
-} from './crypto';
-import { VaultError } from './errors';
-import { itemIdFromBinding, VaultStorage } from './storage';
-import type {
-  BackupData,
-  BackupItem,
-  ContentBlock,
-  ItemContainer,
-  ItemSecret,
-  ItemSummary,
-  Keyring,
-} from './types';
+} from '../../shared/vault/crypto';
+import { VaultError } from '../../shared/vault/errors';
+import { openItemRecord } from '../../shared/vault/items';
+import { itemIdFromBinding, VaultStorage } from '../../shared/vault/storage';
+import type { ItemContainer, ItemSecret, ItemSummary, Keyring } from '../../shared/vault/types';
+import type { BackupData, BackupItem } from './types';
 
 function assertObject(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -57,75 +50,6 @@ function assertBackupTimestamp(value: unknown, label: string): string {
     throw new VaultError('invalid_backup', `${label} 时间戳不正确`);
   }
   return timestamp;
-}
-
-function validateBlocks(value: unknown): ContentBlock[] {
-  if (!Array.isArray(value)) {
-    throw new VaultError('invalid_envelope', '文章正文结构不正确');
-  }
-  return value.map((raw, index) => {
-    const block = assertObject(raw, `文章块 ${index}`);
-    if (block.type === 'list') {
-      if (!Array.isArray(block.items) || !block.items.every((item) => typeof item === 'string')) {
-        throw new VaultError('invalid_envelope', '文章列表块结构不正确');
-      }
-      return { type: 'list', items: block.items as string[] };
-    }
-    if (['heading', 'paragraph', 'quote', 'code'].includes(String(block.type)) && typeof block.text === 'string') {
-      return { type: block.type as 'heading' | 'paragraph' | 'quote' | 'code', text: block.text };
-    }
-    throw new VaultError('invalid_envelope', '文章块类型不正确');
-  });
-}
-
-export function validateSummary(value: unknown, expectedId?: string): ItemSummary {
-  const row = assertObject(value, '摘要');
-  if (row.schema !== 1) {
-    throw new VaultError('invalid_envelope', '摘要版本不受支持');
-  }
-  const summary: ItemSummary = {
-    schema: 1,
-    id: assertString(row.id, '摘要 id'),
-    type: row.type === 'password' || row.type === 'article' ? row.type : (() => {
-      throw new VaultError('invalid_envelope', '摘要类型不正确');
-    })(),
-    name: assertString(row.name, '摘要名称'),
-    account: typeof row.account === 'string' ? row.account : '',
-    tag: typeof row.tag === 'string' ? row.tag : '未分类',
-    favorite: typeof row.favorite === 'boolean' ? row.favorite : false,
-    deleted: typeof row.deleted === 'boolean' ? row.deleted : false,
-    created_at: assertString(row.created_at, '摘要 created_at'),
-    updated_at: assertString(row.updated_at, '摘要 updated_at'),
-  };
-  if (expectedId && summary.id !== expectedId) {
-    throw new VaultError('invalid_envelope', '摘要 id 与对象不匹配');
-  }
-  return summary;
-}
-
-export function validateSecret(value: unknown, type: ItemSummary['type']): ItemSecret {
-  const row = assertObject(value, '秘密段');
-  if (row.schema !== 1 || row.type !== type) {
-    throw new VaultError('invalid_envelope', '秘密段类型不正确');
-  }
-  if (type === 'password') {
-    return {
-      schema: 1,
-      type: 'password',
-      password: assertString(row.password, '密码'),
-      url: typeof row.url === 'string' ? row.url : '',
-      note: typeof row.note === 'string' ? row.note : '',
-    };
-  }
-  if (!Array.isArray(row.blocks) || (row.markdown !== undefined && typeof row.markdown !== 'string')) {
-    throw new VaultError('invalid_envelope', '文章正文结构不正确');
-  }
-  return {
-    schema: 1,
-    type: 'article',
-    blocks: validateBlocks(row.blocks),
-    ...(row.markdown === undefined ? {} : { markdown: row.markdown }),
-  };
 }
 
 export async function buildBackup(
@@ -319,15 +243,6 @@ export async function unlockBackup(backup: BackupData, password: string): Promis
   } catch (error) {
     throw new VaultError('backup_password_failed', '备份主密码错误或备份内容损坏', error);
   }
-}
-
-export async function openItemRecord(container: ItemContainer, recipient: CryptoKey): Promise<{ summary: ItemSummary; secret: ItemSecret }> {
-  const summary = validateSummary(await openRecordSection(container, recipient, 'summary'), container.item_id);
-  if (summary.updated_at !== container.updated_at) {
-    throw new VaultError('invalid_envelope', '条目摘要时间与记录头不一致');
-  }
-  const secret = validateSecret(await openRecordSection(container, recipient, 'secret'), summary.type);
-  return { summary, secret };
 }
 
 export async function recoverItemRecord(json: string, password: string): Promise<{ summary: ItemSummary; secret: ItemSecret }> {

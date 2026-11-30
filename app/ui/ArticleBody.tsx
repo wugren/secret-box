@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import { DOMSerializer } from 'prosemirror-model';
-import type { ArticleSecret } from '../vault/types';
+import type { ArticleSecret } from '../../shared/vault/types';
 import { articleParser, articleSchema } from './article-markdown';
 
 const serializer = DOMSerializer.fromSchema(articleSchema);

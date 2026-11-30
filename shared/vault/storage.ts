@@ -1,7 +1,12 @@
 import { isNotFoundError, storageError, VaultError } from './errors';
 import { newUuid, parseKeyring, parseRecord } from './crypto';
 import type { ItemContainer, Keyring, Pointer, StagedGeneration, StoredObject, StoredPointer } from './types';
-import type { VaultBucketClient } from '../buckyos-client';
+import type { buckyos } from 'buckyos';
+
+type VaultBucketClient = Pick<
+  ReturnType<typeof buckyos.getBucketClient>,
+  'batch' | 'delete' | 'fetchObject' | 'head' | 'listObjects' | 'listVersions' | 'putBytes'
+>;
 
 type BucketBinding = Awaited<ReturnType<VaultBucketClient['listObjects']>>['items'][number];
 type BucketPutResult = Awaited<ReturnType<VaultBucketClient['putBytes']>>;

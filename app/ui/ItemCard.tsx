@@ -1,6 +1,6 @@
 import { useLocale } from '../i18n/LocaleProvider';
 import type { MouseEvent } from 'react';
-import type { ItemSummary } from '../vault/types';
+import type { ItemSummary } from '../../shared/vault/types';
 import { badgeFor, gradientFor, relativeTime } from '../vault/format';
 import { Icon } from './Icons';
 

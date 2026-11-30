@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { Identity } from './buckyos-client';
-import { getVaultBucketClient, loadIdentity, signIn, vaultBucketId } from './buckyos-client';
+import { getVaultBucketClient, loadIdentity, signIn } from './buckyos-client';
 import { LocaleProvider } from './i18n/LocaleProvider';
 import { errorText, LocalizedError } from './i18n/catalog';
 import type { LocalizedText } from './i18n/catalog';
 import { VaultSession } from './vault/session';
-import { VaultStorage } from './vault/storage';
-import type { StoredPointer } from './vault/types';
+import { vaultBucketId } from '../shared/vault/identity';
+import { VaultStorage } from '../shared/vault/storage';
+import type { StoredPointer } from '../shared/vault/types';
 import { ItemRecoveryDialog } from './ui/BackupDialog';
 import { LockScreen } from './ui/LockScreen';
 import { VaultShell } from './ui/VaultShell';

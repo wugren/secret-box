@@ -1,5 +1,5 @@
 import { useLocale } from '../i18n/LocaleProvider';
-import type { HistoryEntry, HistoryVersionView } from '../vault/types';
+import type { HistoryEntry, HistoryVersionView } from '../../shared/vault/types';
 import { formatBytes, formatDateTime } from '../vault/format';
 import { Modal } from './Modal';
 import { Icon } from './Icons';

@@ -1,7 +1,7 @@
 import { defaultMarkdownParser, defaultMarkdownSerializer, MarkdownParser, MarkdownSerializer } from 'prosemirror-markdown';
 import { Schema } from 'prosemirror-model';
 import type { Node as MarkdownNode } from 'prosemirror-model';
-import type { ArticleSecret, ContentBlock } from '../vault/types';
+import type { ArticleSecret, ContentBlock } from '../../shared/vault/types';
 
 export function safeArticleUrl(value: string): string | null {
   try {

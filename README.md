@@ -24,12 +24,15 @@
 dapp_meta/          PIKG 元数据（纳入版本控制）
   app.json          AppDoc：DID、owner、secret_box 桶、配额、版本
   pikg.json         打包配置：子包 web 指向 ../web/dist
-src/
+app/
+  index.html        网页 App 入口
   buckyos-client.ts SDK 初始化、身份读取、登录、桶客户端辅助
-  vault/            加密、存储适配、会话、备份、改密、模型
+  vault/            网页建库、备份、恢复和改密编排
   ui/               锁定页、保险箱、卡片、弹层、Toast
   App.tsx           身份与保险箱状态编排
   styles.css        浅色主题与响应式样式
+shared/vault/       共用模型、校验、加密、存储、会话和桶寻址
+extension/          可解包加载的 Manifest V3 扩展骨架
 web/dist/           Vite 构建输出（网关托管的内容）
 dapp_dist/          PIKG 打包输出（可重新生成）
 ```
@@ -60,6 +63,8 @@ npm run dev          # http://localhost:5173
 ```
 
 本地不在 Zone 内时 SDK 以匿名身份运行，页面只显示登录提示；创建/解锁需要安装到 Zone 并由网关托管。
+
+`app/`、`shared/` 和 `extension/` 共用仓库根目录的 npm 依赖。网页构建从 `app/index.html` 开始，浏览器扩展骨架从 `extension/manifest.json` 加载。扩展骨架的本地加载步骤见 [extension/README.md](extension/README.md)。
 
 ## 构建与打包
 

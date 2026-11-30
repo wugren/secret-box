@@ -1,12 +1,8 @@
-import { buckyos, bucket, namelib } from 'buckyos';
+import { buckyos } from 'buckyos';
 import { AppFrameClient, embedderOrigin, originInZone } from 'buckyos/app-frame';
-import appMeta from '../dapp_meta/app.json';
-
-export const APP_ID = namelib.DID.fromStr(appMeta.did).toRawHostName();
-export const VAULT_BUCKET = 'secret_box';
+import { APP_ID } from '../shared/vault/identity';
 
 export type Identity = Awaited<ReturnType<typeof buckyos.getCurrentIdentity>>;
-export type VaultBucketClient = ReturnType<typeof buckyos.getBucketClient>;
 
 let initPromise: Promise<void> | null = null;
 
@@ -29,11 +25,7 @@ export async function signIn(): Promise<Identity> {
   return buckyos.getCurrentIdentity();
 }
 
-export function vaultBucketId(userId: string): string {
-  return bucket.userBucketId(APP_ID, userId, VAULT_BUCKET);
-}
-
-export function getVaultBucketClient(): VaultBucketClient {
+export function getVaultBucketClient() {
   return buckyos.getBucketClient();
 }
 

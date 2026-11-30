@@ -1,5 +1,5 @@
-import { VaultError } from '../vault/errors';
-import type { VaultErrorCode } from '../vault/errors';
+import { VaultError } from '../../shared/vault/errors';
+import type { VaultErrorCode } from '../../shared/vault/errors';
 import { dialogMessages } from './messages-dialogs';
 import { itemMessages } from './messages-items';
 import { shellMessages } from './messages-shell';
