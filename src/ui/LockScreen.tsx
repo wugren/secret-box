@@ -15,9 +15,10 @@ interface LockScreenProps {
   onSignIn: () => void;
   onUnlock: (password: string) => Promise<void>;
   onCreate: (password: string) => Promise<void>;
+  onRecover: () => void;
 }
 
-export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, onCreate }: LockScreenProps) {
+export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, onCreate, onRecover }: LockScreenProps) {
   const { t } = useLocale();
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -185,7 +186,7 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
 
           <div className="lock-foot">
             <span>{isAccount ? identity.show_name || identity.did : 'BuckyOS Secret Box'}</span>
-            <span>{t('Zone 账户专用')}</span>
+            <button className="btn ghost" type="button" onClick={onRecover}>{t('恢复单条记录')}</button>
           </div>
         </div>
       </div>

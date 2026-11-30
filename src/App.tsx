@@ -6,7 +6,8 @@ import { errorText, LocalizedError } from './i18n/catalog';
 import type { LocalizedText } from './i18n/catalog';
 import { VaultSession } from './vault/session';
 import { VaultStorage } from './vault/storage';
-import type { Pointer, StoredObject } from './vault/types';
+import type { StoredPointer } from './vault/types';
+import { ItemRecoveryDialog } from './ui/BackupDialog';
 import { LockScreen } from './ui/LockScreen';
 import { VaultShell } from './ui/VaultShell';
 import { Sprite } from './ui/Icons';
@@ -16,7 +17,7 @@ type Mode = 'checking' | 'setup' | 'unlock';
 
 interface VaultState {
   storage: VaultStorage;
-  pointer: StoredObject<Pointer> | null;
+  pointer: StoredPointer | null;
 }
 
 export default function App() {
@@ -26,6 +27,7 @@ export default function App() {
   const [session, setSession] = useState<VaultSession | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<LocalizedText | null>(null);
+  const [recoveringItem, setRecoveringItem] = useState(false);
 
   const initForIdentity = useCallback(async (next: Identity) => {
     setVault(null);
@@ -146,8 +148,10 @@ export default function App() {
           onSignIn={() => void handleSignIn()}
           onUnlock={handleUnlock}
           onCreate={handleCreate}
+          onRecover={() => setRecoveringItem(true)}
         />
       )}
+      {recoveringItem && <ItemRecoveryDialog onClose={() => setRecoveringItem(false)} />}
     </LocaleProvider>
   );
 }

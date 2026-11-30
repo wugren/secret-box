@@ -1,5 +1,27 @@
 // Translation order: zh-TW, en, ja, ko, fr, de, es, ru, ar.
 export const dialogMessages = {
+  '恢复单条记录': [
+    '復原單筆記錄', 'Recover an item', 'レコードを復元', '항목 복원', 'Récupérer un élément',
+    'Eintrag wiederherstellen', 'Recuperar un elemento', 'Восстановить запись', 'استعادة عنصر',
+  ],
+  '使用完整的条目 JSON 和当时的主密码在本机解密。': [
+    '使用完整的項目 JSON 和當時的主密碼在本機解密。', 'Decrypt a complete item JSON file locally with its original master password.',
+    '完全な項目 JSON と当時のマスターパスワードでローカルに復号します。', '전체 항목 JSON과 당시의 마스터 비밀번호로 로컬에서 복호화합니다.',
+    'Déchiffrez localement un fichier JSON complet avec son mot de passe principal d’origine.',
+    'Entschlüsseln Sie eine vollständige Eintrags-JSON-Datei lokal mit dem ursprünglichen Master-Passwort.',
+    'Descifra localmente el archivo JSON completo con su contraseña maestra original.',
+    'Расшифруйте полный JSON записи локально с помощью исходного мастер-пароля.',
+    'فك تشفير ملف JSON الكامل محليًا باستخدام كلمة المرور الرئيسية الأصلية.',
+  ],
+  '条目 JSON 文件': [
+    '項目 JSON 檔案', 'Item JSON file', '項目の JSON ファイル', '항목 JSON 파일', 'Fichier JSON de l’élément',
+    'JSON-Datei des Eintrags', 'Archivo JSON del elemento', 'Файл JSON записи', 'ملف JSON للعنصر',
+  ],
+  '条目文件超过 32 MiB': [
+    '項目檔案超過 32 MiB', 'The item file exceeds 32 MiB', '項目ファイルが 32 MiB を超えています',
+    '항목 파일이 32 MiB를 초과합니다', 'Le fichier de l’élément dépasse 32 Mio', 'Die Eintragsdatei überschreitet 32 MiB',
+    'El archivo del elemento supera los 32 MiB', 'Файл записи превышает 32 МиБ', 'يتجاوز حجم ملف العنصر 32 ميبيبايت',
+  ],
   '密匣': [
     '密匣', 'Secret Box', 'シークレットボックス', '비밀 상자', 'Coffre secret',
     'Geheimtresor', 'Caja secreta', 'Секретный сейф', 'الصندوق السري',
@@ -242,10 +264,10 @@ export const dialogMessages = {
     '匯入並覆寫', 'Import and overwrite', 'インポートして上書き', '가져와서 덮어쓰기', 'Importer et remplacer',
     'Importieren und überschreiben', 'Importar y sobrescribir', 'Импортировать и заменить', 'استيراد واستبدال',
   ],
-  '请选择备份文件': [
-    '請選擇備份檔案', 'Choose a backup file', 'バックアップファイルを選択してください', '백업 파일을 선택하세요',
-    'Sélectionnez un fichier de sauvegarde', 'Wähle eine Sicherungsdatei aus', 'Selecciona un archivo de copia de seguridad',
-    'Выберите файл резервной копии', 'اختر ملف نسخة احتياطية',
+  '请选择密匣 ZIP 备份文件': [
+    '請選擇密匣 ZIP 備份檔案', 'Choose a Secret Box ZIP backup', 'Secret Box の ZIP バックアップを選択してください', 'Secret Box ZIP 백업을 선택하세요',
+    'Sélectionnez une sauvegarde ZIP de Secret Box', 'Wähle eine ZIP-Sicherung von Secret Box aus', 'Selecciona una copia ZIP de Secret Box',
+    'Выберите резервную копию Secret Box в формате ZIP', 'اختر نسخة احتياطية من Secret Box بتنسيق ZIP',
   ],
   '请输入备份时的主密码': [
     '請輸入備份時的主密碼', 'Enter the master password used for the backup',
@@ -261,16 +283,21 @@ export const dialogMessages = {
     'Bestätige, dass der Import die aktuellen Daten löscht', 'Confirma que la importación borrará los datos actuales',
     'Подтвердите, что при импорте текущие данные будут удалены', 'أكّد أن الاستيراد سيمحو بياناتك الحالية',
   ],
-  '备份包含当前保险箱的全部条目、回收站条目和全部历史版本。文件包含密文与必要元数据（条目 ID、时间、版本），不含明文密码或正文；文件使用当前主密码保护，请妥善保存。': [
-    '備份包含目前保險箱的所有項目、資源回收筒項目和所有歷史版本。檔案包含密文和必要的中繼資料（項目 ID、時間、版本），不含明文密碼或內文。檔案以目前的主密碼保護，請妥善保存。',
-    'The backup includes every vault item, every item in the trash, and all previous versions. The file contains encrypted data and required metadata (item IDs, timestamps, and versions). It contains no plaintext passwords or item contents. Your current master password protects the file. Keep it somewhere safe.',
-    'バックアップには、現在の保管庫の全項目、ゴミ箱内の項目、すべての過去のバージョンが含まれます。ファイルに保存されるのは、暗号化されたデータと必要なメタデータ（項目 ID、日時、バージョン）です。パスワードや本文が平文で保存されることはありません。ファイルは現在のマスターパスワードで保護されます。安全な場所に保管してください。',
-    '백업에는 현재 보관함의 모든 항목, 휴지통에 있는 항목, 모든 이전 버전이 포함됩니다. 파일에는 암호화된 데이터와 필수 메타데이터(항목 ID, 시간, 버전)가 들어 있으며 비밀번호나 본문이 평문으로 저장되지 않습니다. 파일은 현재 마스터 비밀번호로 보호되므로 안전한 곳에 보관하세요.',
-    'La sauvegarde inclut tous les éléments du coffre actuel, ceux de la corbeille et toutes les versions précédentes. Le fichier contient les données chiffrées et les métadonnées nécessaires (identifiants des éléments, dates et versions). Aucun mot de passe ni contenu n’y figure en clair. Le fichier est protégé par votre mot de passe principal actuel. Conservez-le en lieu sûr.',
-    'Die Sicherung enthält alle Einträge im aktuellen Tresor, alle Einträge im Papierkorb und sämtliche früheren Versionen. Die Datei enthält verschlüsselte Daten und erforderliche Metadaten (Eintrags-IDs, Zeitstempel und Versionen). Passwörter und Inhalte werden nicht im Klartext gespeichert. Die Datei ist mit deinem aktuellen Hauptpasswort geschützt. Bewahre sie sicher auf.',
-    'La copia incluye todos los elementos de la bóveda actual, los de la papelera y todas las versiones anteriores. El archivo contiene datos cifrados y los metadatos necesarios (ID de los elementos, fechas y versiones). No incluye contraseñas ni contenidos en texto plano. Tu contraseña maestra actual protege el archivo. Guárdalo en un lugar seguro.',
-    'В резервную копию входят все записи текущего сейфа, записи из корзины и все предыдущие версии. Файл содержит зашифрованные данные и необходимые метаданные (идентификаторы записей, даты и версии). Пароли и содержимое записей не сохраняются в открытом виде. Файл защищён текущим мастер-паролем. Храните его в надёжном месте.',
-    'تتضمن النسخة الاحتياطية كل عناصر الخزنة الحالية وعناصر سلة المهملات وجميع الإصدارات السابقة. يحتوي الملف على البيانات المشفّرة والبيانات الوصفية اللازمة (معرّفات العناصر والطوابع الزمنية والإصدارات). لا يحتوي على كلمات مرور أو محتوى بنص صريح. تحمي كلمة المرور الرئيسية الحالية الملف. احتفظ به في مكان آمن.',
+  '备份文件名': [
+    '備份檔名', 'Backup filename', 'バックアップファイル名', '백업 파일 이름',
+    'Nom du fichier de sauvegarde', 'Dateiname der Sicherung', 'Nombre del archivo de copia de seguridad',
+    'Имя файла резервной копии', 'اسم ملف النسخة الاحتياطية',
+  ],
+  '选择目录后，密匣会保存一份 ZIP 备份。包内逐条保存加密条目、回收站条目及其全部历史版本。': [
+    '選擇資料夾後，密匣會儲存一份 ZIP 備份。封存檔會逐項儲存加密項目、資源回收筒項目及其所有歷史版本。',
+    'Select a folder to save a ZIP backup. The ZIP stores each encrypted item separately, including trash items and all previous versions.',
+    'フォルダーを選ぶと ZIP バックアップが保存されます。暗号化された各項目は、ごみ箱の項目や過去の全バージョンも含め、個別に保存されます。',
+    '폴더를 선택하면 ZIP 백업이 저장됩니다. 암호화한 항목은 휴지통 항목과 모든 이전 버전을 포함해 개별적으로 저장됩니다.',
+    'Choisissez un dossier pour enregistrer une sauvegarde ZIP. Chaque élément chiffré, y compris ceux de la corbeille et toutes leurs versions précédentes, est enregistré séparément.',
+    'Wähle einen Ordner für die ZIP-Sicherung. Jeder verschlüsselte Eintrag wird einzeln gespeichert, einschließlich der Papierkorbeinträge und aller früheren Versionen.',
+    'Elige una carpeta para guardar la copia ZIP. Cada elemento cifrado se guarda por separado, incluidos los de la papelera y todas sus versiones anteriores.',
+    'Выберите папку для резервной копии в формате ZIP. Каждая зашифрованная запись сохраняется отдельно, включая записи из корзины и все предыдущие версии.',
+    'اختر مجلدًا لحفظ نسخة احتياطية بصيغة ZIP. تُحفظ العناصر المشفّرة منفصلة، بما فيها عناصر سلة المهملات وجميع الإصدارات السابقة.',
   ],
   '导出后，若将来修改主密码，旧备份仍需要导出时的主密码才能恢复。': [
     '匯出後若變更主密碼，仍須使用匯出時的主密碼才能復原舊備份。',
@@ -301,9 +328,9 @@ export const dialogMessages = {
     'Все текущие записи, предыдущие версии и содержимое корзины будут удалены без возможности восстановления. Для импорта потребуется мастер-пароль, использованный при создании копии. После импорта продолжайте открывать сейф текущим мастер-паролем. Рекомендуется сначала экспортировать копию текущего сейфа.',
     'ستُمحى جميع العناصر الحالية والإصدارات السابقة ومحتويات سلة المهملات نهائيًا. يتطلب الاستيراد كلمة المرور الرئيسية المستخدمة عند إنشاء النسخة الاحتياطية. بعد الاستيراد، واصل استخدام كلمة المرور الرئيسية الحالية لفتح قفل الخزنة. يُفضّل تصدير نسخة احتياطية من الخزنة الحالية أولًا.',
   ],
-  '备份文件': [
-    '備份檔案', 'Backup file', 'バックアップファイル', '백업 파일', 'Fichier de sauvegarde', 'Sicherungsdatei',
-    'Archivo de copia de seguridad', 'Файл резервной копии', 'ملف النسخة الاحتياطية',
+  'ZIP 备份文件': [
+    'ZIP 備份檔案', 'ZIP backup file', 'ZIP バックアップファイル', 'ZIP 백업 파일', 'Fichier de sauvegarde ZIP', 'ZIP-Sicherungsdatei',
+    'Archivo de copia de seguridad ZIP', 'Файл резервной копии ZIP', 'ملف النسخة الاحتياطية ZIP',
   ],
   '选择文件': ['選擇檔案', 'Choose file', 'ファイルを選択', '파일 선택', 'Choisir un fichier', 'Datei auswählen', 'Elegir archivo', 'Выбрать файл', 'اختيار ملف'],
   '未选择文件': [

@@ -1,11 +1,10 @@
 import { useLocale } from '../i18n/LocaleProvider';
 import { errorText } from '../i18n/catalog';
 import type { LocalizedText, MessageKey } from '../i18n/catalog';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import type { FormEvent } from 'react';
 import type {
   ArticleSecret,
-  ContentBlock,
   ItemInput,
   ItemSecret,
   ItemSummary,
@@ -15,35 +14,14 @@ import type {
 import {
   badgeFor,
   gradientFor,
-  parseArticleText,
   passwordStrength,
   relativeTime,
-  serializeArticleBlocks,
 } from '../vault/format';
+import { ArticleBody } from './ArticleBody';
+import { ArticleEditor } from './ArticleEditor';
+import { articleMarkdown, hasArticleContent } from './article-markdown';
 import { Modal } from './Modal';
 import { Icon } from './Icons';
-
-export function ArticleBody({ blocks }: { blocks: ContentBlock[] }) {
-  return (
-    <div className="article-body">
-      {blocks.map((block, index) => {
-        if (block.type === 'heading') return <h3 key={index} dir="auto">{block.text}</h3>;
-        if (block.type === 'quote') return <blockquote key={index}><bdi>{block.text}</bdi></blockquote>;
-        if (block.type === 'code') return <div className="code" key={index}>{block.text}</div>;
-        if (block.type === 'list') {
-          return (
-            <ul key={index}>
-              {block.items.map((item, itemIndex) => (
-                <li key={itemIndex}><bdi>{item}</bdi></li>
-              ))}
-            </ul>
-          );
-        }
-        return <p key={index} dir="auto">{block.text}</p>;
-      })}
-    </div>
-  );
-}
 
 interface DetailProps {
   summary: ItemSummary;
@@ -79,6 +57,7 @@ export function ItemDetailDialog({
   onCopyPassword,
 }: DetailProps) {
   const { locale, t } = useLocale();
+  const [passwordVisible, setPasswordVisible] = useState(false);
   const password = secret?.type === 'password' ? (secret as PasswordSecret) : null;
   const article = secret?.type === 'article' ? (secret as ArticleSecret) : null;
   const strength = passwordStrength(password?.password ?? '');
@@ -99,6 +78,7 @@ export function ItemDetailDialog({
         )
       }
       wide={summary.type === 'article'}
+      centered={summary.type === 'password'}
       onClose={onClose}
       footer={
         <>
@@ -150,7 +130,15 @@ export function ItemDetailDialog({
             <div className="field">
               <label>{t('密码')}</label>
               <div className="field-value">
-                <span className="val mono" dir="auto">{password.password}</span>
+                <span className="val mono credential-value" dir="auto">{passwordVisible ? password.password : '••••••••••••'}</span>
+                <button
+                  className="icon-btn"
+                  type="button"
+                  onClick={() => setPasswordVisible((visible) => !visible)}
+                  aria-label={t(passwordVisible ? '隐藏密码' : '显示密码')}
+                >
+                  <Icon name={passwordVisible ? 'eyeoff' : 'eye'} />
+                </button>
                 <button className="icon-btn" type="button" onClick={() => onCopyPassword(password.password)} aria-label={t('复制密码')}>
                   <Icon name="copy" />
                 </button>
@@ -188,7 +176,10 @@ export function ItemDetailDialog({
             </div>
           </>
         ) : (
-          <div className="note-box">{t('条目已解密失败或暂不可读。')}</div>
+          <div className="note-box">
+            <p>{t('条目已解密失败或暂不可读。')}</p>
+            <button className="btn ghost" type="button" onClick={onDecrypt}>{t('重试')}</button>
+          </div>
         )
       ) : article ? (
         <>
@@ -198,13 +189,10 @@ export function ItemDetailDialog({
               <Icon name="lock" /> {t('隐藏内容')}
             </button>
           </div>
-          <ArticleBody blocks={article.blocks} />
+          <ArticleBody article={article} />
         </>
       ) : (
         <div className="encrypted-hero">
-          <div className="cipher-block">
-            U2FsdGVkX1+ENCRYPTED-CONTENT-ONLY-ON-DEVICE-0x7f3a9c2e1b8d4a6f5e0c9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0
-          </div>
           <div className={`decrypt-ring ${loading ? 'pulse' : ''}`}>
             <Icon name="lock" />
           </div>
@@ -229,7 +217,7 @@ function copyHandler(
   if (summary.type === 'article') {
     return () => {
       if (!article) return;
-      const text = article.blocks
+      const text = article.markdown ?? article.blocks
         .map((block) => (block.type === 'list' ? block.items.join('\n') : block.text))
         .join('\n\n');
       onCopyText(text, '全文');
@@ -262,7 +250,7 @@ export function ItemEditorDialog({
   onSubmit,
 }: EditorProps) {
   const { t } = useLocale();
-  const [type, setType] = useState<ItemType>(summary?.type ?? initialType);
+  const type = summary?.type ?? initialType;
   const [name, setName] = useState(summary?.name ?? '');
   const [account, setAccount] = useState(summary?.account ?? '');
   const [password, setPassword] = useState(secret?.type === 'password' ? secret.password : '');
@@ -270,10 +258,10 @@ export function ItemEditorDialog({
   const [editedTag, setEditedTag] = useState<string>();
   const tag = editedTag ?? summary?.tag ?? t('工作');
   const [note, setNote] = useState(secret?.type === 'password' ? secret.note : '');
-  const [content, setContent] = useState(
-    secret?.type === 'article' ? serializeArticleBlocks(secret.blocks) : '',
-  );
+  const [initialContent] = useState(() => secret?.type === 'article' ? articleMarkdown(secret) : '');
+  const [content, setContent] = useState(initialContent);
   const [visible, setVisible] = useState(false);
+  const fieldId = useId();
   const [localError, setLocalError] = useState<LocalizedText | null>(null);
   const strength = passwordStrength(password);
   const secretMissing = mode === 'edit' && !secret;
@@ -289,17 +277,17 @@ export function ItemEditorDialog({
       setLocalError('请填写密码');
       return;
     }
-    if (type === 'article' && !content.trim()) {
-      setLocalError('请填写文章正文');
-      return;
-    }
-    const input: ItemInput =
-      type === 'password'
-        ? { type, name, account, password, url, tag, note }
-        : { type, name, tag, blocks: parseArticleText(content) };
-    if (type === 'article' && input.type === 'article' && input.blocks.length === 0) {
-      setLocalError('文章正文不能为空');
-      return;
+    let input: ItemInput;
+    if (type === 'password') {
+      input = { type, name, account, password, url, tag, note };
+    } else if (secret?.type === 'article' && content === initialContent) {
+      input = { type, name, tag, blocks: secret.blocks, markdown: secret.markdown };
+    } else {
+      if (!hasArticleContent(content)) {
+        setLocalError('请填写文章正文');
+        return;
+      }
+      input = { type, name, tag, markdown: content, blocks: [{ type: 'paragraph', text: content }] };
     }
     try {
       await onSubmit(input);
@@ -308,16 +296,25 @@ export function ItemEditorDialog({
     }
   };
 
+  const tagField = (
+    <div className="field">
+      <label htmlFor={`${fieldId}-tag`}>{t('标签')}</label>
+      <input id={`${fieldId}-tag`} className="form-input" dir="auto" value={tag} onChange={(event) => setEditedTag(event.target.value)} placeholder={t('工作 / 生活 / 技术')} />
+    </div>
+  );
+  const editingPassword = mode === 'edit' && type === 'password';
+
   return (
     <Modal
-      title={mode === 'create' ? t('新建条目') : t('编辑条目')}
-      subtitle={mode === 'create' ? t('选择类型并填写信息') : summary?.name}
+      title={t(mode === 'create' ? '新建密码' : type === 'password' ? '编辑密码' : '编辑文章')}
+      subtitle={summary?.name}
       icon={
         <div className="detail-head-icon" style={{ background: 'linear-gradient(145deg,#4a6fe3,#3a5fd0)' }}>
-          <Icon name={mode === 'create' ? 'plus' : 'edit'} />
+          <Icon name={mode === 'create' ? 'key' : 'edit'} />
         </div>
       }
-      wide
+      wide={type === 'article'}
+      centered={type === 'password'}
       onClose={onClose}
       dismissible={!busy}
       footer={
@@ -326,7 +323,8 @@ export function ItemEditorDialog({
             {t('取消')}
           </button>
           <button className="btn primary" type="submit" form="item-editor" disabled={busy || secretMissing}>
-            {busy ? <i className="spinner" /> : <Icon name="shield" />} {t('加密并保存')}
+            {busy ? <i className="spinner" /> : <Icon name={editingPassword ? 'check' : 'shield'} />}
+            {t(editingPassword ? '保存修改' : '加密并保存')}
           </button>
         </>
       }
@@ -334,91 +332,60 @@ export function ItemEditorDialog({
       {error || localError ? <div className="notice error" style={{ marginBottom: 16 }}>{error ?? (localError && t(localError))}</div> : null}
       {secretMissing ? <div className="note-box" style={{ marginBottom: 16 }}>{t('正在读取条目内容…')}</div> : null}
       <form id="item-editor" onSubmit={submit}>
-        {mode === 'create' ? (
-          <div className="type-picker">
-            <button
-              className={`type-card ${type === 'password' ? 'on' : ''}`}
-              type="button"
-              onClick={() => setType('password')}
-            >
-              <div className="ic"><Icon name="key" /></div>
-              <strong>{t('密码')}</strong>
-              <span>{t('账号、口令与访问凭据')}</span>
-            </button>
-            <button
-              className={`type-card v ${type === 'article' ? 'on' : ''}`}
-              type="button"
-              onClick={() => setType('article')}
-            >
-              <div className="ic"><Icon name="file" /></div>
-              <strong>{t('加密文章')}</strong>
-              <span>{t('私密笔记与文档内容')}</span>
-            </button>
-          </div>
-        ) : null}
-
         <div className="form-row">
           <div className="field">
-            <label>{type === 'password' ? t('服务 / 名称') : t('文章标题')}</label>
-            <input className="form-input" dir="auto" value={name} onChange={(event) => setName(event.target.value)} placeholder={t('如 GitHub')} />
+            <label htmlFor={`${fieldId}-name`}>{type === 'password' ? t('服务 / 名称') : t('文章标题')}</label>
+            <input id={`${fieldId}-name`} className="form-input" dir="auto" value={name} onChange={(event) => setName(event.target.value)} placeholder={type === 'password' ? t('如 GitHub') : undefined} />
           </div>
-          <div className="field">
-            <label>{t('标签')}</label>
-            <input className="form-input" dir="auto" value={tag} onChange={(event) => setEditedTag(event.target.value)} placeholder={t('工作 / 生活 / 技术')} />
-          </div>
+          {type === 'password' ? (
+            <div className="field">
+              <label htmlFor={`${fieldId}-account`}>{t('账号')}</label>
+              <input id={`${fieldId}-account`} className="form-input" dir="auto" value={account} onChange={(event) => setAccount(event.target.value)} placeholder="name@example.com" />
+            </div>
+          ) : tagField}
         </div>
 
         {type === 'password' ? (
           <>
             <div className="form-row">
               <div className="field">
-                <label>{t('账号')}</label>
-                <input className="form-input" dir="auto" value={account} onChange={(event) => setAccount(event.target.value)} placeholder="name@example.com" />
+                <label htmlFor={`${fieldId}-password`}>{t('密码')}</label>
+                <div className="input-wrap">
+                  <Icon name="key" />
+                  <input
+                    id={`${fieldId}-password`}
+                    className="form-input"
+                    style={{ border: 0, background: 'transparent', paddingLeft: 0 }}
+                    type={visible ? 'text' : 'password'}
+                    autoComplete="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    placeholder={t('输入密码')}
+                  />
+                  <button className="icon-btn" type="button" onClick={() => setVisible((value) => !value)} aria-label={t(visible ? '隐藏密码' : '显示密码')}>
+                    <Icon name={visible ? 'eyeoff' : 'eye'} />
+                  </button>
+                </div>
               </div>
               <div className="field">
-                <label>{t('关联网站')}</label>
-                <input className="form-input" dir="auto" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="example.com" />
-              </div>
-            </div>
-            <div className="field">
-              <label>{t('密码')}</label>
-              <div className="input-wrap">
-                <Icon name="key" />
-                <input
-                  className="form-input"
-                  style={{ border: 0, background: 'transparent', paddingLeft: 0 }}
-                  type={visible ? 'text' : 'password'}
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  placeholder={t('输入密码')}
-                />
-                <button className="icon-btn" type="button" onClick={() => setVisible((value) => !value)} aria-label={t('显示密码')}>
-                  <Icon name={visible ? 'eyeoff' : 'eye'} />
-                </button>
+                <label htmlFor={`${fieldId}-url`}>{t('关联网站')}</label>
+                <input id={`${fieldId}-url`} className="form-input" dir="auto" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="example.com" />
               </div>
             </div>
             <div className="strength">
               <div className="strength-top"><span>{t('密码强度')}</span><b>{t(strength.label)}</b></div>
               <div className="strength-bar"><i style={{ width: `${strength.score}%` }} /></div>
             </div>
+            {tagField}
             <div className="field" style={{ marginBottom: 0 }}>
-              <label>{t('备注')}</label>
-              <textarea className="form-input" dir="auto" value={note} onChange={(event) => setNote(event.target.value)} placeholder={t('补充说明（同样会被加密）')} />
+              <label htmlFor={`${fieldId}-note`}>{t('备注')}</label>
+              <textarea id={`${fieldId}-note`} className="form-input" dir="auto" value={note} onChange={(event) => setNote(event.target.value)} placeholder={t('补充说明（同样会被加密）')} />
             </div>
           </>
         ) : (
-          <div className="field" style={{ marginBottom: 0 }}>
-            <label>{t('正文内容')}</label>
-            <textarea
-              className="form-input"
-              dir="auto"
-              style={{ height: 220 }}
-              value={content}
-              onChange={(event) => setContent(event.target.value)}
-              placeholder={t('支持简单格式：\n# 标题\n> 引用\n- 列表项\n```代码```\n\n段落之间用空行分隔')}
-            />
-            <div className="form-hint">{t('保存后将立即使用数据密钥加密，仅在本机解密')}</div>
-          </div>
+          <ArticleEditor value={content} onChange={setContent} disabled={busy || secretMissing} />
         )}
       </form>
     </Modal>

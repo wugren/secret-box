@@ -1,0 +1,11 @@
+node_modules/
+web/dist/
+dapp_dist/
+plan.json
+*.pikg
+.env
+.env.*
+.harness/
+.venv/
+__pycache__/
+*.pyc

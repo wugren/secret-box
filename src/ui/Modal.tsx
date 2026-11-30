@@ -1,12 +1,18 @@
 import { useLocale } from '../i18n/LocaleProvider';
+import { createContext, useContext, useLayoutEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { Icon } from './Icons';
 
+export const ModalFeedback = createContext<ReactNode>(null);
+
 interface ModalProps {
   title: string;
+  titleCount?: string;
   subtitle?: string;
   icon?: ReactNode;
   wide?: boolean;
+  drawer?: boolean;
+  centered?: boolean;
   dismissible?: boolean;
   onClose: () => void;
   children: ReactNode;
@@ -15,29 +21,52 @@ interface ModalProps {
 
 export function Modal({
   title,
+  titleCount,
   subtitle,
   icon,
   wide,
+  drawer,
+  centered,
   dismissible = true,
   onClose,
   children,
   footer,
 }: ModalProps) {
   const { t } = useLocale();
+  const feedback = useContext(ModalFeedback);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const presentation = drawer ? ' drawer-overlay' : centered ? ' dialog-overlay' : '';
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
   return (
-    <div
-      className="overlay"
+    <dialog
+      ref={dialogRef}
+      className={`overlay${presentation}`}
+      aria-label={title}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (dismissible) onClose();
+      }}
       onMouseDown={(event) => {
         if (dismissible && event.target === event.currentTarget) {
           onClose();
         }
       }}
     >
-      <div className={`modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
+      <div className={`modal ${wide ? 'wide' : ''}`}>
         <div className="modal-head">
           {icon}
           <div className="grow">
-            <h2><bdi>{title}</bdi></h2>
+            <h2>
+              <bdi>{title}</bdi>
+              {titleCount !== undefined ? <> <span className="article-list-count">{titleCount}</span></> : null}
+            </h2>
             {subtitle ? <p><bdi>{subtitle}</bdi></p> : null}
           </div>
           <button className="icon-btn" type="button" onClick={onClose} aria-label={t('关闭')} disabled={!dismissible}>
@@ -47,7 +76,8 @@ export function Modal({
         <div className="modal-body">{children}</div>
         {footer ? <div className="modal-foot">{footer}</div> : null}
       </div>
-    </div>
+      {feedback}
+    </dialog>
   );
 }
 

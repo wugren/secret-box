@@ -64,11 +64,11 @@ export function storageError(error: unknown): VaultError {
   if (isNotFoundError(error)) {
     return new VaultError('not_found', '对象不存在', error);
   }
-  if (isConflictError(error)) {
-    return new VaultError('conflict', '远端数据已被修改，请重新加载', error);
-  }
   if (isQuotaError(error)) {
     return new VaultError('quota_exceeded', '存储配额不足', error);
+  }
+  if (isConflictError(error)) {
+    return new VaultError('conflict', '远端数据已被修改，请重新加载', error);
   }
   return new VaultError('storage_unavailable', '无法访问 BuckyOS 存储', error);
 }

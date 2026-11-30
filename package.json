@@ -1,0 +1,40 @@
+{
+  "name": "secret-box",
+  "private": true,
+  "version": "0.1.1",
+  "type": "module",
+  "description": "BuckyOS Secret Box - a static-web App scaffold",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "pikg:doctor": "buckyos pikg doctor",
+    "pikg:build": "buckyos pikg build ./dapp_meta",
+    "pikg:pack": "buckyos pikg pack ./dapp_dist",
+    "pikg:info": "buckyos pikg info"
+  },
+  "dependencies": {
+    "@hpke/core": "1.10.1",
+    "@hpke/dhkem-x25519": "1.8.1",
+    "@noble/hashes": "2.4.0",
+    "@zip.js/zip.js": "2.25.0",
+    "buckyos": "0.7.208",
+    "prosemirror-commands": "1.7.2",
+    "prosemirror-history": "1.5.2",
+    "prosemirror-keymap": "1.2.3",
+    "prosemirror-markdown": "1.14.0",
+    "prosemirror-model": "1.25.13",
+    "prosemirror-schema-list": "1.6.1",
+    "prosemirror-state": "1.4.4",
+    "prosemirror-view": "1.44.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.2",
+    "@types/react-dom": "^19.2.2",
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
+  }
+}

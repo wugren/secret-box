@@ -1,22 +1,18 @@
+import type { FileEntry } from '@zip.js/zip.js';
 import {
+  assertGeneration,
   canonicalJson,
-  decryptSection,
-  deriveKek,
-  fromBase64,
-  importDek,
-  keywrapAad,
-  secretAad,
+  openRecordSection,
+  parseKeyring,
+  parseRecord,
   sha256Hex,
-  summaryAad,
-  unwrapDek,
-  validateCipherSection,
+  unlockRecipient,
 } from './crypto';
 import { VaultError } from './errors';
 import { itemIdFromBinding, VaultStorage } from './storage';
 import type {
-  BackupFile,
+  BackupData,
   BackupItem,
-  CipherSection,
   ContentBlock,
   ItemContainer,
   ItemSecret,
@@ -32,6 +28,13 @@ function assertObject(value: unknown, label: string): Record<string, unknown> {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ITEM_FILE_RE = /^items\/([^/]+)\.json$/;
+const MANIFEST_FILE = 'manifest.json';
+const MAX_BACKUP_ITEMS = 4096;
+const MAX_CONTENT_BYTES = 128 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES = MAX_CONTENT_BYTES + 4 * 1024 * 1024;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: true });
 
 function assertUuid(value: unknown, label: string): string {
   const text = assertString(value, label);
@@ -41,19 +44,19 @@ function assertUuid(value: unknown, label: string): string {
   return text;
 }
 
-function assertBackupCipher(section: CipherSection, expectedAad: string, label: string): void {
-  try {
-    validateCipherSection(section, expectedAad);
-  } catch (error) {
-    throw new VaultError('invalid_backup', `${label} 加密段无效`, error);
-  }
-}
-
 function assertString(value: unknown, label: string): string {
   if (typeof value !== 'string' || !value) {
     throw new VaultError('invalid_backup', `${label} 缺失`);
   }
   return value;
+}
+
+function assertBackupTimestamp(value: unknown, label: string): string {
+  const timestamp = assertString(value, label);
+  if (!Number.isFinite(Date.parse(timestamp))) {
+    throw new VaultError('invalid_backup', `${label} 时间戳不正确`);
+  }
+  return timestamp;
 }
 
 function validateBlocks(value: unknown): ContentBlock[] {
@@ -114,74 +117,14 @@ export function validateSecret(value: unknown, type: ItemSummary['type']): ItemS
       note: typeof row.note === 'string' ? row.note : '',
     };
   }
-  if (!Array.isArray(row.blocks)) {
+  if (!Array.isArray(row.blocks) || (row.markdown !== undefined && typeof row.markdown !== 'string')) {
     throw new VaultError('invalid_envelope', '文章正文结构不正确');
   }
-  return { schema: 1, type: 'article', blocks: validateBlocks(row.blocks) };
-}
-
-const MIN_KDF_ITERATIONS = 100_000;
-const MAX_KDF_ITERATIONS = 2_000_000;
-
-function validateKeyring(value: unknown): Keyring {
-  const row = assertObject(value, 'keyring');
-  if (row.format !== 'secret-vault-keyring' || row.keyring_version !== 1) {
-    throw new VaultError('invalid_backup', 'keyring 版本不受支持');
-  }
-  const vault_id = assertUuid(row.vault_id, 'keyring vault_id');
-  const kdf = assertObject(row.kdf, 'keyring kdf');
-  if (
-    kdf.name !== 'PBKDF2-SHA-256'
-    || typeof kdf.iterations !== 'number'
-    || !Number.isInteger(kdf.iterations)
-    || kdf.iterations < MIN_KDF_ITERATIONS
-    || kdf.iterations > MAX_KDF_ITERATIONS
-  ) {
-    throw new VaultError('invalid_backup', 'keyring KDF 参数不受支持');
-  }
-  const salt = assertString(kdf.salt, 'keyring salt');
-  let saltBytes: Uint8Array;
-  try {
-    saltBytes = fromBase64(salt);
-  } catch (error) {
-    throw new VaultError('invalid_backup', 'keyring salt 不是合法 base64', error);
-  }
-  if (saltBytes.length !== 16) {
-    throw new VaultError('invalid_backup', 'keyring salt 长度不正确');
-  }
-  const key_wrap = row.key_wrap as CipherSection;
-  assertBackupCipher(key_wrap, keywrapAad(vault_id), 'keyring key_wrap');
   return {
-    format: 'secret-vault-keyring',
-    keyring_version: 1,
-    vault_id,
-    kdf: { name: 'PBKDF2-SHA-256', iterations: kdf.iterations, salt },
-    key_wrap,
-    created_at: typeof row.created_at === 'string' ? row.created_at : '',
-    updated_at: typeof row.updated_at === 'string' ? row.updated_at : '',
-  };
-}
-
-function validateContainer(value: unknown, vault_id: string, item_id: string): ItemContainer {
-  const row = assertObject(value, '条目对象');
-  if (row.format !== 'secret-vault-item' || row.container_version !== 1) {
-    throw new VaultError('invalid_backup', '条目对象版本不受支持');
-  }
-  if (row.vault_id !== vault_id || row.item_id !== item_id) {
-    throw new VaultError('invalid_backup', '条目对象绑定信息不匹配');
-  }
-  const summary = row.summary as CipherSection;
-  const secret = row.secret as CipherSection;
-  assertBackupCipher(summary, summaryAad(vault_id, item_id), 'summary');
-  assertBackupCipher(secret, secretAad(vault_id, item_id), 'secret');
-  return {
-    format: 'secret-vault-item',
-    container_version: 1,
-    vault_id,
-    item_id,
-    summary,
-    secret,
-    updated_at: typeof row.updated_at === 'string' ? row.updated_at : '',
+    schema: 1,
+    type: 'article',
+    blocks: validateBlocks(row.blocks),
+    ...(row.markdown === undefined ? {} : { markdown: row.markdown }),
   };
 }
 
@@ -190,10 +133,26 @@ export async function buildBackup(
   generation: string,
   keyring: Keyring,
   onProgress?: (done: number, total: number) => void,
-): Promise<BackupFile> {
+): Promise<Blob> {
+  const { BlobWriter, Uint8ArrayReader, ZipWriter } = await import('@zip.js/zip.js');
   const bindings = await storage.listItemBindings(generation);
-  const items: BackupItem[] = [];
-  let done = 0;
+  if (bindings.length > MAX_BACKUP_ITEMS) {
+    throw new VaultError('invalid_backup', '备份条目数量超出限制');
+  }
+
+  const writer = new ZipWriter(new BlobWriter('application/zip'), { useWebWorkers: false });
+  const entries: Array<{ id: string; checksum: string }> = [];
+  let contentBytes = 0;
+  const addFile = async (name: string, value: unknown) => {
+    const bytes = encoder.encode(JSON.stringify(value));
+    contentBytes += bytes.byteLength;
+    if (contentBytes > MAX_CONTENT_BYTES) {
+      throw new VaultError('invalid_backup', '备份内容大小超出限制');
+    }
+    await writer.add(name, new Uint8ArrayReader(bytes));
+    return bytes;
+  };
+
   for (const binding of bindings) {
     const id = itemIdFromBinding(binding);
     const versions = (await storage.listContainerVersions(generation, id))
@@ -202,18 +161,20 @@ export async function buildBackup(
     const collected: BackupItem['versions'] = [];
     for (const version of versions) {
       const stored = await storage.readContainer(generation, id, version.version);
+      assertGeneration(stored.value, keyring);
       collected.push({ original_version: version.version, container: stored.value });
     }
     if (collected.length === 0) {
       throw new VaultError('storage_unavailable', `条目 ${id} 没有可导出的版本`);
     }
-    items.push({
+    const item: BackupItem = {
       id,
       original_key: `generations/${generation}/items/${id}.json`,
       versions: collected,
-    });
-    done += 1;
-    onProgress?.(done, bindings.length);
+    };
+    const bytes = await addFile(`items/${id}.json`, item);
+    entries.push({ id, checksum: `sha256:${await sha256Hex(bytes)}` });
+    onProgress?.(entries.length, bindings.length);
   }
 
   const payload = {
@@ -223,123 +184,159 @@ export async function buildBackup(
     vault_id: keyring.vault_id,
     source_generation: generation,
     keyring,
-    items,
+    entries,
   };
   const checksum = `sha256:${await sha256Hex(canonicalJson(payload))}`;
-  return { ...payload, checksum };
+  await addFile(MANIFEST_FILE, { ...payload, checksum });
+  const archive = await writer.close();
+  if (archive.size > MAX_ARCHIVE_BYTES) {
+    throw new VaultError('invalid_backup', '备份文件大小超出限制');
+  }
+  return archive;
 }
 
-export function serializeBackup(backup: BackupFile): string {
-  return JSON.stringify(backup, null, 2);
+async function readArchiveEntry(entry: FileEntry): Promise<Uint8Array> {
+  const bytes = new Uint8Array(entry.uncompressedSize);
+  let offset = 0;
+  await entry.getData(new WritableStream<Uint8Array>({
+    write(chunk) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    },
+  }), { checkCrc32: true, checkOverlappingEntry: true, strictness: 'strict', useWebWorkers: false });
+  const localDirectory = entry.localDirectory;
+  if ((entry.bitFlag?.dataDescriptor || localDirectory?.bitFlag.dataDescriptor) && !localDirectory?.dataDescriptor) {
+    throw new VaultError('invalid_backup', 'ZIP 成员的数据描述符缺失或损坏');
+  }
+  if (offset !== bytes.byteLength) {
+    throw new VaultError('invalid_backup', 'ZIP 成员长度与声明不符');
+  }
+  return bytes;
 }
 
-export async function parseAndValidateBackup(text: string): Promise<BackupFile> {
-  let parsed: unknown;
+export async function parseAndValidateBackup(archive: Blob): Promise<BackupData> {
+  if (archive.size > MAX_ARCHIVE_BYTES) {
+    throw new VaultError('invalid_backup', '备份文件大小超出限制');
+  }
+  const { BlobReader, ZipReader } = await import('@zip.js/zip.js');
+  const reader = new ZipReader(new BlobReader(archive), { strictness: 'strict' });
   try {
-    parsed = JSON.parse(text);
+    const files = new Map<string, FileEntry>();
+    let contentBytes = 0;
+    for await (const entry of reader.getEntriesGenerator({ strictness: 'strict', maxAppendedDataSize: 0 })) {
+      const id = ITEM_FILE_RE.exec(entry.filename)?.[1];
+      if (
+        entry.directory || entry.symlink || entry.encrypted || files.has(entry.filename)
+        || (entry.filename !== MANIFEST_FILE && (!id || !UUID_RE.test(id)))
+      ) {
+        throw new VaultError('invalid_backup', 'ZIP 存在无效或重复成员');
+      }
+      contentBytes += entry.uncompressedSize;
+      if (!Number.isSafeInteger(entry.uncompressedSize) || entry.uncompressedSize <= 0
+        || contentBytes > MAX_CONTENT_BYTES || files.size === MAX_BACKUP_ITEMS + 1) {
+        throw new VaultError('invalid_backup', 'ZIP 成员数量或内容大小超出限制');
+      }
+      files.set(entry.filename, entry);
+    }
+
+    const manifest = files.get(MANIFEST_FILE);
+    if (!manifest) throw new VaultError('invalid_backup', '缺少 ZIP 备份清单');
+    const row = assertObject(JSON.parse(decoder.decode(await readArchiveEntry(manifest))), '备份清单');
+    if (row.format !== 'secret-vault-backup' || row.backup_version !== 1) {
+      throw new VaultError('invalid_backup', 'ZIP 备份格式或版本不受支持');
+    }
+    const { checksum, ...payload } = row;
+    if (checksum !== `sha256:${await sha256Hex(canonicalJson(payload))}`) {
+      throw new VaultError('invalid_backup', '备份清单校验和不匹配');
+    }
+    assertBackupTimestamp(row.exported_at, '备份导出时间');
+    const keyring = parseKeyring(row.keyring);
+    const vault_id = assertUuid(row.vault_id, '备份 vault_id');
+    const generation = assertUuid(row.source_generation, '备份来源代际');
+    if (keyring.vault_id !== vault_id || keyring.generation_id !== generation) {
+      throw new VaultError('invalid_backup', '备份 keyring 与保险箱或代际不匹配');
+    }
+    if (!Array.isArray(row.entries) || row.entries.length !== files.size - 1) {
+      throw new VaultError('invalid_backup', '备份清单与 ZIP 成员不符');
+    }
+
+    const items: BackupItem[] = [];
+    for (const value of row.entries) {
+      const record = assertObject(value, '备份清单条目');
+      const id = assertUuid(record.id, '备份条目 id');
+      const name = `items/${id}.json`;
+      const entry = files.get(name);
+      if (!entry) throw new VaultError('invalid_backup', 'ZIP 条目缺失或重复');
+      files.delete(name);
+      const bytes = await readArchiveEntry(entry);
+      if (record.checksum !== `sha256:${await sha256Hex(bytes)}`) {
+        throw new VaultError('invalid_backup', '备份条目校验和不匹配');
+      }
+      items.push(validateBackupItem(JSON.parse(decoder.decode(bytes)), keyring, id));
+    }
+    return { vault_id, keyring, items };
   } catch (error) {
-    throw new VaultError('invalid_backup', '备份文件不是合法 JSON', error);
+    if (error instanceof VaultError && error.code === 'invalid_backup') throw error;
+    throw new VaultError('invalid_backup', '无法读取密匣 ZIP 备份', error);
+  } finally {
+    await reader.close();
   }
-  const row = assertObject(parsed, '备份');
-  if (row.format !== 'secret-vault-backup' || row.backup_version !== 1) {
-    throw new VaultError('invalid_backup', '备份格式或版本不受支持');
+}
+
+function validateBackupItem(value: unknown, keyring: Keyring, id: string): BackupItem {
+  const item = assertObject(value, '备份条目');
+  const originalKey = `generations/${keyring.generation_id}/items/${id}.json`;
+  if (item.id !== id || item.original_key !== originalKey) {
+    throw new VaultError('invalid_backup', '备份条目标识或来源不匹配');
   }
-  const keyring = validateKeyring(row.keyring);
-  const vault_id = assertUuid(row.vault_id, '备份 vault_id');
-  if (keyring.vault_id !== vault_id) {
-    throw new VaultError('invalid_backup', '备份 keyring 与 vault_id 不匹配');
+  if (!Array.isArray(item.versions) || item.versions.length === 0) {
+    throw new VaultError('invalid_backup', `条目 ${id} 没有版本`);
   }
-  const source_generation = assertUuid(row.source_generation, '备份来源代际');
-  const rawItems = row.items;
-  if (!Array.isArray(rawItems)) {
-    throw new VaultError('invalid_backup', '备份条目列表缺失');
-  }
-  const seen = new Set<string>();
-  const items: BackupItem[] = rawItems.map((rawItem) => {
-    const item = assertObject(rawItem, '备份条目');
-    const id = assertUuid(item.id, '备份条目 id');
-    if (seen.has(id)) {
-      throw new VaultError('invalid_backup', '备份条目 id 重复');
+  const seenVersions = new Set<number>();
+  const seenRecords = new Set<string>();
+  const versions = item.versions.map((value) => {
+    const version = assertObject(value, '备份版本');
+    const number = version.original_version;
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number <= 0 || seenVersions.has(number)) {
+      throw new VaultError('invalid_backup', `条目 ${id} 版本号不正确或重复`);
     }
-    seen.add(id);
-    const originalKey = assertString(item.original_key, '备份条目键');
-    if (originalKey !== `generations/${source_generation}/items/${id}.json`) {
-      throw new VaultError('invalid_backup', `条目 ${id} 的 original_key 与来源代际不匹配`);
+    seenVersions.add(number);
+    const container = parseRecord(version.container);
+    assertGeneration(container, keyring);
+    if (container.item_id !== id || seenRecords.has(container.record_version_id)) {
+      throw new VaultError('invalid_backup', `条目 ${id} 的记录标识不匹配或重复`);
     }
-    if (!Array.isArray(item.versions) || item.versions.length === 0) {
-      throw new VaultError('invalid_backup', `条目 ${id} 没有版本`);
-    }
-    const seenVersions = new Set<number>();
-    const versions = item.versions.map((rawVersion) => {
-      const version = assertObject(rawVersion, '备份版本');
-      if (typeof version.original_version !== 'number' || !Number.isInteger(version.original_version) || version.original_version <= 0) {
-        throw new VaultError('invalid_backup', `条目 ${id} 版本号不正确`);
-      }
-      if (seenVersions.has(version.original_version)) {
-        throw new VaultError('invalid_backup', `条目 ${id} 版本号重复`);
-      }
-      seenVersions.add(version.original_version);
-      return {
-        original_version: version.original_version,
-        container: validateContainer(version.container, vault_id, id),
-      };
-    });
-    versions.sort((left, right) => left.original_version - right.original_version);
-    return {
-      id,
-      original_key: originalKey,
-      versions,
-    };
+    seenRecords.add(container.record_version_id);
+    return { original_version: number, container };
   });
-
-  const payload = {
-    format: 'secret-vault-backup' as const,
-    backup_version: 1 as const,
-    exported_at: assertString(row.exported_at, '备份导出时间'),
-    vault_id,
-    source_generation,
-    keyring,
-    items,
-  };
-  const expected = `sha256:${await sha256Hex(canonicalJson(payload))}`;
-  if (row.checksum !== expected) {
-    throw new VaultError('invalid_backup', '备份校验和不匹配，文件可能已损坏');
-  }
-  return { ...payload, checksum: expected };
+  versions.sort((left, right) => left.original_version - right.original_version);
+  return { id, original_key: originalKey, versions };
 }
 
-export async function validateBackupWithPassword(
-  backup: BackupFile,
-  password: string,
-): Promise<{ dek: CryptoKey; rawDek: Uint8Array }> {
+export async function unlockBackup(backup: BackupData, password: string): Promise<CryptoKey> {
   try {
-    const kek = await deriveKek(
-      password,
-      fromBase64(backup.keyring.kdf.salt),
-      backup.keyring.kdf.iterations,
-    );
-    const rawDek = await unwrapDek(kek, backup.keyring.key_wrap, backup.keyring.vault_id);
-    const dek = await importDek(rawDek);
-    for (const item of backup.items) {
-      const current = item.versions[item.versions.length - 1];
-      const summary = await decryptSection<ItemSummary>(
-        dek,
-        current.container.summary,
-        summaryAad(backup.vault_id, item.id),
-      );
-      validateSummary(summary, item.id);
-    }
-    return { dek, rawDek };
+    return await unlockRecipient(password, backup.keyring);
   } catch (error) {
-    if (
-      error instanceof VaultError
-      && (error.code === 'invalid_envelope' || error.code === 'unlock_failed')
-    ) {
-      throw new VaultError('backup_password_failed', '备份主密码错误或备份内容损坏', error);
-    }
-    if (error instanceof VaultError) {
-      throw error;
-    }
-    throw new VaultError('backup_password_failed', '无法校验备份', error);
+    throw new VaultError('backup_password_failed', '备份主密码错误或备份内容损坏', error);
   }
+}
+
+export async function openItemRecord(container: ItemContainer, recipient: CryptoKey): Promise<{ summary: ItemSummary; secret: ItemSecret }> {
+  const summary = validateSummary(await openRecordSection(container, recipient, 'summary'), container.item_id);
+  if (summary.updated_at !== container.updated_at) {
+    throw new VaultError('invalid_envelope', '条目摘要时间与记录头不一致');
+  }
+  const secret = validateSecret(await openRecordSection(container, recipient, 'secret'), summary.type);
+  return { summary, secret };
+}
+
+export async function recoverItemRecord(json: string, password: string): Promise<{ summary: ItemSummary; secret: ItemSecret }> {
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch (error) {
+    throw new VaultError('invalid_envelope', '条目文件不是合法的 JSON', error);
+  }
+  const record = parseRecord(value);
+  return openItemRecord(record, await unlockRecipient(password, record));
 }

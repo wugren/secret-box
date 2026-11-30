@@ -1,9 +1,16 @@
+import { Aes256Gcm, CipherSuite, HkdfSha256 } from '@hpke/core';
+import { DhkemX25519HkdfSha256 } from '@hpke/dhkem-x25519';
 import { VaultError } from './errors';
-import type { CipherSection } from './types';
+import type {
+  CipherSection, GenerationDescriptor, ItemContainer, ItemSecret, ItemSummary, Keyring, KeyWrap, RecordHeader, VaultKdf,
+} from './types';
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-const PBKDF2_ITERATIONS = 600_000;
+const decoder = new TextDecoder('utf-8', { fatal: true });
+const kem = new DhkemX25519HkdfSha256();
+const suite = new CipherSuite({ kem, kdf: new HkdfSha256(), aead: new Aes256Gcm() });
+const wrapSuite = { algorithm: 'HPKE', mode: 0, kem_id: 32, kdf_id: 1, aead_id: 2 } as const;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function bufferOf(bytes: Uint8Array): ArrayBuffer {
   const copy = new ArrayBuffer(bytes.byteLength);
@@ -51,122 +58,238 @@ export function fromBase64(value: string): Uint8Array {
   return bytes;
 }
 
-export async function deriveKek(password: string, salt: Uint8Array, iterations = PBKDF2_ITERATIONS): Promise<CryptoKey> {
-  const baseKey = await crypto.subtle.importKey('raw', bufferOf(encoder.encode(password)), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: bufferOf(salt), iterations, hash: 'SHA-256' },
-    baseKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  );
-}
-
-export function generateDek(): Uint8Array {
-  return randomBytes(32);
-}
-
-export async function importDek(raw: Uint8Array): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', bufferOf(raw), 'AES-GCM', false, ['encrypt', 'decrypt']);
-}
-
-export const DEFAULT_KDF_ITERATIONS = PBKDF2_ITERATIONS;
-
-export function keywrapAad(vault_id: string): string {
-  return `secret-vault:v1:keywrap:${vault_id}`;
-}
-
-export function summaryAad(vault_id: string, item_id: string): string {
-  return `secret-vault:v1:item-summary:${vault_id}:${item_id}`;
-}
-
-export function secretAad(vault_id: string, item_id: string): string {
-  return `secret-vault:v1:item-secret:${vault_id}:${item_id}`;
-}
-
-function validateSection(section: CipherSection, expectedAad: string): void {
-  if (!section || section.name !== 'AES-256-GCM') {
-    throw new VaultError('invalid_envelope', '不支持的加密段');
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new VaultError('invalid_envelope', '加密记录字段无效');
   }
-  if (section.aad !== expectedAad) {
-    throw new VaultError('invalid_envelope', '加密段绑定信息不匹配');
-  }
-  const iv = fromBase64(section.iv);
-  if (iv.length !== 12) {
-    throw new VaultError('invalid_envelope', 'IV 长度不正确');
-  }
-  const ciphertext = fromBase64(section.ciphertext);
-  if (ciphertext.length < 16) {
-    throw new VaultError('invalid_envelope', '密文长度不正确');
-  }
+  return value as Record<string, unknown>;
 }
 
-export function validateCipherSection(section: CipherSection, expectedAad: string): void {
-  validateSection(section, expectedAad);
+function uuid(value: unknown): string {
+  if (typeof value !== 'string' || !UUID_RE.test(value)) {
+    throw new VaultError('invalid_envelope', '加密记录的标识无效');
+  }
+  return value;
 }
 
-async function encryptBytes(key: CryptoKey, bytes: Uint8Array, aad: string): Promise<CipherSection> {
-  const iv = randomBytes(12);
-  const encrypted = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: bufferOf(iv), additionalData: bufferOf(encoder.encode(aad)) },
-    key,
-    bufferOf(bytes),
-  );
+function timestamp(value: unknown): string {
+  if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
+    throw new VaultError('invalid_envelope', '加密记录的时间戳无效');
+  }
+  return value;
+}
+
+function fixedBytes(value: unknown, size: number): string {
+  if (typeof value === 'string' && value.length === 4 * Math.ceil(size / 3)) {
+    const bytes = fromBase64(value);
+    if (bytes.length === size && toBase64(bytes) === value) return value;
+  }
+  throw new VaultError('invalid_envelope', '加密记录的二进制字段长度或编码无效');
+}
+
+function kdfForSalt(salt: string): VaultKdf {
   return {
-    name: 'AES-256-GCM',
-    iv: toBase64(iv),
-    aad,
-    ciphertext: toBase64(new Uint8Array(encrypted)),
+    salt,
+    stages: [
+      { algorithm: 'PBKDF2-HMAC-SHA-256', iterations: 600_000, output_bytes: 32 },
+      { algorithm: 'Argon2id', version: 19, memory_kib: 65_536, iterations: 3, parallelism: 4, output_bytes: 32 },
+    ],
   };
 }
 
-async function decryptBytes(key: CryptoKey, section: CipherSection, expectedAad: string): Promise<Uint8Array> {
-  validateSection(section, expectedAad);
+function parseKdf(value: unknown): VaultKdf {
+  const kdf = record(value);
+  const expected = kdfForSalt(fixedBytes(kdf.salt, 16));
+  const stages = kdf.stages;
+  if (!Array.isArray(stages) || stages.length !== 2 || stages.some((value, index) => {
+    const stage = record(value);
+    const reference = expected.stages[index];
+    return Object.entries(reference).some(([field, expectedValue]) => stage[field] !== expectedValue);
+  })) {
+    throw new VaultError('invalid_envelope', '主密码派生顺序或参数不受支持');
+  }
+  return expected;
+}
+
+function parseDescriptor(row: Record<string, unknown>): GenerationDescriptor {
+  const key = record(row.public_key);
+  if (key.algorithm !== 'X25519') {
+    throw new VaultError('invalid_envelope', '公钥算法不受支持');
+  }
+  return {
+    vault_id: uuid(row.vault_id),
+    generation_id: uuid(row.generation_id),
+    kdf: parseKdf(row.kdf),
+    public_key: {
+      algorithm: 'X25519',
+      value: fixedBytes(key.value, 32),
+      fingerprint_sha256: fixedBytes(key.fingerprint_sha256, 32),
+    },
+  };
+}
+
+function parseSection(value: unknown): CipherSection {
+  const row = record(value);
+  if (row.algorithm !== 'AES-256-GCM' || typeof row.ciphertext !== 'string' || row.ciphertext.length < 24
+    || row.ciphertext.length % 4 !== 0) {
+    throw new VaultError('invalid_envelope', '记录密文段或算法无效');
+  }
+  return { algorithm: 'AES-256-GCM', nonce: fixedBytes(row.nonce, 12), ciphertext: row.ciphertext };
+}
+
+export function parseKeyring(value: unknown): Keyring {
+  const row = record(value);
+  if (row.format !== 'secret-vault-keyring' || row.keyring_version !== 1) {
+    throw new VaultError('invalid_envelope', 'keyring 格式或版本不受支持');
+  }
+  return { format: row.format, keyring_version: 1, ...parseDescriptor(row), created_at: timestamp(row.created_at) };
+}
+
+export function parseRecord(value: unknown): ItemContainer {
+  const row = record(value);
+  if (row.format !== 'secret-vault-item' || row.container_version !== 1) {
+    throw new VaultError('invalid_envelope', '条目容器格式或版本不受支持');
+  }
+  const wrap = record(row.key_wrap);
+  if (Object.entries(wrapSuite).some(([field, expected]) => wrap[field] !== expected)) {
+    throw new VaultError('invalid_envelope', '条目密钥封装格式不受支持');
+  }
+  const summary = parseSection(row.summary);
+  const secret = parseSection(row.secret);
+  if (summary.nonce === secret.nonce) {
+    throw new VaultError('invalid_envelope', '摘要与秘密使用了重复的 nonce');
+  }
+  return {
+    format: row.format,
+    container_version: 1,
+    ...parseDescriptor(row),
+    item_id: uuid(row.item_id),
+    record_version_id: uuid(row.record_version_id),
+    updated_at: timestamp(row.updated_at),
+    key_wrap: { ...wrapSuite, enc: fixedBytes(wrap.enc, 32), ciphertext: fixedBytes(wrap.ciphertext, 48) },
+    summary,
+    secret,
+  };
+}
+
+async function deriveRecipient(password: string, kdf: VaultKdf): Promise<CryptoKeyPair> {
+  const [{ iterations, output_bytes }, argon] = kdf.stages;
+  const salt = bufferOf(fromBase64(kdf.salt));
+  const encoded = encoder.encode(password);
+  let intermediate: Uint8Array | undefined;
+  let seed: Uint8Array | undefined;
   try {
-    const decrypted = await crypto.subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv: bufferOf(fromBase64(section.iv)),
-        additionalData: bufferOf(encoder.encode(expectedAad)),
-      },
-      key,
-      bufferOf(fromBase64(section.ciphertext)),
-    );
-    return new Uint8Array(decrypted);
-  } catch (error) {
-    throw new VaultError('invalid_envelope', '内容无法解密或已损坏', error);
+    const key = await crypto.subtle.importKey('raw', encoded, 'PBKDF2', false, ['deriveBits']);
+    intermediate = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, output_bytes * 8));
+    const { argon2idAsync } = await import('@noble/hashes/argon2.js');
+    seed = await argon2idAsync(intermediate, new Uint8Array(salt), {
+      version: argon.version, m: argon.memory_kib, t: argon.iterations, p: argon.parallelism, dkLen: argon.output_bytes,
+    });
+    return await kem.deriveKeyPair(seed);
+  } finally {
+    encoded.fill(0);
+    intermediate?.fill(0);
+    seed?.fill(0);
   }
 }
 
-export async function wrapDek(kek: CryptoKey, rawDek: Uint8Array, vault_id: string): Promise<CipherSection> {
-  return encryptBytes(kek, rawDek, keywrapAad(vault_id));
+async function describePublicKey(key: CryptoKey): Promise<GenerationDescriptor['public_key']> {
+  const bytes = await kem.serializePublicKey(key);
+  const fingerprint = await crypto.subtle.digest('SHA-256', bytes);
+  return { algorithm: 'X25519', value: toBase64(new Uint8Array(bytes)), fingerprint_sha256: toBase64(new Uint8Array(fingerprint)) };
 }
 
-export async function unwrapDek(kek: CryptoKey, section: CipherSection, vault_id: string): Promise<Uint8Array> {
-  try {
-    const raw = await decryptBytes(kek, section, keywrapAad(vault_id));
-    if (raw.length !== 32) {
-      throw new VaultError('invalid_envelope', '数据密钥长度不正确');
-    }
-    return raw;
-  } catch (error) {
-    if (error instanceof VaultError && error.code === 'invalid_envelope') {
-      throw new VaultError('unlock_failed', '主密码错误或密钥数据损坏', error);
-    }
-    throw error;
+export async function createKeyring(password: string, vaultId: string, generation: string): Promise<{ keyring: Keyring; recipient: CryptoKey }> {
+  const kdf = kdfForSalt(toBase64(randomBytes(16)));
+  const pair = await deriveRecipient(password, kdf);
+  const keyring: Keyring = {
+    format: 'secret-vault-keyring',
+    keyring_version: 1,
+    vault_id: vaultId,
+    generation_id: generation,
+    created_at: new Date().toISOString(),
+    kdf,
+    public_key: await describePublicKey(pair.publicKey),
+  };
+  return { keyring, recipient: pair.privateKey };
+}
+
+export async function unlockRecipient(password: string, descriptor: GenerationDescriptor): Promise<CryptoKey> {
+  const pair = await deriveRecipient(password, descriptor.kdf);
+  const actual = await describePublicKey(pair.publicKey);
+  if (actual.value !== descriptor.public_key.value || actual.fingerprint_sha256 !== descriptor.public_key.fingerprint_sha256) {
+    throw new VaultError('unlock_failed', '主密码错误或代际公钥损坏');
+  }
+  return pair.privateKey;
+}
+
+export function assertGeneration(record: ItemContainer, descriptor: GenerationDescriptor): void {
+  if (record.vault_id !== descriptor.vault_id || record.generation_id !== descriptor.generation_id
+    || canonicalJson(record.kdf) !== canonicalJson(descriptor.kdf)
+    || canonicalJson(record.public_key) !== canonicalJson(descriptor.public_key)) {
+    throw new VaultError('invalid_envelope', '条目和保险箱代际不一致');
   }
 }
 
-export async function encryptSection(key: CryptoKey, value: unknown, aad: string): Promise<CipherSection> {
-  return encryptBytes(key, encoder.encode(JSON.stringify(value)), aad);
+function recordAad(record: RecordHeader, purpose: 'wrap' | 'summary' | 'secret'): Uint8Array<ArrayBuffer> {
+  const { format, container_version, vault_id, generation_id, item_id, record_version_id, updated_at, kdf, public_key } = record;
+  const header = { format, container_version, vault_id, generation_id, item_id, record_version_id, updated_at, kdf, public_key };
+  return encoder.encode(canonicalJson({ purpose, header }));
 }
 
-export async function decryptSection<T>(key: CryptoKey, section: CipherSection, expectedAad: string): Promise<T> {
-  const bytes = await decryptBytes(key, section, expectedAad);
+async function encryptSection(key: CryptoKey, nonce: Uint8Array, value: unknown, aad: Uint8Array<ArrayBuffer>): Promise<CipherSection> {
+  const plaintext = encoder.encode(JSON.stringify(value));
   try {
-    return JSON.parse(decoder.decode(bytes)) as T;
+    const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: bufferOf(nonce), additionalData: aad }, key, plaintext);
+    return { algorithm: 'AES-256-GCM', nonce: toBase64(nonce), ciphertext: toBase64(new Uint8Array(ciphertext)) };
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+export async function sealRecord(keyring: Keyring, summary: ItemSummary, secret: ItemSecret): Promise<ItemContainer> {
+  const header: RecordHeader = {
+    format: 'secret-vault-item', container_version: 1, vault_id: keyring.vault_id, generation_id: keyring.generation_id,
+    item_id: summary.id, record_version_id: newUuid(), updated_at: summary.updated_at, kdf: keyring.kdf, public_key: keyring.public_key,
+  };
+  const raw = randomBytes(32);
+  try {
+    const dek = await crypto.subtle.importKey('raw', bufferOf(raw), 'AES-GCM', false, ['encrypt']);
+    const recipientPublicKey = await kem.deserializePublicKey(fromBase64(keyring.public_key.value));
+    const { enc, ct } = await suite.seal({ recipientPublicKey }, raw, recordAad(header, 'wrap'));
+    const key_wrap: KeyWrap = { ...wrapSuite, enc: toBase64(new Uint8Array(enc)), ciphertext: toBase64(new Uint8Array(ct)) };
+    const summaryNonce = randomBytes(12);
+    let secretNonce = randomBytes(12);
+    while (toBase64(summaryNonce) === toBase64(secretNonce)) secretNonce = randomBytes(12);
+    return {
+      ...header,
+      key_wrap,
+      summary: await encryptSection(dek, summaryNonce, summary, recordAad(header, 'summary')),
+      secret: await encryptSection(dek, secretNonce, secret, recordAad(header, 'secret')),
+    };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+export async function openRecordSection<T>(record: ItemContainer, recipientKey: CryptoKey, part: 'summary' | 'secret'): Promise<T> {
+  const wrap = record.key_wrap;
+  const section = record[part];
+  let raw: Uint8Array<ArrayBuffer> | undefined;
+  let plaintext: Uint8Array<ArrayBuffer> | undefined;
+  try {
+    raw = new Uint8Array(await suite.open({ recipientKey, enc: fromBase64(wrap.enc) }, fromBase64(wrap.ciphertext), recordAad(record, 'wrap')));
+    const dek = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+    plaintext = new Uint8Array(await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: bufferOf(fromBase64(section.nonce)), additionalData: recordAad(record, part) },
+      dek, bufferOf(fromBase64(section.ciphertext)),
+    ));
+    return JSON.parse(decoder.decode(plaintext)) as T;
   } catch (error) {
-    throw new VaultError('invalid_envelope', '解密内容不是合法 JSON', error);
+    throw new VaultError('invalid_envelope', '条目封装或密文认证失败', error);
+  } finally {
+    raw?.fill(0);
+    plaintext?.fill(0);
   }
 }
 
@@ -182,7 +305,7 @@ function normalizeJson(value: unknown): unknown {
   }
   if (value && typeof value === 'object') {
     const source = value as Record<string, unknown>;
-    const result: Record<string, unknown> = {};
+    const result: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(source).sort()) {
       if (source[key] !== undefined) {
         result[key] = normalizeJson(source[key]);

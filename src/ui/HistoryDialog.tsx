@@ -3,7 +3,7 @@ import type { HistoryEntry, HistoryVersionView } from '../vault/types';
 import { formatBytes, formatDateTime } from '../vault/format';
 import { Modal } from './Modal';
 import { Icon } from './Icons';
-import { ArticleBody } from './ItemDialog';
+import { ArticleBody } from './ArticleBody';
 
 interface HistoryDialogProps {
   title: string;
@@ -87,7 +87,7 @@ export function HistoryDialog({
                     <div className="note-box" dir="auto">{selected.secret.note || t('暂无备注')}</div>
                   </div>
                 ) : (
-                  <ArticleBody blocks={selected.secret.blocks} />
+                  <ArticleBody article={selected.secret} />
                 )}
               </>
             ) : null}

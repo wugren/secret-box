@@ -39,17 +39,8 @@ export function ItemCard({
   return (
     <article
       className={`card ${isPassword ? '' : 'article'}`}
-      onClick={onOpen}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          onOpen();
-        }
-      }}
-      role="button"
-      tabIndex={0}
-      aria-label={summary.name}
     >
+      <button className="card-open" type="button" onClick={onOpen} aria-label={summary.name} />
       <div className="card-top">
         <div className="service-icon" style={{ background: gradientFor(summary.name) }}>
           {isPassword ? badgeFor(summary.name) : <Icon name="file" />}

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "did": "did:bns:secret-box.wugren100",
   "name": "secret-box",
-  "version": "0.1.1",
+  "version": "0.1.4",
   "owner": "did:bns:wugren100",
   "author": "did:bns:wugren100",
   "show_name": "Secret Box",
@@ -32,7 +32,8 @@
         "data_policy": "app_data",
         "versioning": true,
         "quota_mib": 32,
-        "max_objects": 4096
+        "max_objects": 4096,
+        "lifecycle": [{ "rule": "expired_delete_marker" }]
       }
     }
   }

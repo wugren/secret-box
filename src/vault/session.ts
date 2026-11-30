@@ -1,33 +1,24 @@
 import {
-  DEFAULT_KDF_ITERATIONS,
+  assertGeneration,
   canonicalJson,
-  decryptSection,
-  deriveKek,
-  encryptSection,
-  fromBase64,
-  generateDek,
-  importDek,
+  createKeyring,
   newUuid,
-  randomBytes,
-  secretAad,
-  summaryAad,
-  toBase64,
-  unwrapDek,
-  wrapDek,
+  openRecordSection,
+  sealRecord,
+  unlockRecipient,
 } from './crypto';
 import {
   buildBackup,
+  openItemRecord,
   parseAndValidateBackup,
-  serializeBackup,
-  validateBackupWithPassword,
+  unlockBackup,
   validateSecret,
   validateSummary,
 } from './backup';
-import { isConflictError, messageOf, VaultError } from './errors';
-import { PasswordChangeRunner } from './password-change';
-import { itemIdFromBinding, VaultStorage } from './storage';
+import { messageOf, VaultError } from './errors';
+import { listGenerationVersions, readGenerationRecords, writeReplacementGeneration } from './password-change';
+import { itemIdFromBinding, VaultStorage, type WriteConditions } from './storage';
 import type {
-  BackupFile,
   HistoryEntry,
   HistoryVersionView,
   ImportResult,
@@ -39,7 +30,9 @@ import type {
   LoadIssue,
   PasswordChangeResult,
   Pointer,
+  StagedGeneration,
   StoredObject,
+  StoredPointer,
 } from './types';
 
 interface CacheEntry {
@@ -52,10 +45,6 @@ interface CacheEntry {
 
 function nowIso(): string {
   return new Date().toISOString();
-}
-
-function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -75,14 +64,13 @@ function normalizeName(name: string): string {
 async function switchPointer(
   storage: VaultStorage,
   pointer: Pointer,
-  conditions: { ifMatch?: string; ifNoneMatch?: string },
-  newGeneration: string,
-): Promise<StoredObject<Pointer>> {
+  generation: StagedGeneration,
+  previous?: StoredPointer,
+): Promise<StoredPointer> {
   try {
-    const written = await storage.writePointer(pointer, conditions);
-    return { value: pointer, version: written.version, etag: written.etag };
+    return await storage.publishPointer(pointer, generation, previous);
   } catch (error) {
-    let current: StoredObject<Pointer> | null;
+    let current: StoredPointer | null;
     try {
       current = await storage.readPointer();
     } catch (readError) {
@@ -92,20 +80,24 @@ async function switchPointer(
         readError,
       );
     }
-    if (current?.value.generation === newGeneration) {
+    if (current?.value.generation === pointer.generation) {
       return current;
     }
-    try {
-      await storage.deleteGeneration(newGeneration);
-    } catch (cleanupError) {
-      throw new VaultError(
-        'storage_unavailable',
-        `${messageOf(error)}；新代际清理也失败：${messageOf(cleanupError)}`,
-        error,
-      );
+    if (!(error instanceof VaultError) || error.code === 'storage_unavailable' || error.code === 'uncertain_state') {
+      throw new VaultError('uncertain_state', '指针切换结果不确定；新代际已保留，请重新加载确认', error);
     }
-    throw error;
+    return discardGeneration(storage, pointer.generation, error);
   }
+}
+
+async function discardGeneration(storage: VaultStorage, generation: string, error: unknown): Promise<never> {
+  try {
+    await storage.deleteGeneration(generation);
+  } catch (cleanupError) {
+    const code = error instanceof VaultError ? error.code : 'storage_unavailable';
+    throw new VaultError(code, `${messageOf(error)}；暂存代际清理失败：${messageOf(cleanupError)}`, error);
+  }
+  throw error;
 }
 
 function buildSecret(input: ItemInput): ItemSecret {
@@ -124,7 +116,12 @@ function buildSecret(input: ItemInput): ItemSecret {
   if (input.blocks.length === 0) {
     throw new VaultError('invalid_envelope', '文章正文不能为空');
   }
-  return { schema: 1, type: 'article', blocks: input.blocks };
+  return {
+    schema: 1,
+    type: 'article',
+    blocks: input.blocks,
+    ...(input.markdown === undefined ? {} : { markdown: input.markdown }),
+  };
 }
 
 function buildSummary(id: string, input: ItemInput, existing?: ItemSummary): ItemSummary {
@@ -144,93 +141,50 @@ function buildSummary(id: string, input: ItemInput, existing?: ItemSummary): Ite
 }
 
 export class VaultSession {
-  private readonly storage: VaultStorage;
-  private pointer: StoredObject<Pointer>;
-  private keyring: Keyring;
-  private kek: CryptoKey;
-  private dek: CryptoKey;
-  private vault_id: string;
-  private generation: string;
   private entries = new Map<string, CacheEntry>();
   private issues: LoadIssue[] = [];
-  private locked = false;
   private uncertain = false;
+  private cleanupStarted = false;
 
   private constructor(
-    storage: VaultStorage,
-    pointer: StoredObject<Pointer>,
-    keyring: Keyring,
-    kek: CryptoKey,
-    dek: CryptoKey,
-  ) {
-    this.storage = storage;
-    this.pointer = pointer;
-    this.keyring = keyring;
-    this.kek = kek;
-    this.dek = dek;
-    this.vault_id = keyring.vault_id;
-    this.generation = pointer.value.generation;
-  }
+    private readonly storage: VaultStorage,
+    private pointer: StoredPointer,
+    private keyring: Keyring,
+    private recipient: CryptoKey | null,
+  ) {}
 
   static async create(storage: VaultStorage, password: string): Promise<VaultSession> {
-    const vault_id = newUuid();
     const generation = newUuid();
-    const salt = randomBytes(16);
-    const rawDek = generateDek();
-    const kek = await deriveKek(password, salt);
-    const dek = await importDek(rawDek);
-    const now = nowIso();
-    const keyring: Keyring = {
-      format: 'secret-vault-keyring',
-      keyring_version: 1,
-      vault_id,
-      kdf: { name: 'PBKDF2-SHA-256', iterations: DEFAULT_KDF_ITERATIONS, salt: toBase64(salt) },
-      key_wrap: await wrapDek(kek, rawDek, vault_id),
-      created_at: now,
-      updated_at: now,
-    };
-    await storage.writeKeyring(generation, keyring);
-    const writtenKeyring = await storage.readKeyring(generation);
-    if (canonicalJson(writtenKeyring.value) !== canonicalJson(keyring)) {
-      let cleanupNote = '';
-      try {
-        await storage.deleteGeneration(generation);
-      } catch (cleanupError) {
-        cleanupNote = `；新代际清理也失败：${messageOf(cleanupError)}`;
-      }
-      throw new VaultError('storage_unavailable', `keyring 写入校验失败${cleanupNote}`);
-    }
-    const pointer: Pointer = {
-      format: 'secret-vault-pointer',
-      pointer_version: 1,
-      generation,
-      updated_at: now,
-    };
+    const { keyring, recipient } = await createKeyring(password, newUuid(), generation);
+    let staged: StagedGeneration;
     try {
-      const switched = await switchPointer(storage, pointer, { ifNoneMatch: '*' }, generation);
-      return new VaultSession(storage, switched, keyring, kek, dek);
+      staged = await storage.writeKeyring(keyring);
+      const written = await storage.readKeyring(generation);
+      if (written.version !== staged.version || canonicalJson(written.value) !== canonicalJson(keyring)) {
+        throw new VaultError('storage_unavailable', 'keyring 写入校验失败');
+      }
     } catch (error) {
-      throw error;
+      return discardGeneration(storage, generation, error);
     }
+    const pointer = await switchPointer(storage, {
+      format: 'secret-vault-pointer', pointer_version: 1, generation, updated_at: keyring.created_at,
+    }, staged);
+    return new VaultSession(storage, pointer, keyring, recipient);
   }
 
   static async unlock(
     storage: VaultStorage,
-    pointer: StoredObject<Pointer>,
-    keyring: StoredObject<Keyring>,
+    pointer: StoredPointer,
+    stored: StoredObject<Keyring>,
     password: string,
   ): Promise<VaultSession> {
-    if (keyring.value.format !== 'secret-vault-keyring' || keyring.value.keyring_version !== 1) {
-      throw new VaultError('invalid_envelope', 'keyring 版本不受支持');
+    const keyring = stored.value;
+    if (keyring.generation_id !== pointer.value.generation) {
+      throw new VaultError('invalid_envelope', '活动指针与 keyring 的代际不匹配');
     }
-    const kek = await deriveKek(
-      password,
-      fromBase64(keyring.value.kdf.salt),
-      keyring.value.kdf.iterations,
-    );
-    const rawDek = await unwrapDek(kek, keyring.value.key_wrap, keyring.value.vault_id);
-    const dek = await importDek(rawDek);
-    return new VaultSession(storage, pointer, keyring.value, kek, dek);
+    const recipient = await unlockRecipient(password, keyring);
+    await storage.requireActivePointer(keyring.generation_id);
+    return new VaultSession(storage, pointer, keyring, recipient);
   }
 
   get summaries(): ItemSummary[] {
@@ -242,130 +196,79 @@ export class VaultSession {
   }
 
   get isLocked(): boolean {
-    return this.locked;
+    return this.recipient === null;
   }
 
   get currentGeneration(): string {
-    return this.generation;
+    return this.keyring.generation_id;
   }
 
-  get pointerState(): StoredObject<Pointer> {
+  get pointerState(): StoredPointer {
     return this.pointer;
   }
 
   async loadList(): Promise<ItemSummary[]> {
-    this.assertActive();
-    const bindings = await this.storage.listItemBindings(this.generation);
+    const recipient = this.activeRecipient();
+    const keyring = this.keyring;
+    const generation = keyring.generation_id;
+    await this.storage.requireActivePointer(generation);
+    if (!this.cleanupStarted) {
+      this.cleanupStarted = true;
+      void this.storage.resumeCleanup().catch(() => undefined);
+    }
+    const bindings = await this.storage.listItemBindings(generation);
     const nextEntries = new Map<string, CacheEntry>();
     const issues: LoadIssue[] = [];
-    const seen = new Set<string>();
     for (const binding of bindings) {
+      this.assertSameSession(keyring, recipient);
       const id = itemIdFromBinding(binding);
-      if (seen.has(id)) {
-        continue;
-      }
-      seen.add(id);
+      if (nextEntries.has(id)) continue;
       try {
-        const stored = await this.storage.readContainer(this.generation, id, binding.version);
-        const summary = await decryptSection<ItemSummary>(
-          this.dek,
-          stored.value.summary,
-          summaryAad(this.vault_id, id),
-        );
-        const checked = validateSummary(summary, id);
-        nextEntries.set(id, {
-          summary: checked,
-          container: stored.value,
-          version: stored.version,
-          etag: stored.etag,
-        });
+        const stored = await this.storage.readContainer(generation, id, binding.version);
+        this.assertSameSession(keyring, recipient);
+        const summary = await this.readSummary(stored.value, keyring, recipient);
+        this.assertSameSession(keyring, recipient);
+        nextEntries.set(id, { summary, container: stored.value, version: stored.version, etag: stored.etag });
       } catch (error) {
+        this.assertSameSession(keyring, recipient);
         issues.push({ id, error });
       }
     }
+    await this.storage.requireActivePointer(generation);
+    this.assertSameSession(keyring, recipient);
     this.entries = nextEntries;
     this.issues = issues;
     return this.summaries.sort((left, right) => right.updated_at.localeCompare(left.updated_at));
   }
 
   async openSecret(id: string): Promise<ItemSecret> {
-    this.assertActive();
+    const recipient = this.activeRecipient();
+    const keyring = this.keyring;
     const entry = await this.ensureEntry(id);
-    if (entry.secret) {
-      return entry.secret;
-    }
-    const secret = await decryptSection<ItemSecret>(
-      this.dek,
-      entry.container.secret,
-      secretAad(this.vault_id, id),
-    );
-    const checked = validateSecret(secret, entry.summary.type);
-    entry.secret = checked;
-    return checked;
+    this.assertSameSession(keyring, recipient);
+    if (entry.secret) return entry.secret;
+    const value = await openRecordSection(entry.container, recipient, 'secret');
+    this.assertSameSession(keyring, recipient);
+    if (this.entries.get(id) !== entry) throw new VaultError('conflict', '条目已变更，请重新加载');
+    entry.secret = validateSecret(value, entry.summary.type);
+    return entry.secret;
   }
 
   async createItem(input: ItemInput): Promise<ItemSummary> {
-    this.assertActive();
-    await this.ensureCurrentGeneration();
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const id = newUuid();
-      const summary = buildSummary(id, input);
-      const secret = buildSecret(input);
-      const container = await this.buildContainer(id, summary, secret, nowIso());
-      try {
-        const written = await this.storage.writeContainer(this.generation, id, container, {
-          ifNoneMatch: '*',
-        });
-        const entry: CacheEntry = {
-          summary,
-          container,
-          version: written.version,
-          etag: written.etag,
-          secret,
-        };
-        this.entries.set(id, entry);
-        return summary;
-      } catch (error) {
-        lastError = error;
-        if (!isConflictError(error)) {
-          throw error;
-        }
-      }
-    }
-    throw lastError instanceof VaultError
-      ? lastError
-      : new VaultError('conflict', '条目 ID 冲突，请重试', lastError);
+    this.activeRecipient();
+    return this.save(buildSummary(newUuid(), input), buildSecret(input), { ifNoneMatch: '*' });
   }
 
   async updateItem(id: string, input: ItemInput): Promise<ItemSummary> {
-    this.assertActive();
-    await this.ensureCurrentGeneration();
     const entry = await this.ensureEntry(id);
-    if (entry.summary.type !== input.type) {
-      throw new VaultError('invalid_envelope', '不能修改条目类型');
-    }
-    const summary = buildSummary(id, input, entry.summary);
-    const secret = buildSecret(input);
-    const container = await this.buildContainer(id, summary, secret, summary.updated_at);
-    const written = await this.storage.writeContainer(this.generation, id, container, {
-      ifMatch: entry.etag,
-    });
-    entry.summary = summary;
-    entry.container = container;
-    entry.version = written.version;
-    entry.etag = written.etag;
-    entry.secret = secret;
-    return summary;
+    if (entry.summary.type !== input.type) throw new VaultError('invalid_envelope', '不能修改条目类型');
+    return this.save(buildSummary(id, input, entry.summary), buildSecret(input), { ifMatch: entry.etag });
   }
 
-  async updateSummary(
-    id: string,
-    patch: Partial<Pick<ItemSummary, 'favorite' | 'deleted' | 'tag' | 'name' | 'account'>>,
-  ): Promise<ItemSummary> {
-    this.assertActive();
-    await this.ensureCurrentGeneration();
+  async updateSummary(id: string, patch: Partial<Pick<ItemSummary, 'favorite' | 'deleted' | 'tag' | 'name' | 'account'>>): Promise<ItemSummary> {
     const entry = await this.ensureEntry(id);
+    const keyring = this.keyring;
+    const recipient = this.activeRecipient();
     const summary: ItemSummary = {
       ...entry.summary,
       ...patch,
@@ -373,24 +276,12 @@ export class VaultSession {
       tag: patch.tag !== undefined ? normalizeTag(patch.tag) : entry.summary.tag,
       updated_at: nowIso(),
     };
-    const nextSummary = await encryptSection(
-      this.dek,
-      summary,
-      summaryAad(this.vault_id, id),
-    );
-    const container: ItemContainer = {
-      ...entry.container,
-      summary: nextSummary,
-      updated_at: summary.updated_at,
-    };
-    const written = await this.storage.writeContainer(this.generation, id, container, {
-      ifMatch: entry.etag,
+    const secret = entry.secret ?? validateSecret(await openRecordSection(entry.container, recipient, 'secret'), entry.summary.type);
+    this.assertSameSession(keyring, recipient);
+    return this.save(summary, secret, { ifMatch: entry.etag }, {
+      cacheSecret: entry.secret !== undefined,
+      releaseStagingSlot: summary.deleted && !entry.summary.deleted,
     });
-    entry.summary = summary;
-    entry.container = container;
-    entry.version = written.version;
-    entry.etag = written.etag;
-    return summary;
   }
 
   async toggleFavorite(id: string): Promise<ItemSummary> {
@@ -402,140 +293,65 @@ export class VaultSession {
     return this.updateSummary(id, { deleted });
   }
 
-  async permanentDelete(id: string): Promise<void> {
-    this.assertActive();
-    await this.ensureCurrentGeneration();
+  async permanentDelete(id: string): Promise<{ cleanupPending: boolean }> {
     const entry = await this.ensureEntry(id);
-    await this.storage.deleteContainer(this.generation, id, { ifMatch: entry.etag });
-    this.entries.delete(id);
+    this.activeRecipient();
+    try {
+      const result = await this.storage.deleteActiveContainer(this.currentGeneration, id, entry.etag);
+      this.entries.delete(id);
+      return result;
+    } catch (error) {
+      this.handleWriteError(error);
+    }
   }
 
   async listHistory(id: string): Promise<HistoryEntry[]> {
-    this.assertActive();
-    const versions = (await this.storage.listContainerVersions(this.generation, id))
+    this.activeRecipient();
+    const versions = (await this.storage.listContainerVersions(this.currentGeneration, id))
       .filter((version) => !version.is_delete_marker)
       .sort((left, right) => right.version - left.version);
     return versions.map((version) => {
-      const metadataTime = version.metadata?.updated_at;
-      const created_at = metadataTime && Number.isFinite(Date.parse(metadataTime))
-        ? Date.parse(metadataTime)
-        : version.created_at;
-      return {
-        version: version.version,
-        created_at,
-        size: version.size,
-      };
+      const metadataTime = Date.parse(version.metadata?.updated_at ?? '');
+      return { version: version.version, created_at: Number.isFinite(metadataTime) ? metadataTime : version.created_at, size: version.size };
     });
   }
 
   async readHistoryVersion(id: string, version: number): Promise<HistoryVersionView> {
-    this.assertActive();
-    const stored = await this.storage.readContainer(this.generation, id, version);
-    const summary = validateSummary(
-      await decryptSection<ItemSummary>(
-        this.dek,
-        stored.value.summary,
-        summaryAad(this.vault_id, id),
-      ),
-      id,
-    );
-    const secret = validateSecret(
-      await decryptSection<ItemSecret>(
-        this.dek,
-        stored.value.secret,
-        secretAad(this.vault_id, id),
-      ),
-      summary.type,
-    );
-    return { version, summary, secret };
+    const recipient = this.activeRecipient();
+    const keyring = this.keyring;
+    const stored = await this.storage.readContainer(keyring.generation_id, id, version);
+    this.assertSameSession(keyring, recipient);
+    assertGeneration(stored.value, keyring);
+    const entry = await openItemRecord(stored.value, recipient);
+    this.assertSameSession(keyring, recipient);
+    return { version, ...entry };
   }
 
-  async exportBackup(onProgress?: (done: number, total: number) => void): Promise<string> {
-    this.assertActive();
-    const backup = await buildBackup(this.storage, this.generation, this.keyring, onProgress);
-    return serializeBackup(backup);
+  async exportBackup(onProgress?: (done: number, total: number) => void): Promise<Blob> {
+    this.activeRecipient();
+    const keyring = this.keyring;
+    const generation = keyring.generation_id;
+    const before = await this.storage.requireActivePointer(generation);
+    const archive = await buildBackup(this.storage, generation, keyring, onProgress);
+    const after = await this.storage.requireActivePointer(generation);
+    if (after.version !== before.version) throw new VaultError('conflict', '备份期间保险箱有变更，请重新导出');
+    return archive;
   }
 
-  async importBackup(text: string, backupPassword: string, confirmed: boolean): Promise<ImportResult> {
-    this.assertActive();
-    await this.ensureCurrentGeneration();
-    if (!confirmed) {
-      throw new VaultError('import_failed', '需要显式确认导入会覆盖当前数据');
-    }
-    const backup = await parseAndValidateBackup(text);
-    const { dek, rawDek } = await validateBackupWithPassword(backup, backupPassword);
-    const newGeneration = newUuid();
-    const oldGeneration = this.generation;
-    const now = nowIso();
-    const newKeyring: Keyring = {
-      format: 'secret-vault-keyring',
-      keyring_version: 1,
-      vault_id: backup.vault_id,
-      kdf: this.keyring.kdf,
-      key_wrap: await wrapDek(this.kek, rawDek, backup.vault_id),
-      created_at: now,
-      updated_at: now,
+  async importBackup(archive: Blob, backupPassword: string, targetPassword: string, confirmed: boolean): Promise<ImportResult> {
+    this.activeRecipient();
+    if (!confirmed) throw new VaultError('import_failed', '需要显式确认导入会覆盖当前数据');
+    const previous = await this.storage.requireActivePointer(this.currentGeneration);
+    const targetKeyring = this.keyring;
+    await unlockRecipient(targetPassword, targetKeyring);
+    const backup = await parseAndValidateBackup(archive);
+    const source = {
+      keyring: backup.keyring,
+      recipient: await unlockBackup(backup, backupPassword),
+      records: backup.items.flatMap((item) => item.versions.map(({ container }) => container)),
     };
-
-    try {
-      await this.storage.writeKeyring(newGeneration, newKeyring);
-      for (const item of backup.items) {
-        let first = true;
-        for (const version of item.versions) {
-          await this.storage.writeContainer(newGeneration, item.id, version.container, first ? { ifNoneMatch: '*' } : undefined);
-          first = false;
-        }
-      }
-      await this.verifyImportedGeneration(newGeneration, backup, newKeyring, rawDek, this.kek);
-      const verifiedRaw = await unwrapDek(this.kek, newKeyring.key_wrap, backup.vault_id);
-      if (!bytesEqual(verifiedRaw, rawDek)) {
-        throw new VaultError('import_failed', '导入后的密钥校验失败');
-      }
-    } catch (error) {
-      let cleanupNote = '';
-      try {
-        await this.storage.deleteGeneration(newGeneration);
-      } catch (cleanupError) {
-        cleanupNote = `；新代际清理也失败：${messageOf(cleanupError)}`;
-      }
-      throw error instanceof VaultError
-        ? new VaultError(error.code, `${error.message}${cleanupNote}`, error)
-        : new VaultError('import_failed', `${messageOf(error)}${cleanupNote}`, error);
-    }
-
-    const pointer: Pointer = {
-      format: 'secret-vault-pointer',
-      pointer_version: 1,
-      generation: newGeneration,
-      updated_at: now,
-    };
-    let switched: StoredObject<Pointer>;
-    try {
-      switched = await switchPointer(this.storage, pointer, { ifMatch: this.pointer.etag }, newGeneration);
-    } catch (error) {
-      if (error instanceof VaultError && error.code === 'uncertain_state') {
-        this.uncertain = true;
-      }
-      throw error;
-    }
-
-    this.generation = newGeneration;
-    this.vault_id = backup.vault_id;
-    this.keyring = newKeyring;
-    this.dek = dek;
-    this.pointer = switched;
-    this.entries.clear();
-    this.issues = [];
-
-    let cleanupWarning: string | undefined;
-    let cleanupGeneration: string | undefined;
-    try {
-      await this.storage.deleteGeneration(oldGeneration);
-    } catch (error) {
-      cleanupGeneration = oldGeneration;
-      cleanupWarning = `导入已生效，但旧数据清理未完成：${messageOf(error)}。旧密文在清理成功前可能仍可用旧主密码解密。`;
-    }
-    return { cleanupWarning, cleanupGeneration };
+    const target = await createKeyring(targetPassword, targetKeyring.vault_id, newUuid());
+    return this.replaceGeneration(previous, source, target);
   }
 
   async changePassword(
@@ -544,261 +360,133 @@ export class VaultSession {
     backupPromptAcknowledged: boolean,
     onProgress?: (done: number, total: number) => void,
   ): Promise<PasswordChangeResult> {
-    this.assertActive();
-    await this.ensureCurrentGeneration();
-    if (!backupPromptAcknowledged) {
-      throw new VaultError('password_change_failed', '修改主密码前需要确认已看到备份提示');
+    this.activeRecipient();
+    if (!backupPromptAcknowledged || !newPassword) {
+      throw new VaultError('password_change_failed', '修改主密码需要确认备份提示并填写新主密码');
     }
-    if (!newPassword) {
-      throw new VaultError('password_change_failed', '新主密码不能为空');
-    }
-    const currentKek = await deriveKek(
-      currentPassword,
-      fromBase64(this.keyring.kdf.salt),
-      this.keyring.kdf.iterations,
-    );
-    const oldRaw = await unwrapDek(currentKek, this.keyring.key_wrap, this.vault_id);
-    const oldDek = await importDek(oldRaw);
-
-    const newSalt = randomBytes(16);
-    const newKek = await deriveKek(newPassword, newSalt);
-    const newRawDek = generateDek();
-    const newDek = await importDek(newRawDek);
-    const newGeneration = newUuid();
-    const oldGeneration = this.generation;
-
-    let newKeyring: Keyring;
-    let runner: PasswordChangeRunner;
-    try {
-      runner = new PasswordChangeRunner(this.storage, {
-        oldGeneration,
-        oldKeyring: this.keyring,
-        oldDek,
-        newGeneration,
-        newSalt,
-        newKek,
-        newRawDek,
-        newDek,
-        onProgress,
-      });
-      newKeyring = await runner.run();
-    } catch (error) {
-      let cleanupNote = '';
-      try {
-        await this.storage.deleteGeneration(newGeneration);
-      } catch (cleanupError) {
-        cleanupNote = `；新代际清理也失败：${messageOf(cleanupError)}`;
-      }
-      throw error instanceof VaultError
-        ? new VaultError(error.code, `${error.message}${cleanupNote}`, error)
-        : new VaultError('password_change_failed', `${messageOf(error)}${cleanupNote}`, error);
-    }
-
-    let storedKeyring: StoredObject<Keyring>;
-    try {
-      storedKeyring = await this.storage.readKeyring(newGeneration);
-    } catch (error) {
-      let cleanupNote = '';
-      try {
-        await this.storage.deleteGeneration(newGeneration);
-      } catch (cleanupError) {
-        cleanupNote = `；新代际清理也失败：${messageOf(cleanupError)}`;
-      }
-      throw error instanceof VaultError
-        ? new VaultError(error.code, `${error.message}${cleanupNote}`, error)
-        : new VaultError('password_change_failed', `${messageOf(error)}${cleanupNote}`, error);
-    }
-    if (canonicalJson(storedKeyring.value) !== canonicalJson(newKeyring)) {
-      let cleanupNote = '';
-      try {
-        await this.storage.deleteGeneration(newGeneration);
-      } catch (cleanupError) {
-        cleanupNote = `；新代际清理也失败：${messageOf(cleanupError)}`;
-      }
-      throw new VaultError('password_change_failed', `新 keyring 回读不一致${cleanupNote}`);
-    }
-    const verifyKek = await deriveKek(
-      newPassword,
-      fromBase64(storedKeyring.value.kdf.salt),
-      storedKeyring.value.kdf.iterations,
-    );
-    const verifiedRaw = await unwrapDek(verifyKek, storedKeyring.value.key_wrap, this.vault_id);
-    if (!bytesEqual(verifiedRaw, newRawDek)) {
-      let cleanupNote = '';
-      try {
-        await this.storage.deleteGeneration(newGeneration);
-      } catch (cleanupError) {
-        cleanupNote = `；新代际清理也失败：${messageOf(cleanupError)}`;
-      }
-      throw new VaultError('password_change_failed', `新主密码校验失败${cleanupNote}`);
-    }
-
-    try {
-      await runner.assertUnchanged();
-    } catch (error) {
-      let cleanupNote = '';
-      try {
-        await this.storage.deleteGeneration(newGeneration);
-      } catch (cleanupError) {
-        cleanupNote = `；新代际清理也失败：${messageOf(cleanupError)}`;
-      }
-      throw error instanceof VaultError
-        ? new VaultError(error.code, `${error.message}${cleanupNote}`, error)
-        : new VaultError('password_change_failed', `${messageOf(error)}${cleanupNote}`, error);
-    }
-
-    const pointer: Pointer = {
-      format: 'secret-vault-pointer',
-      pointer_version: 1,
-      generation: newGeneration,
-      updated_at: nowIso(),
-    };
-    let switched: StoredObject<Pointer>;
-    try {
-      switched = await switchPointer(this.storage, pointer, { ifMatch: this.pointer.etag }, newGeneration);
-    } catch (error) {
-      if (error instanceof VaultError && error.code === 'uncertain_state') {
-        this.uncertain = true;
-      }
-      throw error;
-    }
-
-    this.generation = newGeneration;
-    this.keyring = newKeyring;
-    this.kek = newKek;
-    this.dek = newDek;
-    this.pointer = switched;
-    this.entries.clear();
-    this.issues = [];
-
-    let cleanupWarning: string | undefined;
-    let cleanupGeneration: string | undefined;
-    try {
-      await this.storage.deleteGeneration(oldGeneration);
-    } catch (error) {
-      cleanupGeneration = oldGeneration;
-      cleanupWarning = `密码已修改，但旧数据清理未完成：${messageOf(error)}。旧密文在清理成功前可能仍可用旧主密码解密。`;
-    }
-    return { cleanupWarning, cleanupGeneration };
+    const keyring = this.keyring;
+    const generation = keyring.generation_id;
+    const previous = await this.storage.requireActivePointer(generation);
+    const recipient = await unlockRecipient(currentPassword, keyring);
+    const plan = await listGenerationVersions(this.storage, generation);
+    const total = plan.reduce((count, item) => count + item.versions.length, 0);
+    const target = await createKeyring(newPassword, keyring.vault_id, newUuid());
+    let done = 0;
+    return this.replaceGeneration(previous, { keyring, recipient, records: readGenerationRecords(this.storage, generation, plan) }, target, () => {
+      done += 1;
+      onProgress?.(done, total);
+    });
   }
 
   async retryCleanup(generation: string): Promise<void> {
-    this.assertActive();
-    if (!UUID_RE.test(generation) || generation === this.generation) {
+    this.activeRecipient();
+    const active = await this.storage.requireActivePointer(this.currentGeneration);
+    if (!UUID_RE.test(generation) || generation === active.value.generation) {
       throw new VaultError('invalid_envelope', '不能清理当前代际或非法代际');
     }
-    await this.storage.deleteGeneration(generation);
+    await this.storage.cleanupRetiredGeneration(generation);
   }
 
   lock(): void {
-    this.locked = true;
-    this.kek = null as unknown as CryptoKey;
-    this.dek = null as unknown as CryptoKey;
+    this.recipient = null;
     this.entries.clear();
     this.issues = [];
   }
 
-  private assertActive(): void {
-    if (this.locked) {
-      throw new VaultError('locked', '保险箱已锁定');
-    }
-    if (this.uncertain) {
-      throw new VaultError('uncertain_state', '保险箱指针状态不确定，请重新加载确认');
+  private activeRecipient(): CryptoKey {
+    if (!this.recipient) throw new VaultError('locked', '保险箱已锁定');
+    if (this.uncertain) throw new VaultError('uncertain_state', '保险箱状态不确定，请重新加载确认');
+    return this.recipient;
+  }
+
+  private assertSameSession(keyring: Keyring, recipient: CryptoKey): void {
+    if (this.activeRecipient() !== recipient || this.keyring !== keyring) {
+      throw new VaultError('conflict', '保险箱代际已变更，请重新加载');
     }
   }
 
-  private async ensureCurrentGeneration(): Promise<void> {
-    this.assertActive();
-    try {
-      const current = await this.storage.readPointer();
-      if (!current || current.value.generation !== this.generation) {
-        this.uncertain = true;
-        throw new VaultError('conflict', '保险箱已在其他窗口更新，请重新加载');
-      }
-    } catch (error) {
-      if (error instanceof VaultError) {
-        throw error;
-      }
-      throw new VaultError('storage_unavailable', '无法确认当前保险箱指针', error);
-    }
-  }
-
-  private async verifyImportedGeneration(
-    generation: string,
-    backup: BackupFile,
-    expectedKeyring: Keyring,
-    expectedRawDek: Uint8Array,
-    kek: CryptoKey,
-  ): Promise<void> {
-    const storedKeyring = await this.storage.readKeyring(generation);
-    if (canonicalJson(storedKeyring.value) !== canonicalJson(expectedKeyring)) {
-      throw new VaultError('import_failed', '导入后 keyring 回读不一致');
-    }
-    const storedRawDek = await unwrapDek(kek, storedKeyring.value.key_wrap, backup.vault_id);
-    if (!bytesEqual(storedRawDek, expectedRawDek)) {
-      throw new VaultError('import_failed', '导入后 keyring 无法解包预期 DEK');
-    }
-    for (const item of backup.items) {
-      const versions = (await this.storage.listContainerVersions(generation, item.id))
-        .filter((version) => !version.is_delete_marker)
-        .sort((left, right) => left.version - right.version);
-      if (versions.length !== item.versions.length) {
-        throw new VaultError('import_failed', `导入后条目 ${item.id} 的版本数量不一致`);
-      }
-      for (let index = 0; index < item.versions.length; index += 1) {
-        const stored = await this.storage.readContainer(generation, item.id, versions[index].version);
-        if (canonicalJson(stored.value) !== canonicalJson(item.versions[index].container)) {
-          throw new VaultError('import_failed', `导入后条目 ${item.id} 版本 ${index + 1} 校验不一致`);
-        }
-      }
-    }
+  private async readSummary(container: ItemContainer, keyring: Keyring, recipient: CryptoKey): Promise<ItemSummary> {
+    assertGeneration(container, keyring);
+    const summary = validateSummary(await openRecordSection(container, recipient, 'summary'), container.item_id);
+    if (summary.updated_at !== container.updated_at) throw new VaultError('invalid_envelope', '条目摘要时间与记录头不一致');
+    return summary;
   }
 
   private async ensureEntry(id: string): Promise<CacheEntry> {
-    this.assertActive();
+    const recipient = this.activeRecipient();
+    const keyring = this.keyring;
     const cached = this.entries.get(id);
-    if (cached) {
-      return cached;
-    }
-    const stored = await this.storage.readContainer(this.generation, id);
-    const summary = await decryptSection<ItemSummary>(
-      this.dek,
-      stored.value.summary,
-      summaryAad(this.vault_id, id),
-    );
-    const checked = validateSummary(summary, id);
-    const entry: CacheEntry = {
-      summary: checked,
-      container: stored.value,
-      version: stored.version,
-      etag: stored.etag,
-    };
+    if (cached) return cached;
+    const stored = await this.storage.readContainer(keyring.generation_id, id);
+    const summary = await this.readSummary(stored.value, keyring, recipient);
+    this.assertSameSession(keyring, recipient);
+    const entry = { summary, container: stored.value, version: stored.version, etag: stored.etag };
     this.entries.set(id, entry);
     return entry;
   }
 
-  private async buildContainer(
-    id: string,
+  private async save(
     summary: ItemSummary,
     secret: ItemSecret,
-    updated_at: string,
-  ): Promise<ItemContainer> {
-    return {
-      format: 'secret-vault-item',
-      container_version: 1,
-      vault_id: this.vault_id,
-      item_id: id,
-      summary: await encryptSection(
-        this.dek,
-        summary,
-        summaryAad(this.vault_id, id),
-      ),
-      secret: await encryptSection(
-        this.dek,
-        secret,
-        secretAad(this.vault_id, id),
-      ),
-      updated_at,
-    };
+    options: WriteConditions,
+    { cacheSecret = true, releaseStagingSlot = false } = {},
+  ): Promise<ItemSummary> {
+    const recipient = this.activeRecipient();
+    const keyring = this.keyring;
+    const container = await sealRecord(keyring, summary, secret);
+    this.assertSameSession(keyring, recipient);
+    try {
+      const written = await this.storage.writeActiveContainer(keyring.generation_id, container, options, releaseStagingSlot);
+      if (this.recipient === recipient && this.keyring === keyring) {
+        this.entries.set(summary.id, { summary, container, ...written, ...(cacheSecret ? { secret } : {}) });
+      }
+      return summary;
+    } catch (error) {
+      return this.handleWriteError(error);
+    }
+  }
+
+  private handleWriteError(error: unknown): never {
+    if (error instanceof VaultError && error.code === 'uncertain_state') this.uncertain = true;
+    throw error;
+  }
+
+  private async replaceGeneration(
+    previous: StoredPointer,
+    source: Parameters<typeof writeReplacementGeneration>[1],
+    target: Parameters<typeof writeReplacementGeneration>[2],
+    onVersion?: () => void,
+  ): Promise<ImportResult> {
+    const generation = target.keyring.generation_id;
+    let staged: StagedGeneration;
+    try {
+      staged = await writeReplacementGeneration(this.storage, source, target, onVersion);
+      this.activeRecipient();
+    } catch (error) {
+      return discardGeneration(this.storage, generation, error);
+    }
+
+    try {
+      this.pointer = await switchPointer(this.storage, {
+        format: 'secret-vault-pointer', pointer_version: 1, generation, updated_at: nowIso(),
+      }, staged, previous);
+    } catch (error) {
+      return this.handleWriteError(error);
+    }
+
+    this.keyring = target.keyring;
+    if (!this.isLocked) this.recipient = target.recipient;
+    this.entries.clear();
+    this.issues = [];
+    const oldGeneration = previous.value.generation;
+    try {
+      await this.storage.cleanupRetiredGeneration(oldGeneration);
+      return {};
+    } catch (error) {
+      return {
+        cleanupGeneration: oldGeneration,
+        cleanupWarning: `新代际已生效，但旧代际清理未完成：${messageOf(error)}`,
+      };
+    }
   }
 }

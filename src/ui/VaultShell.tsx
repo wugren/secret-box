@@ -1,10 +1,14 @@
 import { useLocale } from '../i18n/LocaleProvider';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import type { Identity } from '../buckyos-client';
-import { errorText, message } from '../i18n/catalog';
+import { errorText, LocalizedError, message } from '../i18n/catalog';
 import type { LocalizedText, MessageKey } from '../i18n/catalog';
 import type { VaultSession } from '../vault/session';
+import { VaultError } from '../vault/errors';
 import type {
+  ArticleInput,
+  ArticleSecret,
   HistoryEntry,
   HistoryVersionView,
   ItemInput,
@@ -21,10 +25,14 @@ import {
 import { Icon } from './Icons';
 import { ItemCard } from './ItemCard';
 import { ItemDetailDialog, ItemEditorDialog, TagEditDialog } from './ItemDialog';
+import { ArticleWorkspace } from './ArticleWorkspace';
+import type { ArticleDraft, ArticleView } from './ArticleWorkspace';
+import { articleMarkdown } from './article-markdown';
 import { HistoryDialog } from './HistoryDialog';
 import { BackupDialog } from './BackupDialog';
+import { defaultBackupFilename, suffixedBackupFilename } from './backup-filename';
 import { ChangePasswordDialog } from './ChangePasswordDialog';
-import { ConfirmDialog } from './Modal';
+import { ConfirmDialog, ModalFeedback } from './Modal';
 import { ToastHost, useToasts } from './Toast';
 
 type AccountIdentity = Extract<Identity, { kind: 'account' }>;
@@ -43,23 +51,24 @@ type ModalState =
   | { kind: 'tag'; id: string }
   | { kind: 'backup' }
   | { kind: 'password' }
-  | { kind: 'confirm'; id: string; permanent: boolean };
+  | { kind: 'confirm'; id: string; permanent: boolean; quota?: true };
 
 const NAV_DEFS: Array<{ key: NavKey; label: MessageKey; shortLabel: MessageKey; icon: string }> = [
-  { key: 'all', label: '全部条目', shortLabel: '全部', icon: 'grid' },
   { key: 'password', label: '密码库', shortLabel: '密码', icon: 'key' },
   { key: 'article', label: '加密文章', shortLabel: '文章', icon: 'file' },
+  { key: 'all', label: '全部条目', shortLabel: '全部', icon: 'grid' },
   { key: 'fav', label: '收藏夹', shortLabel: '收藏夹', icon: 'star' },
   { key: 'deleted', label: '回收站', shortLabel: '回收站', icon: 'trash' },
 ];
 
-const PAGE_META: Record<NavKey, { title: MessageKey; subtitle: MessageKey }> = {
+const PAGE_META: Record<Exclude<NavKey, 'password' | 'article'>, { title: MessageKey; subtitle: MessageKey }> = {
   all: { title: '全部条目', subtitle: '你的秘密，已安全加密保存' },
-  password: { title: '密码库', subtitle: '账号凭据与访问密钥' },
-  article: { title: '加密文章', subtitle: '只有你能阅读的私密文字' },
   fav: { title: '收藏夹', subtitle: '标记为重要的条目' },
   deleted: { title: '回收站', subtitle: '已删除的条目，可恢复或永久删除' },
 };
+
+const SORT_LABELS = { updated: '最近更新', created: '最新创建', name: '名称排序' } as const;
+type SortMode = keyof typeof SORT_LABELS;
 
 async function writeClipboard(text: string): Promise<void> {
   if (navigator.clipboard && window.isSecureContext) {
@@ -79,11 +88,46 @@ async function writeClipboard(text: string): Promise<void> {
   }
 }
 
-function articleText(secret: ItemSecret): string {
-  if (secret.type === 'password') return secret.password;
-  return secret.blocks
-    .map((block) => (block.type === 'list' ? block.items.join('\n') : block.text))
-    .join('\n\n');
+async function pickBackupDirectory(): Promise<FileSystemDirectoryHandle | null> {
+  const browser = window as Window & {
+    showDirectoryPicker?: (options: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+  };
+  const unavailable = '当前页面无法选择备份目录，请在支持目录保存的浏览器中直接打开密匣';
+  if (!browser.showDirectoryPicker) throw new LocalizedError(unavailable);
+  try {
+    return await browser.showDirectoryPicker({ mode: 'readwrite' });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return null;
+    throw new LocalizedError(unavailable);
+  }
+}
+
+async function saveBackupArchive(directory: FileSystemDirectoryHandle, archive: Blob, fileName: string): Promise<string> {
+  const write = async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const name = attempt === 0 ? fileName : suffixedBackupFilename(fileName);
+      try {
+        await directory.getFileHandle(name);
+        continue;
+      } catch (error) {
+        if (!(error instanceof DOMException)) throw error;
+        if (error.name === 'TypeMismatchError') continue;
+        if (error.name !== 'NotFoundError') throw error;
+      }
+      const file = await directory.getFileHandle(name, { create: true });
+      if ((await file.getFile()).size !== 0) continue;
+      await archive.stream().pipeTo(await file.createWritable());
+      return name;
+    }
+    throw new Error('No available backup filename');
+  };
+
+  try {
+    // Serialize filename selection and writing across tabs of this app.
+    return await (navigator.locks ? navigator.locks.request('secret-box-backup-save', write) : write());
+  } catch {
+    throw new LocalizedError('无法保存备份，请重新选择保存目录');
+  }
 }
 
 export function VaultShell({ identity, session, onLock }: VaultShellProps) {
@@ -92,17 +136,21 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const [issues, setIssues] = useState<LoadIssue[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<LocalizedText | null>(null);
-  const [nav, setNav] = useState<NavKey>('all');
+  const [nav, setNav] = useState<NavKey>('password');
   const [segment, setSegment] = useState<SegmentKey>('all');
   const [query, setQuery] = useState('');
-  const [sortMode, setSortMode] = useState<'updated' | 'created' | 'name'>('updated');
+  const [sortMode, setSortMode] = useState<SortMode>('updated');
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<LocalizedText | null>(null);
   const [pendingCleanup, setPendingCleanup] = useState<string | null>(null);
   const [modal, setModal] = useState<ModalState>({ kind: 'none' });
   const [secretCache, setSecretCache] = useState<Map<string, ItemSecret>>(new Map());
   const [revealed, setRevealed] = useState<Set<string>>(new Set());
-  const [detailError, setDetailError] = useState<LocalizedText | null>(null);
+  const [detailError, setDetailError] = useState<{ id: string; message: LocalizedText } | null>(null);
+  const [articleView, setArticleView] = useState<ArticleView | null>(null);
+  const [articleDrafts, setArticleDrafts] = useState<Map<string | null, ArticleDraft>>(() => new Map());
+  const [articleSaving, setArticleSaving] = useState(false);
+  const [articleSaveError, setArticleSaveError] = useState<LocalizedText | null>(null);
   const [editorError, setEditorError] = useState<LocalizedText | null>(null);
   const [tagError, setTagError] = useState<LocalizedText | null>(null);
   const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
@@ -115,12 +163,20 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const lastActivity = useRef(Date.now());
   const locking = useRef(false);
   const busyRef = useRef<string | null>(null);
+  const articleRequest = useRef(0);
+  const articleSavePending = useRef(false);
+  const mobileManagement = useRef<HTMLDetailsElement>(null);
+  const detailEditRequest = useRef(0);
+  const historyRequest = useRef(0);
 
   useEffect(() => {
     busyRef.current = busy;
   }, [busy]);
 
   const reload = useCallback(async (): Promise<boolean> => {
+    articleRequest.current += 1;
+    setArticleView(null);
+    setArticleDrafts(new Map());
     setLoading(true);
     setLoadError(null);
     setSummaries([]);
@@ -148,11 +204,18 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     const touch = () => {
       lastActivity.current = Date.now();
     };
+    const lockOnPageExit = () => {
+      locking.current = true;
+      session.lock();
+      // The browser may cache this document with its current DOM and React state.
+      flushSync(onLock);
+    };
     window.addEventListener('pointerdown', touch, { passive: true });
     window.addEventListener('keydown', touch);
     window.addEventListener('touchstart', touch, { passive: true });
+    window.addEventListener('pagehide', lockOnPageExit);
     const timer = window.setInterval(() => {
-      if (busyRef.current !== null) {
+      if (busyRef.current !== null || articleSavePending.current) {
         lastActivity.current = Date.now();
         return;
       }
@@ -167,6 +230,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       window.removeEventListener('pointerdown', touch);
       window.removeEventListener('keydown', touch);
       window.removeEventListener('touchstart', touch);
+      window.removeEventListener('pagehide', lockOnPageExit);
       window.clearInterval(timer);
     };
   }, [notify, onLock, session]);
@@ -177,13 +241,15 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
   const loadSecret = useCallback(
     async (id: string): Promise<ItemSecret | null> => {
+      if (session.isLocked || locking.current) return null;
       const cached = secretCache.get(id);
       if (cached) return cached;
       const token = `secret:${id}`;
       setBusy(token);
       try {
         const secret = await session.openSecret(id);
-        setDetailError(null);
+        if (session.isLocked || locking.current) return null;
+        setDetailError((current) => current?.id === id ? null : current);
         setSecretCache((current) => {
           const next = new Map(current);
           next.set(id, secret);
@@ -191,7 +257,8 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
         });
         return secret;
       } catch (error) {
-        setDetailError(errorText(error));
+        if (session.isLocked || locking.current) return null;
+        setDetailError({ id, message: errorText(error) });
         notify(errorText(error), 'error');
         return null;
       } finally {
@@ -203,6 +270,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
   const copy = useCallback(
     async (text: string, label: MessageKey = '内容') => {
+      if (session.isLocked || locking.current) return;
       if (!text) {
         notify('没有可复制的内容', 'warn');
         return;
@@ -214,7 +282,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
         notify('复制失败', 'warn');
       }
     },
-    [notify],
+    [notify, session],
   );
 
   const handleReveal = async (summary: ItemSummary) => {
@@ -234,8 +302,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
   const handleCopyItem = async (summary: ItemSummary) => {
     const secret = await loadSecret(summary.id);
-    if (!secret) return;
-    await copy(articleText(secret), summary.type === 'password' ? '密码' : '全文');
+    if (secret?.type === 'password') await copy(secret.password, '密码');
   };
 
   const handleFavorite = async (summary: ItemSummary) => {
@@ -265,23 +332,31 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   };
 
   const handleDelete = (summary: ItemSummary) => {
+    detailEditRequest.current += 1;
     setModal({ kind: 'confirm', id: summary.id, permanent: summary.deleted });
   };
 
   const handleTagEdit = (summary: ItemSummary) => {
+    detailEditRequest.current += 1;
     setTagError(null);
     setModal({ kind: 'tag', id: summary.id });
   };
 
   const handleTagSave = async (tag: string) => {
     if (modal.kind !== 'tag') return;
+    const previousTag = summaries.find((summary) => summary.id === modal.id)?.tag;
     setTagError(null);
     setBusy('tag');
     try {
       const next = await session.updateSummary(modal.id, { tag });
       replaceSummary(next);
+      setArticleDrafts((current) => {
+        const draft = current.get(next.id);
+        if (!draft || draft.tag !== previousTag) return current;
+        return new Map(current).set(next.id, { ...draft, tag: next.tag });
+      });
       setModal({ kind: 'none' });
-      notify('标签已更新（未解密密码/正文）');
+      notify('标签已更新');
     } catch (error) {
       setTagError(errorText(error));
     } finally {
@@ -309,16 +384,38 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setBusy('delete');
     try {
       if (modal.permanent) {
-        await session.permanentDelete(modal.id);
+        const { cleanupPending } = await session.permanentDelete(modal.id);
         setSummaries((current) => current.filter((item) => item.id !== modal.id));
-        notify('条目已永久删除');
+        if (cleanupPending) notify('条目已移除，历史密文等待清理', 'warn');
+        else notify('条目已永久删除');
       } else {
         const next = await session.setDeleted(modal.id, true);
         replaceSummary(next);
         notify('条目已移入回收站');
       }
+      setSecretCache((current) => {
+        const next = new Map(current);
+        next.delete(modal.id);
+        return next;
+      });
+      setRevealed((current) => {
+        const next = new Set(current);
+        next.delete(modal.id);
+        return next;
+      });
+      articleRequest.current += 1;
+      setArticleView((current) => current?.id === modal.id ? null : current);
+      setArticleDrafts((current) => {
+        const next = new Map(current);
+        next.delete(modal.id);
+        return next;
+      });
       setModal({ kind: 'none' });
     } catch (error) {
+      if (!modal.permanent && error instanceof VaultError && error.code === 'quota_exceeded') {
+        setModal({ kind: 'confirm', id: modal.id, permanent: true, quota: true });
+        return;
+      }
       notify(message('删除失败：{error}', { error: { text: errorText(error) } }), 'error');
     } finally {
       setBusy(null);
@@ -327,11 +424,13 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   };
 
   const handleEdit = async (summary: ItemSummary) => {
+    const request = ++detailEditRequest.current;
     setEditorError(null);
     if (!secretCache.get(summary.id)) {
       const secret = await loadSecret(summary.id);
       if (!secret) return;
     }
+    if (detailEditRequest.current !== request || session.isLocked || locking.current) return;
     setModal({ kind: 'editor', mode: 'edit', id: summary.id, initialType: summary.type });
   };
 
@@ -345,14 +444,25 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
         setSummaries((current) => [next, ...current]);
         notify('已加密保存到保险箱');
       } else if (modal.id) {
-        const next = await session.updateItem(modal.id, input);
+        const id = modal.id;
+        const next = await session.updateItem(id, input);
         replaceSummary(next);
         setSecretCache((current) => {
           const copyMap = new Map(current);
-          copyMap.delete(modal.id as string);
+          copyMap.delete(id);
           return copyMap;
         });
+        setRevealed((current) => {
+          const nextRevealed = new Set(current);
+          nextRevealed.delete(id);
+          return nextRevealed;
+        });
         notify('修改已保存并重新加密');
+      }
+      if (input.type === 'password' && (modal.mode === 'create' || nav !== 'deleted')) {
+        setNav('password');
+        setSegment('all');
+        setQuery('');
       }
       setModal({ kind: 'none' });
     } catch (error) {
@@ -362,7 +472,116 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     }
   };
 
+  const closeMobileManagement = (restoreFocus: boolean) => {
+    const details = mobileManagement.current;
+    if (!details?.open) return;
+    details.open = false;
+    if (restoreFocus) details.querySelector('summary')?.focus();
+  };
+
+  const navigate = (next: NavKey) => {
+    if (articleSavePending.current) return;
+    closeMobileManagement(next !== 'password' && next !== 'article');
+    if (next === nav) return;
+    articleRequest.current += 1;
+    setArticleView(null);
+    setNav(next);
+    setSegment('all');
+    setQuery('');
+  };
+
+  const openArticle = (id: string) => {
+    if (articleSavePending.current) return;
+    if (articleView?.kind === 'read' && articleView.id === id) return;
+    navigate('article');
+    articleRequest.current += 1;
+    setArticleView({ kind: 'read', id, secret: null });
+  };
+
+  const decryptArticle = async () => {
+    if (articleView?.kind !== 'read' || articleView.secret || articleView.loading) return;
+    const { id } = articleView;
+    const request = ++articleRequest.current;
+    const isCurrent = () => articleRequest.current === request && !session.isLocked && !locking.current;
+    setArticleView({ kind: 'read', id, secret: null, loading: true });
+    try {
+      const secret = await session.openSecret(id);
+      if (!isCurrent()) return;
+      if (secret.type !== 'article') throw new VaultError('invalid_envelope', '条目类型错误');
+      setArticleView({ kind: 'read', id, secret });
+    } catch (error) {
+      if (isCurrent()) setArticleView({ kind: 'read', id, secret: null, error: errorText(error) });
+    }
+  };
+
+  const openArticleEditor = (summary?: ItemSummary, original?: ArticleSecret) => {
+    if (articleSavePending.current || loading) return;
+    const id = summary?.id ?? null;
+    navigate('article');
+    articleRequest.current += 1;
+    setArticleSaveError(null);
+    setArticleDrafts((current) => {
+      if (current.has(id)) return current;
+      return new Map(current).set(id, {
+        name: summary?.name ?? '',
+        tag: summary?.tag ?? '',
+        markdown: original ? articleMarkdown(original) : '',
+      });
+    });
+    setArticleView({ kind: 'edit', id, original });
+  };
+
+  const changeArticleDraft = useCallback((id: string | null, changes: Partial<ArticleDraft>) => {
+    setArticleDrafts((current) => {
+      const draft = current.get(id);
+      return draft ? new Map(current).set(id, { ...draft, ...changes }) : current;
+    });
+  }, []);
+
+  const leaveArticleView = () => {
+    if (articleSavePending.current) return;
+    articleRequest.current += 1;
+    if (articleView?.kind === 'edit' && articleView.id) {
+      setArticleView({ kind: 'read', id: articleView.id, secret: articleView.original ?? null });
+    } else {
+      setArticleView(null);
+    }
+  };
+
+  const saveArticle = async (input: ArticleInput) => {
+    if (articleView?.kind !== 'edit' || articleSavePending.current || busy !== null) return;
+    const { id } = articleView;
+    articleSavePending.current = true;
+    setArticleSaving(true);
+    setArticleSaveError(null);
+    try {
+      const next = id ? await session.updateItem(id, input) : await session.createItem(input);
+      if (session.isLocked || locking.current) return;
+      if (id) replaceSummary(next);
+      else setSummaries((current) => [next, ...current]);
+      setArticleDrafts((current) => {
+        const drafts = new Map(current);
+        drafts.delete(id);
+        return drafts;
+      });
+      setQuery('');
+      setArticleView({
+        kind: 'read',
+        id: next.id,
+        secret: { schema: 1, type: 'article', markdown: input.markdown, blocks: input.blocks },
+      });
+      notify(id ? '修改已保存并重新加密' : '已加密保存到保险箱');
+    } catch (error) {
+      if (!session.isLocked && !locking.current) setArticleSaveError(errorText(error));
+    } finally {
+      articleSavePending.current = false;
+      setArticleSaving(false);
+    }
+  };
+
   const handleHistory = async (summary: ItemSummary) => {
+    detailEditRequest.current += 1;
+    const request = ++historyRequest.current;
     setModal({ kind: 'history', id: summary.id });
     setHistoryEntries([]);
     setHistorySelected(null);
@@ -370,83 +589,86 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setHistoryLoading(true);
     try {
       const entries = await session.listHistory(summary.id);
+      if (historyRequest.current !== request) return;
       setHistoryEntries(entries);
       if (entries.length > 0) {
         const view = await session.readHistoryVersion(summary.id, entries[0].version);
-        setHistorySelected(view);
+        if (historyRequest.current === request) setHistorySelected(view);
       }
     } catch (error) {
-      setHistoryError(errorText(error));
+      if (historyRequest.current === request) setHistoryError(errorText(error));
     } finally {
-      setHistoryLoading(false);
+      if (historyRequest.current === request) setHistoryLoading(false);
     }
   };
 
   const handleHistorySelect = async (version: number) => {
     if (modal.kind !== 'history') return;
+    const request = ++historyRequest.current;
     const historyId = modal.id;
     setHistoryLoading(true);
     setHistoryError(null);
     try {
       const view = await session.readHistoryVersion(historyId, version);
-      setHistorySelected(view);
+      if (historyRequest.current === request) setHistorySelected(view);
     } catch (error) {
+      if (historyRequest.current !== request) return;
       setHistoryError(errorText(error));
       if ((error as { code?: string }).code === 'not_found') {
         try {
-          setHistoryEntries(await session.listHistory(historyId));
+          const entries = await session.listHistory(historyId);
+          if (historyRequest.current !== request) return;
+          setHistoryEntries(entries);
           setHistorySelected(null);
           notify('该历史版本已不存在，已刷新历史记录', 'warn');
         } catch (refreshError) {
-          setHistoryError(errorText(refreshError));
+          if (historyRequest.current === request) setHistoryError(errorText(refreshError));
         }
       }
     } finally {
-      setHistoryLoading(false);
+      if (historyRequest.current === request) setHistoryLoading(false);
     }
   };
 
-  const downloadBackup = (text: string) => {
-    const blob = new Blob([text], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    const now = new Date();
-    const pad = (value: number) => String(value).padStart(2, '0');
-    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    anchor.href = url;
-    anchor.download = `secret-box-backup-${stamp}.json`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleExport = async () => {
-    setBackupError(null);
+  const handleExport = async (requestedFileName?: string) => {
+    if (busy) return;
+    const setExportError = modal.kind === 'password' ? setPasswordError : setBackupError;
+    setExportError(null);
     setBusy('export');
-    setProgress('正在读取全部版本…');
     try {
-      const text = await session.exportBackup((done, total) => {
+      const fileName = requestedFileName ?? defaultBackupFilename();
+      if (fileName.length <= 4 || !fileName.toLowerCase().endsWith('.zip') || /[\x00-\x1f<>:"/\\|?*]/.test(fileName)) {
+        throw new LocalizedError('请输入有效的 .zip 文件名');
+      }
+
+      // The native picker needs the click's user activation.
+      const directory = await pickBackupDirectory();
+      if (!directory) return;
+
+      setProgress('正在读取全部版本…');
+      const archive = await session.exportBackup((done, total) => {
         setProgress(message('正在读取版本 {done}/{total}', { done, total }));
       });
-      downloadBackup(text);
-      notify('加密备份已导出');
+      setProgress('正在保存备份…');
+      const savedFileName = await saveBackupArchive(directory, archive, fileName);
+      notify(message('已导出加密备份 {fileName}', { fileName: savedFileName }));
     } catch (error) {
-      setBackupError(errorText(error));
-      notify(errorText(error), 'error');
+      const feedback = errorText(error);
+      setExportError(feedback);
+      notify(feedback, 'error');
     } finally {
       setBusy(null);
       setProgress(null);
     }
   };
 
-  const handleImport = async (text: string, password: string, confirmed: boolean) => {
+  const handleImport = async (archive: File, password: string, targetPassword: string, confirmed: boolean) => {
     setBackupError(null);
     setPendingCleanup(null);
     setBusy('import');
     setProgress('正在校验备份并写入新代际…');
     try {
-      const result = await session.importBackup(text, password, confirmed);
+      const result = await session.importBackup(archive, password, targetPassword, confirmed);
       setProgress('正在重新加载保险箱…');
       const reloaded = await reload();
       setModal({ kind: 'none' });
@@ -503,8 +725,12 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   };
 
   const filtered = useMemo(() => {
-    const list = filterItems(summaries, nav, segment, query);
-    return list.sort((left, right) => {
+    const articleQuery = nav === 'article' ? query.trim().toLowerCase() : '';
+    const list = filterItems(summaries, nav, segment, nav === 'article' ? '' : query);
+    const matches = articleQuery
+      ? list.filter(({ name, tag }) => name.toLowerCase().includes(articleQuery) || tag.toLowerCase().includes(articleQuery))
+      : list;
+    return matches.sort((left, right) => {
       if (sortMode === 'name') {
         return left.name.localeCompare(right.name, locale);
       }
@@ -523,8 +749,31 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     fav: active.filter((item) => item.favorite).length,
     deleted: summaries.length - active.length,
   };
-  const meta = PAGE_META[nav];
-  const sortLabel = sortMode === 'updated' ? '最近更新' : sortMode === 'created' ? '最新创建' : '名称排序';
+  const meta = nav === 'password' || nav === 'article' ? null : PAGE_META[nav];
+  const articleWorkspace = nav === 'article';
+  const primaryWorkspace = meta === null;
+  const createLabel = articleWorkspace ? '新建文章' : '新建密码';
+  const searchLabel = articleWorkspace ? '搜索文章标题、标签…' : '搜索名称、账号、标签…';
+  const createDisabled = loading || articleSaving || articleView?.kind === 'edit';
+  const openCreate = () => {
+    if (articleSaving || loading) return;
+    if (articleWorkspace) {
+      if (articleView?.kind !== 'edit') openArticleEditor();
+    } else {
+      setEditorError(null);
+      setModal({ kind: 'editor', mode: 'create', initialType: 'password' });
+    }
+  };
+  const openItem = (summary: ItemSummary) => {
+    if (summary.type === 'article' && !summary.deleted) {
+      openArticle(summary.id);
+      return;
+    }
+    detailEditRequest.current += 1;
+    setDetailError(null);
+    setModal({ kind: 'detail', id: summary.id });
+    if (summary.type === 'password') void loadSecret(summary.id);
+  };
   const initials = Array.from(identity.show_name || identity.did).slice(0, 2).join('').toUpperCase();
 
   const detailSummary = modal.kind === 'detail' ? summaries.find((item) => item.id === modal.id) : undefined;
@@ -534,6 +783,45 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const historySummary = modal.kind === 'history' ? summaries.find((item) => item.id === modal.id) : undefined;
   const tagSummary = modal.kind === 'tag' ? summaries.find((item) => item.id === modal.id) : undefined;
   const confirmSummary = modal.kind === 'confirm' ? summaries.find((item) => item.id === modal.id) : undefined;
+  const articleSummary = articleView?.id ? active.find((item) => item.id === articleView.id) : undefined;
+
+  const navItems = (items: typeof NAV_DEFS, mobile: boolean) => items.map((item) => (
+    <button
+      key={item.key}
+      className={`nav-item ${nav === item.key ? 'active' : ''}`}
+      type="button"
+      aria-current={nav === item.key ? 'page' : undefined}
+      onClick={() => navigate(item.key)}
+      disabled={articleSaving}
+    >
+      <Icon name={item.icon} /><span>{t(mobile ? item.shortLabel : item.label)}</span>
+      {mobile ? null : <span className="count">{number.format(counts[item.key])}</span>}
+    </button>
+  ));
+  const managementActions = (
+    <>
+      <button className="nav-item" type="button" disabled={articleSaving} onClick={() => {
+        setBackupError(null);
+        setModal({ kind: 'backup' });
+        closeMobileManagement(true);
+      }}>
+        <Icon name="download" /> {t('备份与恢复')}
+      </button>
+      <button className="nav-item" type="button" disabled={articleSaving} onClick={() => {
+        setPasswordError(null);
+        setModal({ kind: 'password' });
+        closeMobileManagement(true);
+      }}>
+        <Icon name="key" /> {t('修改主密码')}
+      </button>
+    </>
+  );
+
+  const createButton = (position: string) => (
+    <button className={`btn primary workspace-create ${position}`} type="button" onClick={openCreate} disabled={createDisabled}>
+      <Icon name="plus" /> {t(createLabel)}
+    </button>
+  );
 
   return (
     <>
@@ -544,37 +832,17 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
             <div className="logo-text"><strong>{t('密匣')}</strong><small>{t('加密保险箱')}</small></div>
           </div>
           <p className="nav-label">{t('保险箱')}</p>
-          <div className="nav-list">
-            {NAV_DEFS.map((item) => (
-              <button
-                key={item.key}
-                className={`nav-item ${nav === item.key ? 'active' : ''}`}
-                type="button"
-                onClick={() => {
-                  setNav(item.key);
-                  setSegment('all');
-                  setQuery('');
-                }}
-              >
-                <Icon name={item.icon} /> {t(item.label)}
-                <span className="count">{number.format(counts[item.key])}</span>
-              </button>
-            ))}
-          </div>
+          <nav className="nav-list" aria-label={t('保险箱')}>{navItems(NAV_DEFS.slice(0, 2), false)}</nav>
           <div className="nav-sep" />
           <p className="nav-label">{t('管理')}</p>
-          <div className="nav-list">
-            <button className="nav-item" type="button" onClick={() => { setBackupError(null); setModal({ kind: 'backup' }); }}>
-              <Icon name="download" /> {t('备份与恢复')}
-            </button>
-            <button className="nav-item" type="button" onClick={() => { setPasswordError(null); setModal({ kind: 'password' }); }}>
-              <Icon name="key" /> {t('修改主密码')}
-            </button>
-          </div>
+          <nav className="nav-list" aria-label={t('管理')}>
+            {navItems(NAV_DEFS.slice(2), false)}
+            {managementActions}
+          </nav>
           <div className="side-bottom">
             <div className="secure-box">
               <div className="row"><Icon name="shield" /> {t('保险箱已加密')}</div>
-              <p>{t('AES-256-GCM · 数据仅保存在 BuckyOS')}<br />{t('每条记录独立加密，按需解密')}</p>
+              <p>{t('AES-256-GCM · 数据仅保存在 BuckyOS')}</p>
             </div>
             <button className="lock-btn" type="button" onClick={handleLock} disabled={busy === 'import' || busy === 'password'}>
               <Icon name="logout" /> {t('立即锁定')}
@@ -583,32 +851,31 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
         </aside>
 
         <div className="main-wrap">
-          <header className="topbar">
+          <header className={`topbar${primaryWorkspace ? ' workspace-topbar' : ''}`}>
             <div className="mobile-brand"><Icon name="shield" /> {t('密匣')}</div>
+            {primaryWorkspace ? createButton('workspace-create-desktop') : null}
             <div className="search-box">
               <Icon name="search" />
               <input
                 type="search"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder={t('搜索名称、账号、标签…')}
+                placeholder={t(searchLabel)}
+                aria-label={t(searchLabel)}
               />
             </div>
             <div className="top-actions">
-              <button className="btn primary" type="button" onClick={() => setModal({ kind: 'editor', mode: 'create', initialType: 'password' })}>
-                <Icon name="plus" /> {t('新建条目')}
-              </button>
+              {createButton(primaryWorkspace ? 'workspace-create-mobile' : 'management-create')}
               <div className="avatar">{initials || 'S'}</div>
             </div>
           </header>
 
-          <main className="content">
-            <div className="page-head">
-              <div><h1>{t(meta.title)}</h1><p>{t(meta.subtitle)}</p></div>
-              <button className="btn ghost" type="button" onClick={() => setModal({ kind: 'editor', mode: 'create', initialType: 'password' })}>
-                <Icon name="plus" /> {t('添加')}
-              </button>
-            </div>
+          <main className="content" aria-label={primaryWorkspace ? t(articleWorkspace ? '加密文章' : '密码库') : undefined}>
+            {meta ? (
+              <div className="page-head">
+                <div><h1>{t(meta.title)}</h1><p>{t(meta.subtitle)}</p></div>
+              </div>
+            ) : null}
 
             {loading ? <div className="note-box" style={{ marginBottom: 18 }}>{t('正在加载保险箱摘要…')}</div> : null}
             {loadError ? (
@@ -651,25 +918,55 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
               </div>
             ) : null}
 
-            {nav !== 'fav' && nav !== 'deleted' ? (
-              <div className="toolbar">
-                <div className="segment">
-                  <button className={segment === 'all' ? 'active' : ''} type="button" onClick={() => setSegment('all')}><Icon name="grid" /> {t('全部')}</button>
-                  <button className={segment === 'password' ? 'active t' : ''} type="button" onClick={() => setSegment('password')}><Icon name="key" /> {t('密码')}</button>
-                  <button className={segment === 'article' ? 'active v' : ''} type="button" onClick={() => setSegment('article')}><Icon name="file" /> {t('文章')}</button>
+            {articleWorkspace ? (
+              <ArticleWorkspace
+                items={filtered}
+                count={counts.article}
+                loading={loading}
+                loadError={loadError}
+                onReload={() => void reload()}
+                view={articleView}
+                summary={articleSummary}
+                draft={articleView?.kind === 'edit' ? articleDrafts.get(articleView.id) : undefined}
+                saving={articleSaving}
+                saveBlocked={busy !== null}
+                saveError={articleSaveError}
+                onOpen={openArticle}
+                onCreate={openCreate}
+                onLeave={leaveArticleView}
+                onDecrypt={() => void decryptArticle()}
+                onHide={() => {
+                  articleRequest.current += 1;
+                  setArticleView((current) => current?.kind === 'read'
+                    ? { kind: 'read', id: current.id, secret: null }
+                    : current);
+                }}
+                onEdit={openArticleEditor}
+                onDraftChange={changeArticleDraft}
+                onSave={(input) => void saveArticle(input)}
+                onCopy={(text) => void copy(text, '全文')}
+                onDelete={handleDelete}
+                onHistory={(summary) => void handleHistory(summary)}
+                onFavorite={(summary) => void handleFavorite(summary)}
+                onEditTag={handleTagEdit}
+              />
+            ) : (
+              <>
+                <div className={nav === 'password' ? 'toolbar password-toolbar' : 'toolbar'}>
+                  {nav === 'all' ? (
+                  <div className="segment">
+                    <button className={segment === 'all' ? 'active' : ''} type="button" aria-pressed={segment === 'all'} onClick={() => setSegment('all')}><Icon name="grid" /> {t('全部')}</button>
+                    <button className={segment === 'password' ? 'active t' : ''} type="button" aria-pressed={segment === 'password'} onClick={() => setSegment('password')}><Icon name="key" /> {t('密码')}</button>
+                    <button className={segment === 'article' ? 'active v' : ''} type="button" aria-pressed={segment === 'article'} onClick={() => setSegment('article')}><Icon name="file" /> {t('文章')}</button>
+                  </div>
+                  ) : null}
+                  <select className="sort-btn" aria-label={t('排序')} value={sortMode} onChange={(event) => setSortMode(event.target.value as SortMode)}>
+                    {Object.entries(SORT_LABELS).map(([value, label]) => <option value={value} key={value}>{t(label)}</option>)}
+                  </select>
                 </div>
-                <button
-                  className="sort-btn"
-                  type="button"
-                  onClick={() => setSortMode((current) => current === 'updated' ? 'created' : current === 'created' ? 'name' : 'updated')}
-                >
-                  <Icon name="clock" /> {t(sortLabel)} <Icon name="down" />
-                </button>
-              </div>
-            ) : null}
 
-            <div className="grid">
-              {filtered.length === 0 ? (
+                <div className="grid">
+              {filtered.length === 0 && !loadError ? (
                 <div className="empty">
                   <Icon name="search" />
                   <h3>{loading ? t('正在加载…') : t('没有找到匹配的条目')}</h3>
@@ -684,11 +981,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
                       summary={summary}
                       secret={revealed.has(summary.id) && secret?.type === 'password' ? secret.password : undefined}
                       busy={busy === `secret:${summary.id}`}
-                      onOpen={() => {
-                        setDetailError(null);
-                        setModal({ kind: 'detail', id: summary.id });
-                        if (summary.type === 'password') void loadSecret(summary.id);
-                      }}
+                      onOpen={() => openItem(summary)}
                       onReveal={() => void handleReveal(summary)}
                       onCopy={() => void handleCopyItem(summary)}
                       onFavorite={() => void handleFavorite(summary)}
@@ -724,38 +1017,50 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
                     </article>
                   ))
                 : null}
-            </div>
+                </div>
+              </>
+            )}
           </main>
 
-          <nav className="mobile-nav five">
-            {NAV_DEFS.map((item) => (
-              <button
-                key={item.key}
-                className={nav === item.key ? 'active' : ''}
-                type="button"
-                onClick={() => {
-                  setNav(item.key);
-                  setSegment('all');
-                  setQuery('');
-                }}
-              >
-                <Icon name={item.icon} /><span>{t(item.shortLabel)}</span>
-              </button>
-            ))}
+          <nav className="mobile-nav workspace-mobile-nav" aria-label={t('保险箱')}>
+            {navItems(NAV_DEFS.slice(0, 2), true)}
+            <details className="mobile-management" ref={mobileManagement} onKeyDown={(event) => {
+              if (event.key !== 'Escape' || !event.currentTarget.open) return;
+              event.preventDefault();
+              event.currentTarget.open = false;
+              event.currentTarget.querySelector('summary')?.focus();
+            }}>
+              <summary className={nav === 'password' || nav === 'article' ? '' : 'active'}><Icon name="grid" /><span>{t('管理')}</span></summary>
+              <div className="mobile-management-panel">
+                {navItems(NAV_DEFS.slice(2), false)}
+                {managementActions}
+                <button className="nav-item" type="button" onClick={handleLock}>
+                  <Icon name="logout" /> {t('立即锁定')}
+                </button>
+              </div>
+            </details>
           </nav>
-          <button className="fab" type="button" onClick={() => setModal({ kind: 'editor', mode: 'create', initialType: 'password' })} aria-label={t('新建')}>
-            <Icon name="plus" />
-          </button>
+          {articleView?.kind !== 'edit' ? (
+            <button className="fab" type="button" onClick={openCreate} aria-label={t(createLabel)} disabled={createDisabled}>
+              <Icon name="plus" />
+            </button>
+          ) : null}
         </div>
       </div>
 
+      <ModalFeedback.Provider value={<ToastHost toasts={toasts} />}>
       {detailSummary ? (
         <ItemDetailDialog
+          key={detailSummary.id}
           summary={detailSummary}
           secret={detailSecret}
           loading={busy === `secret:${detailSummary.id}`}
-          error={detailError && t(detailError)}
-          onClose={() => { setModal({ kind: 'none' }); setDetailError(null); }}
+          error={detailError?.id === detailSummary.id ? t(detailError.message) : null}
+          onClose={() => {
+            detailEditRequest.current += 1;
+            setModal({ kind: 'none' });
+            setDetailError(null);
+          }}
           onDecrypt={() => void loadSecret(detailSummary.id)}
           onHideSecret={() => {
             setSecretCache((current) => {
@@ -795,7 +1100,12 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
           loading={historyLoading}
           error={historyError && t(historyError)}
           onSelect={(version) => void handleHistorySelect(version)}
-          onClose={() => { setModal({ kind: 'none' }); setHistoryEntries([]); setHistorySelected(null); }}
+          onClose={() => {
+            historyRequest.current += 1;
+            setModal({ kind: 'none' });
+            setHistoryEntries([]);
+            setHistorySelected(null);
+          }}
         />
       ) : null}
 
@@ -833,10 +1143,14 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
       {modal.kind === 'confirm' && confirmSummary ? (
         <ConfirmDialog
+          key={`${modal.id}:${modal.permanent ? 'permanent' : 'trash'}`}
           title={modal.permanent ? t('永久删除条目') : t('移入回收站')}
           message={
             modal.permanent
-              ? t('永久删除“{name}”？当前条目会被移除；旧桶版本可能物理保留，但 App 不再提供入口。', { name: confirmSummary.name })
+              ? <>
+                {modal.quota && <p>{t('存储空间不足，无法移入回收站。')}</p>}
+                {t('永久删除“{name}”及其历史版本？此操作无法撤销。', { name: confirmSummary.name })}
+              </>
               : t('将“{name}”移入回收站？历史版本会保留，可随时恢复。', { name: confirmSummary.name })
           }
           confirmLabel={modal.permanent ? t('永久删除') : t('移入回收站')}
@@ -847,7 +1161,8 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
         />
       ) : null}
 
-      <ToastHost toasts={toasts} />
+      </ModalFeedback.Provider>
+      {modal.kind === 'none' ? <ToastHost toasts={toasts} /> : null}
     </>
   );
 }

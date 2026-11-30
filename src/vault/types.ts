@@ -29,35 +29,60 @@ export interface ArticleSecret {
   schema: 1;
   type: 'article';
   blocks: ContentBlock[];
+  markdown?: string;
 }
 
 export type ItemSecret = PasswordSecret | ArticleSecret;
 
 export interface CipherSection {
-  name: 'AES-256-GCM';
-  iv: string;
-  aad: string;
+  algorithm: 'AES-256-GCM';
+  nonce: string;
   ciphertext: string;
 }
 
-export interface ItemContainer {
+export interface KeyWrap {
+  algorithm: 'HPKE';
+  mode: 0;
+  kem_id: 32;
+  kdf_id: 1;
+  aead_id: 2;
+  enc: string;
+  ciphertext: string;
+}
+
+export interface VaultKdf {
+  salt: string;
+  stages: [
+    { algorithm: 'PBKDF2-HMAC-SHA-256'; iterations: 600000; output_bytes: 32 },
+    { algorithm: 'Argon2id'; version: 19; memory_kib: 65536; iterations: 3; parallelism: 4; output_bytes: 32 },
+  ];
+}
+
+export interface GenerationDescriptor {
+  vault_id: string;
+  generation_id: string;
+  kdf: VaultKdf;
+  public_key: { algorithm: 'X25519'; value: string; fingerprint_sha256: string };
+}
+
+export interface RecordHeader extends GenerationDescriptor {
   format: 'secret-vault-item';
   container_version: 1;
-  vault_id: string;
   item_id: string;
-  summary: CipherSection;
-  secret: CipherSection;
+  record_version_id: string;
   updated_at: string;
 }
 
-export interface Keyring {
+export interface ItemContainer extends RecordHeader {
+  key_wrap: KeyWrap;
+  summary: CipherSection;
+  secret: CipherSection;
+}
+
+export interface Keyring extends GenerationDescriptor {
   format: 'secret-vault-keyring';
   keyring_version: 1;
-  vault_id: string;
-  kdf: { name: 'PBKDF2-SHA-256'; iterations: number; salt: string };
-  key_wrap: CipherSection;
   created_at: string;
-  updated_at: string;
 }
 
 export interface Pointer {
@@ -71,6 +96,14 @@ export interface StoredObject<T> {
   value: T;
   version: number;
   etag: string;
+}
+
+export interface StoredPointer extends StoredObject<Pointer> {
+  objId: string;
+}
+
+export interface StagedGeneration extends StoredObject<Keyring> {
+  objId: string;
 }
 
 export interface HistoryEntry {
@@ -105,6 +138,7 @@ export interface ArticleInput {
   name: string;
   tag: string;
   blocks: ContentBlock[];
+  markdown?: string;
 }
 
 export type ItemInput = PasswordInput | ArticleInput;
@@ -115,15 +149,10 @@ export interface BackupItem {
   versions: Array<{ original_version: number; container: ItemContainer }>;
 }
 
-export interface BackupFile {
-  format: 'secret-vault-backup';
-  backup_version: 1;
-  exported_at: string;
+export interface BackupData {
   vault_id: string;
-  source_generation: string;
   keyring: Keyring;
   items: BackupItem[];
-  checksum: string;
 }
 
 export interface ImportResult {
