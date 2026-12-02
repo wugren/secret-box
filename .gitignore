@@ -1,5 +1,7 @@
 node_modules/
 web/dist/
+extension/dist/
+extension/releases/
 dapp_dist/
 plan.json
 *.pikg

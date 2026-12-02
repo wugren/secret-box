@@ -65,19 +65,30 @@ export interface GenerationDescriptor {
   public_key: { algorithm: 'X25519'; value: string; fingerprint_sha256: string };
 }
 
-export interface RecordHeader extends GenerationDescriptor {
+interface RecordDescriptor extends GenerationDescriptor {
   format: 'secret-vault-item';
-  container_version: 1;
   item_id: string;
   record_version_id: string;
   updated_at: string;
 }
 
-export interface ItemContainer extends RecordHeader {
+type EncryptedRecordHeader = RecordDescriptor & { container_version: 1 };
+export type PasswordMetadata = Omit<ItemSummary, 'type'> & { type: 'password'; url: string };
+export type PasswordRecordHeader = RecordDescriptor & { container_version: 2; metadata: PasswordMetadata };
+export type RecordHeader = EncryptedRecordHeader | PasswordRecordHeader;
+
+export interface EncryptedItemContainer extends EncryptedRecordHeader {
   key_wrap: KeyWrap;
   summary: CipherSection;
   secret: CipherSection;
 }
+
+export interface PasswordItemContainer extends PasswordRecordHeader {
+  key_wrap: KeyWrap;
+  secret: CipherSection;
+}
+
+export type ItemContainer = EncryptedItemContainer | PasswordItemContainer;
 
 export interface Keyring extends GenerationDescriptor {
   format: 'secret-vault-keyring';
@@ -85,11 +96,15 @@ export interface Keyring extends GenerationDescriptor {
   created_at: string;
 }
 
+export type LockedItemDirectory = Record<string, { name: string; objId: string }>;
+export type LockedPasswordItem = { id: string; name: string; account?: string; tag?: string };
+
 export interface Pointer {
   format: 'secret-vault-pointer';
   pointer_version: 1;
   generation: string;
   updated_at: string;
+  lockedDirectory?: LockedItemDirectory;
 }
 
 export interface StoredObject<T> {

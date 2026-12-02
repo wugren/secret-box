@@ -7,6 +7,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:extension": "tsc -p extension/tsconfig.json && node extension/build.mjs",
+    "pack:extension": "npm run build:extension -- --pack",
     "preview": "vite preview",
     "pikg:doctor": "buckyos pikg doctor",
     "pikg:build": "buckyos pikg build ./dapp_meta",
@@ -31,6 +33,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@types/chrome": "^0.3.9",
     "@types/react": "^19.2.2",
     "@types/react-dom": "^19.2.2",
     "@vitejs/plugin-react": "^6.3.0",

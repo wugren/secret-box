@@ -1,0 +1,264 @@
+import { useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent } from 'react';
+import { createRoot } from 'react-dom/client';
+import { ask } from './protocol';
+import type { HintQuery, HintState, HintView, SaveMode, SaveResult } from './protocol';
+import './styles.css';
+
+const hintId = location.hash.slice(1);
+
+export function Hint() {
+  const [view, setView] = useState<HintView & { tracePresentation?: boolean }>();
+  const [result, setResult] = useState<SaveResult>();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [selection, setSelection] = useState('');
+  const [accountEdit, setAccountEdit] = useState<string>();
+  const [passwordEdit, setPasswordEdit] = useState<string>();
+  const [query, setQuery] = useState<{ prefix: string; revision: number }>();
+  const root = useRef<HTMLElement>(null);
+  const refreshing = useRef<Promise<void> | null>(null);
+  const refreshFailed = useRef(false);
+  const lastRefreshMessage = useRef(0);
+  const reportedPresentation = useRef(false);
+
+  function refresh() {
+    refreshing.current ??= ask<HintView & { tracePresentation?: boolean }>({ type: 'hint-view', hintId }).then((next) => {
+      refreshFailed.current = false;
+      setView(next);
+      setSelection(next.kind === 'save' && next.account && next.updates.length === 1 ? next.updates[0].id : '');
+      setResult(next.kind === 'save' ? next.result : undefined);
+      setError('');
+      if (next.kind === 'save' && next.action === 'none') void dismiss();
+    }, (reason: unknown) => {
+      refreshFailed.current = true;
+      const message = reason instanceof Error ? reason.message : '提示已失效';
+      if (window.parent === window && /(?:提示|待保存登录)已失效|待保存登录页面已变化/u.test(message)) {
+        location.replace(chrome.runtime.getURL('popup.html'));
+        return;
+      }
+      setError(message);
+      window.parent.postMessage({ type: 'secret-box-unavailable' }, '*');
+    }).finally(() => { refreshing.current = null; });
+    return refreshing.current;
+  }
+
+  function buttons() {
+    return Array.from(root.current?.querySelectorAll<HTMLButtonElement>('button[data-option]:not(:disabled)') ?? []);
+  }
+
+  useEffect(() => {
+    if (!hintId) return;
+    void refresh();
+    if (window.parent === window) return;
+    const box = root.current;
+    if (!box) return;
+    const observer = new ResizeObserver(() => {
+      window.parent.postMessage({ type: 'secret-box-size', height: box.getBoundingClientRect().height + 2 }, '*');
+    });
+    observer.observe(box);
+    function message(event: MessageEvent) {
+      if (event.source !== window.parent || event.data?.hintId !== hintId) return;
+      if (event.data.type === 'secret-box-refresh' && Date.now() - lastRefreshMessage.current > 750) {
+        lastRefreshMessage.current = Date.now();
+        void refresh();
+      }
+      if (event.data?.type === 'secret-box-focus') {
+        const options = buttons();
+        (event.data.last ? options.at(-1) : options[0])?.focus();
+      }
+      const request = event.data as Partial<HintQuery>;
+      if (request.type === 'secret-box-query' && typeof request.prefix === 'string' && request.prefix.length <= 1000 &&
+          typeof request.revision === 'number' && Number.isSafeInteger(request.revision)) {
+        const { prefix, revision } = request as HintQuery;
+        setQuery((previous) => !previous || revision > previous.revision ? { prefix, revision } : previous);
+      }
+    }
+    function blur() {
+      window.parent.postMessage({ type: 'secret-box-leave' }, '*');
+    }
+    async function retryWhenVisible(event: Event) {
+      if (!event.isTrusted || document.visibilityState !== 'visible') return;
+      // An in-flight read may have failed while this tab was in the background.
+      await refreshing.current;
+      if (refreshFailed.current && document.visibilityState === 'visible') await refresh();
+    }
+    window.addEventListener('message', message);
+    window.addEventListener('blur', blur);
+    document.addEventListener('visibilitychange', retryWhenVisible);
+    window.parent.postMessage({ type: 'secret-box-ready' }, '*');
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('message', message);
+      window.removeEventListener('blur', blur);
+      document.removeEventListener('visibilitychange', retryWhenVisible);
+    };
+  }, []);
+
+  const prefix = query?.prefix.toLowerCase() ?? '';
+  const accounts = view?.kind === 'accounts' ? view.accounts.filter(({ account }) =>
+    account.toLowerCase().startsWith(prefix)) : [];
+  const hasSuggestions = accounts.length > 0;
+  useEffect(() => {
+    if (!view?.tracePresentation || view.kind !== 'save' || view.action === 'none' || reportedPresentation.current) return;
+    reportedPresentation.current = true;
+    void ask({ type: 'login-hint-rendered', hintId }).catch(() => undefined);
+  }, [view]);
+
+  useEffect(() => {
+    if (query && (view || error) && view?.kind !== 'save') {
+      window.parent.postMessage({ type: 'secret-box-state', revision: query.revision, hasSuggestions } satisfies HintState, '*');
+    }
+  }, [query, view, error, hasSuggestions]);
+
+  async function dismiss() {
+    try {
+      await ask({ type: 'hint-dismiss', hintId });
+    } catch {
+      // The parent can still remove an expired hint.
+    }
+    if (window.parent === window) window.close();
+    else window.parent.postMessage({ type: 'secret-box-dismissed' }, '*');
+  }
+
+  async function act(action: () => Promise<unknown>) {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '操作失败，请重试');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function save(mode: SaveMode, itemId?: string) {
+    const next = await ask<SaveResult>({ type: 'hint-save', hintId, mode, itemId });
+    if (next.state === 'failed') await refresh();
+    setResult(next);
+  }
+
+  function keydown(event: KeyboardEvent<HTMLElement>) {
+    if (!event.nativeEvent.isTrusted) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      void dismiss();
+    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && view?.kind !== 'save') {
+      const options = buttons();
+      if (!options.length) return;
+      event.preventDefault();
+      const current = options.indexOf(document.activeElement as HTMLButtonElement);
+      const next = current < 0 ? (event.key === 'ArrowUp' ? options.length - 1 : 0) :
+        (current + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+      options[next].focus();
+    }
+  }
+
+  const verifyClick = (action: () => void) => (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (event.nativeEvent.isTrusted) action();
+  };
+  const saveView = view?.kind === 'save' ? view : undefined;
+  const saved = result?.state === 'saved';
+  const unknown = result?.state === 'unknown';
+  const updates = saveView?.action === 'update';
+  const needsUnlock = saveView?.action === 'unlock';
+  const unavailable = saveView?.action === 'unavailable';
+  function submit(mode: SaveMode) {
+    const itemId = mode === 'update' ? selection : undefined;
+    void act(() => save(mode, itemId));
+  }
+
+  function applyEdit() {
+    void act(async () => {
+      const next = await ask<HintView>({ type: 'hint-edit', hintId,
+        edit: { account: accountEdit, password: passwordEdit } });
+      if (next.kind !== 'save') return;
+      setAccountEdit(undefined);
+      setPasswordEdit(undefined);
+      setView(next);
+      setSelection(next.account && next.updates.length === 1 ? next.updates[0].id : '');
+      setResult(next.result);
+      if (next.action === 'none') void dismiss();
+    });
+  }
+
+  if (saveView?.action === 'none') return null;
+
+  return <main className="hint" ref={root} onKeyDown={keydown}>
+    <header className="hint-header">
+      <span className="brand-mark" aria-hidden="true">密</span>
+      <strong>{saveView ? saved ? '密匣' : updates ? '更新密码' : '保存登录信息' : '密匣账号'}</strong>
+      <button className="icon-button" aria-label="关闭" onClick={verifyClick(() => void dismiss())}>×</button>
+    </header>
+    {error && <p role="alert" className="notice error">{error}</p>}
+    {!view && !error && <p role="status" className="muted">正在载入…</p>}
+    {view?.kind === 'accounts' && accounts.length > 0 &&
+      <div className="rows hint-accounts" aria-label="本站保存的账号">
+        {accounts.map((item) => <button key={item.id} className="row" data-option disabled={busy}
+          onClick={verifyClick(() => void act(() => ask({ type: 'hint-fill', hintId, itemId: item.id })))}>
+          <span className="avatar" aria-hidden="true">{item.account.slice(0, 1).toUpperCase()}</span>
+          <span className="row-label"><strong>{item.name}</strong><small>{item.account}</small></span>
+        </button>)}
+      </div>}
+    {saveView && <>
+      <dl className="credentials">
+        <div><dt>站点</dt><dd>{saveView.origin}</dd></div>
+        <div><dt>账号</dt><dd>{saveView.account || '未填写账号'}</dd></div>
+        <div><dt>密码</dt><dd aria-label="密码已遮挡">••••••••</dd></div>
+      </dl>
+      {result && <p role="status" className={`notice ${saved ? 'success' : 'error'}`}>{result.message}</p>}
+      {!saved && <>
+        {!unknown && <p className="muted">请在确认网站接受登录后继续。</p>}
+        {!unknown && (accountEdit !== undefined ? <>
+          <label className="field">账号
+            <input value={accountEdit} onChange={(event) => setAccountEdit(event.target.value)} />
+          </label>
+          {passwordEdit !== undefined ? <label className="field">密码
+            <input type="password" value={passwordEdit} autoComplete="new-password"
+              onChange={(event) => setPasswordEdit(event.target.value)} />
+          </label> : saveView.canEditPassword && <button className="link" disabled={busy}
+            onClick={verifyClick(() => setPasswordEdit(''))}>修改密码</button>}
+          <button className="link" disabled={busy || !accountEdit.trim() || passwordEdit === ''}
+            onClick={verifyClick(applyEdit)}>应用修改</button>
+          <button className="link" disabled={busy} onClick={verifyClick(() => {
+            setAccountEdit(undefined);
+            setPasswordEdit(undefined);
+          })}>取消修改</button>
+        </> : <button className="link" disabled={busy}
+          onClick={verifyClick(() => setAccountEdit(saveView.account))}>修改登录信息</button>)}
+        {updates && !unknown && <label className="field">更新的条目
+          <select value={selection} onChange={(event) => setSelection(event.target.value)}>
+            <option value="" disabled>选择条目</option>
+            {saveView.updates.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.account}</option>)}
+          </select>
+        </label>}
+        {needsUnlock && !unknown && <button className="link" disabled={busy}
+          onClick={verifyClick(() => void act(async () => {
+            await ask({ type: 'hint-unlock', hintId });
+            if (window.parent === window) window.close();
+          }))}>解锁以比较已有账号</button>}
+        {unavailable && !unknown && <p role="status" className="notice error">部分保险箱条目暂时无法读取。</p>}
+        <div className="actions">
+          <button className="button" disabled={busy} onClick={verifyClick(() => void dismiss())}>
+            {updates ? '保留原密码' : '忽略'}
+          </button>
+          {unknown ? result.retry && <button className="button primary" disabled={busy}
+            onClick={verifyClick(() => { if (result.retry) submit(result.retry); })}>
+              {result.retry === 'update' ? '重试更新' : '重试保存'}
+            </button> :
+            unavailable ? <button className="button primary" disabled={busy}
+              onClick={verifyClick(() => void act(refresh))}>重试读取</button> :
+            !needsUnlock && <button className="button primary"
+              disabled={busy || accountEdit !== undefined || (updates ? !selection : !saveView.account.trim())}
+              onClick={verifyClick(() => submit(updates ? 'update' : 'new'))}>
+              {updates ? '更新密码' : '保存登录信息'}
+            </button>}
+        </div>
+      </>}
+    </>}
+  </main>;
+}
+
+createRoot(document.getElementById('root')!).render(<Hint />);

@@ -1,4 +1,4 @@
-import { openRecordSection } from './crypto';
+import { openRecordSection, verifyPasswordMetadata } from './crypto';
 import { VaultError } from './errors';
 import type { ContentBlock, ItemContainer, ItemInput, ItemSecret, ItemSummary } from './types';
 
@@ -142,6 +142,11 @@ export function buildSummary(id: string, input: ItemInput, existing?: ItemSummar
 }
 
 export async function openItemSummary(container: ItemContainer, recipient: CryptoKey): Promise<ItemSummary> {
+  if (container.container_version === 2) {
+    await verifyPasswordMetadata(container, recipient);
+    const { url: _url, ...summary } = container.metadata;
+    return summary;
+  }
   const summary = validateSummary(await openRecordSection(container, recipient, 'summary'), container.item_id);
   if (summary.updated_at !== container.updated_at) {
     throw new VaultError('invalid_envelope', '条目摘要时间与记录头不一致');
@@ -149,8 +154,21 @@ export async function openItemSummary(container: ItemContainer, recipient: Crypt
   return summary;
 }
 
+export async function openItemSecret(container: ItemContainer, recipient: CryptoKey, type: ItemSummary['type']): Promise<ItemSecret> {
+  const secret = validateSecret(await openRecordSection(container, recipient, 'secret'), type);
+  if (container.container_version === 2 && secret.type === 'password') {
+    return { ...secret, url: container.metadata.url };
+  }
+  return secret;
+}
+
 export async function openItemRecord(container: ItemContainer, recipient: CryptoKey): Promise<{ summary: ItemSummary; secret: ItemSecret }> {
+  if (container.container_version === 2) {
+    const secret = await openItemSecret(container, recipient, 'password');
+    const { url: _url, ...summary } = container.metadata;
+    return { summary, secret };
+  }
   const summary = await openItemSummary(container, recipient);
-  const secret = validateSecret(await openRecordSection(container, recipient, 'secret'), summary.type);
+  const secret = await openItemSecret(container, recipient, summary.type);
   return { summary, secret };
 }

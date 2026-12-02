@@ -74,6 +74,11 @@ elif len(sys.argv) == 3 and sys.argv[1] == "package":
     check_package(Path(sys.argv[2]))
 elif sys.argv[1:] == ["browser"]:
     run_npm("ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=test_dir)
-    run_npm("test", cwd=test_dir)
+    run_npm("test", "--", "launch.spec.mjs", cwd=test_dir)
+elif sys.argv[1:] in (["extension"], ["extension-navigation"]):
+    run_npm("run", "build:extension")
+    run_npm("ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=test_dir)
+    spec = "extension-navigation.spec.mjs" if sys.argv[1] == "extension-navigation" else "extension.spec.mjs"
+    run_npm("exec", "--", "playwright", "test", spec, "--workers", "3", cwd=test_dir)
 else:
-    raise SystemExit("Usage: run.py build | web | package [--built | PIKG] | browser")
+    raise SystemExit("Usage: run.py build | web | package [--built | PIKG] | browser | extension | extension-navigation")

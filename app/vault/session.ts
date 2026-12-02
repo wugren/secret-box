@@ -87,7 +87,7 @@ export class VaultSession extends SharedVaultSession {
     const keyring = this.keyring;
     const generation = keyring.generation_id;
     const before = await this.storage.requireActivePointer(generation);
-    const archive = await buildBackup(this.storage, generation, keyring, onProgress);
+    const archive = await buildBackup(this.storage, generation, keyring, () => this.activeRecipient(), onProgress);
     const after = await this.storage.requireActivePointer(generation);
     if (after.version !== before.version) throw new VaultError('conflict', '备份期间保险箱有变更，请重新导出');
     return archive;

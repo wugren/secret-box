@@ -2,7 +2,7 @@
   "schema_version": 1,
   "did": "did:bns:secret-box.wugren100",
   "name": "secret-box",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "owner": "did:bns:wugren100",
   "author": "did:bns:wugren100",
   "show_name": "Secret Box",

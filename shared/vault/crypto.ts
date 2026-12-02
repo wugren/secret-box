@@ -2,7 +2,8 @@ import { Aes256Gcm, CipherSuite, HkdfSha256 } from '@hpke/core';
 import { DhkemX25519HkdfSha256 } from '@hpke/dhkem-x25519';
 import { VaultError } from './errors';
 import type {
-  CipherSection, GenerationDescriptor, ItemContainer, ItemSecret, ItemSummary, Keyring, KeyWrap, RecordHeader, VaultKdf,
+  CipherSection, EncryptedItemContainer, GenerationDescriptor, ItemContainer, ItemSecret, ItemSummary, Keyring, KeyWrap,
+  PasswordItemContainer, PasswordMetadata, PasswordRecordHeader, RecordHeader, VaultKdf,
 } from './types';
 
 const encoder = new TextEncoder();
@@ -18,7 +19,7 @@ function bufferOf(bytes: Uint8Array): ArrayBuffer {
   return copy;
 }
 
-export function randomBytes(length: number): Uint8Array {
+export function randomBytes(length: number): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(length);
   crypto.getRandomValues(bytes);
   return bytes;
@@ -145,31 +146,49 @@ export function parseKeyring(value: unknown): Keyring {
   return { format: row.format, keyring_version: 1, ...parseDescriptor(row), created_at: timestamp(row.created_at) };
 }
 
+function parsePasswordMetadata(value: unknown, id: string, updatedAt: string): PasswordMetadata {
+  const row = record(value);
+  if (row.schema !== 1 || row.type !== 'password' || row.id !== id || row.updated_at !== updatedAt
+    || typeof row.name !== 'string' || !row.name || typeof row.account !== 'string'
+    || typeof row.tag !== 'string' || typeof row.url !== 'string'
+    || typeof row.favorite !== 'boolean' || typeof row.deleted !== 'boolean'
+    || typeof row.created_at !== 'string' || !row.created_at) {
+    throw new VaultError('invalid_envelope', '密码条目元数据无效');
+  }
+  return {
+    schema: 1, type: 'password', id, name: row.name, account: row.account, tag: row.tag, url: row.url,
+    favorite: row.favorite, deleted: row.deleted, created_at: row.created_at, updated_at: updatedAt,
+  };
+}
+
 export function parseRecord(value: unknown): ItemContainer {
   const row = record(value);
-  if (row.format !== 'secret-vault-item' || row.container_version !== 1) {
+  if (row.format !== 'secret-vault-item' || (row.container_version !== 1 && row.container_version !== 2)) {
     throw new VaultError('invalid_envelope', '条目容器格式或版本不受支持');
   }
   const wrap = record(row.key_wrap);
   if (Object.entries(wrapSuite).some(([field, expected]) => wrap[field] !== expected)) {
     throw new VaultError('invalid_envelope', '条目密钥封装格式不受支持');
   }
-  const summary = parseSection(row.summary);
   const secret = parseSection(row.secret);
-  if (summary.nonce === secret.nonce) {
-    throw new VaultError('invalid_envelope', '摘要与秘密使用了重复的 nonce');
-  }
-  return {
-    format: row.format,
-    container_version: 1,
+  const common = {
     ...parseDescriptor(row),
     item_id: uuid(row.item_id),
     record_version_id: uuid(row.record_version_id),
     updated_at: timestamp(row.updated_at),
-    key_wrap: { ...wrapSuite, enc: fixedBytes(wrap.enc, 32), ciphertext: fixedBytes(wrap.ciphertext, 48) },
-    summary,
-    secret,
   };
+  const key_wrap = { ...wrapSuite, enc: fixedBytes(wrap.enc, 32), ciphertext: fixedBytes(wrap.ciphertext, 48) };
+  if (row.container_version === 2) {
+    return {
+      format: row.format, container_version: 2, ...common, key_wrap, secret,
+      metadata: parsePasswordMetadata(row.metadata, common.item_id, common.updated_at),
+    };
+  }
+  const summary = parseSection(row.summary);
+  if (summary.nonce === secret.nonce) {
+    throw new VaultError('invalid_envelope', '摘要与秘密使用了重复的 nonce');
+  }
+  return { format: row.format, container_version: 1, ...common, key_wrap, summary, secret };
 }
 
 async function deriveRecipient(password: string, kdf: VaultKdf): Promise<CryptoKeyPair> {
@@ -223,6 +242,15 @@ export async function unlockRecipient(password: string, descriptor: GenerationDe
   return pair.privateKey;
 }
 
+export async function verifyPublicKeyFingerprint(descriptor: GenerationDescriptor): Promise<void> {
+  const { value, fingerprint_sha256: fingerprint } = descriptor.public_key;
+  const bytes = fromBase64(value);
+  const actual = await crypto.subtle.digest('SHA-256', bufferOf(bytes));
+  if (bytes.length !== 32 || toBase64(new Uint8Array(actual)) !== fingerprint) {
+    throw new VaultError('invalid_envelope', '保险箱活动公钥校验失败');
+  }
+}
+
 export function assertGeneration(record: ItemContainer, descriptor: GenerationDescriptor): void {
   if (record.vault_id !== descriptor.vault_id || record.generation_id !== descriptor.generation_id
     || canonicalJson(record.kdf) !== canonicalJson(descriptor.kdf)
@@ -234,7 +262,9 @@ export function assertGeneration(record: ItemContainer, descriptor: GenerationDe
 function recordAad(record: RecordHeader, purpose: 'wrap' | 'summary' | 'secret'): Uint8Array<ArrayBuffer> {
   const { format, container_version, vault_id, generation_id, item_id, record_version_id, updated_at, kdf, public_key } = record;
   const header = { format, container_version, vault_id, generation_id, item_id, record_version_id, updated_at, kdf, public_key };
-  return encoder.encode(canonicalJson({ purpose, header }));
+  return encoder.encode(canonicalJson({
+    purpose, header: record.container_version === 2 ? { ...header, metadata: record.metadata } : header,
+  }));
 }
 
 async function encryptSection(key: CryptoKey, nonce: Uint8Array, value: unknown, aad: Uint8Array<ArrayBuffer>): Promise<CipherSection> {
@@ -247,17 +277,28 @@ async function encryptSection(key: CryptoKey, nonce: Uint8Array, value: unknown,
   }
 }
 
-export async function sealRecord(keyring: Keyring, summary: ItemSummary, secret: ItemSecret): Promise<ItemContainer> {
-  const header: RecordHeader = {
-    format: 'secret-vault-item', container_version: 1, vault_id: keyring.vault_id, generation_id: keyring.generation_id,
-    item_id: summary.id, record_version_id: newUuid(), updated_at: summary.updated_at, kdf: keyring.kdf, public_key: keyring.public_key,
+function recordHeader(keyring: Keyring, summary: ItemSummary, recordVersionId: string) {
+  return {
+    format: 'secret-vault-item' as const, vault_id: keyring.vault_id, generation_id: keyring.generation_id,
+    item_id: summary.id, record_version_id: recordVersionId, updated_at: summary.updated_at, kdf: keyring.kdf, public_key: keyring.public_key,
   };
+}
+
+async function wrapRecordKey(header: RecordHeader, raw: Uint8Array<ArrayBuffer>): Promise<KeyWrap> {
+  const recipientPublicKey = await kem.deserializePublicKey(fromBase64(header.public_key.value));
+  const { enc, ct } = await suite.seal({ recipientPublicKey }, raw, recordAad(header, 'wrap'));
+  return { ...wrapSuite, enc: toBase64(new Uint8Array(enc)), ciphertext: toBase64(new Uint8Array(ct)) };
+}
+
+export async function sealEncryptedRecord(
+  keyring: Keyring, summary: ItemSummary, secret: ItemSecret, recordVersionId = newUuid(),
+): Promise<EncryptedItemContainer> {
+  const { format, ...descriptor } = recordHeader(keyring, summary, recordVersionId);
+  const header = { format, container_version: 1 as const, ...descriptor };
   const raw = randomBytes(32);
   try {
     const dek = await crypto.subtle.importKey('raw', bufferOf(raw), 'AES-GCM', false, ['encrypt']);
-    const recipientPublicKey = await kem.deserializePublicKey(fromBase64(keyring.public_key.value));
-    const { enc, ct } = await suite.seal({ recipientPublicKey }, raw, recordAad(header, 'wrap'));
-    const key_wrap: KeyWrap = { ...wrapSuite, enc: toBase64(new Uint8Array(enc)), ciphertext: toBase64(new Uint8Array(ct)) };
+    const key_wrap = await wrapRecordKey(header, raw);
     const summaryNonce = randomBytes(12);
     let secretNonce = randomBytes(12);
     while (toBase64(summaryNonce) === toBase64(secretNonce)) secretNonce = randomBytes(12);
@@ -272,13 +313,46 @@ export async function sealRecord(keyring: Keyring, summary: ItemSummary, secret:
   }
 }
 
-export async function openRecordSection<T>(record: ItemContainer, recipientKey: CryptoKey, part: 'summary' | 'secret'): Promise<T> {
+export async function sealRecord(keyring: Keyring, summary: ItemSummary, secret: ItemSecret): Promise<ItemContainer> {
+  if (secret.type === 'article') return sealEncryptedRecord(keyring, summary, secret);
+
+  const header: PasswordRecordHeader = {
+    ...recordHeader(keyring, summary, newUuid()), container_version: 2,
+    metadata: parsePasswordMetadata({ ...summary, url: secret.url }, summary.id, summary.updated_at),
+  };
+  const raw = randomBytes(32);
+  try {
+    const dek = await crypto.subtle.importKey('raw', bufferOf(raw), 'AES-GCM', false, ['encrypt']);
+    const key_wrap = await wrapRecordKey(header, raw);
+    const payload = { schema: 1, type: 'password', password: secret.password, note: secret.note };
+    return { ...header, key_wrap, secret: await encryptSection(dek, randomBytes(12), payload, recordAad(header, 'secret')) };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+async function unwrapRecordKey(record: ItemContainer, recipientKey: CryptoKey): Promise<Uint8Array<ArrayBuffer>> {
   const wrap = record.key_wrap;
-  const section = record[part];
+  return new Uint8Array(await suite.open(
+    { recipientKey, enc: fromBase64(wrap.enc) }, fromBase64(wrap.ciphertext), recordAad(record, 'wrap'),
+  ));
+}
+
+export async function verifyPasswordMetadata(record: PasswordItemContainer, recipientKey: CryptoKey): Promise<void> {
+  try {
+    (await unwrapRecordKey(record, recipientKey)).fill(0);
+  } catch (error) {
+    throw new VaultError('invalid_envelope', '密码条目元数据认证失败', error);
+  }
+}
+
+export async function openRecordSection<T>(record: ItemContainer, recipientKey: CryptoKey, part: 'summary' | 'secret'): Promise<T> {
+  const section = part === 'secret' ? record.secret : record.container_version === 1 ? record.summary : undefined;
+  if (!section) throw new VaultError('invalid_envelope', '条目密文段不存在');
   let raw: Uint8Array<ArrayBuffer> | undefined;
   let plaintext: Uint8Array<ArrayBuffer> | undefined;
   try {
-    raw = new Uint8Array(await suite.open({ recipientKey, enc: fromBase64(wrap.enc) }, fromBase64(wrap.ciphertext), recordAad(record, 'wrap')));
+    raw = await unwrapRecordKey(record, recipientKey);
     const dek = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
     plaintext = new Uint8Array(await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: bufferOf(fromBase64(section.nonce)), additionalData: recordAad(record, part) },

@@ -4,6 +4,7 @@ import {
   canonicalJson,
   parseKeyring,
   parseRecord,
+  sealEncryptedRecord,
   sha256Hex,
   unlockRecipient,
 } from '../../shared/vault/crypto';
@@ -56,6 +57,7 @@ export async function buildBackup(
   storage: VaultStorage,
   generation: string,
   keyring: Keyring,
+  activeRecipient: () => CryptoKey,
   onProgress?: (done: number, total: number) => void,
 ): Promise<Blob> {
   const { BlobWriter, Uint8ArrayReader, ZipWriter } = await import('@zip.js/zip.js');
@@ -86,7 +88,14 @@ export async function buildBackup(
     for (const version of versions) {
       const stored = await storage.readContainer(generation, id, version.version);
       assertGeneration(stored.value, keyring);
-      collected.push({ original_version: version.version, container: stored.value });
+      let container = stored.value;
+      if (container.container_version === 2) {
+        const { summary, secret } = await openItemRecord(container, activeRecipient());
+        activeRecipient();
+        container = await sealEncryptedRecord(keyring, summary, secret, container.record_version_id);
+        activeRecipient();
+      }
+      collected.push({ original_version: version.version, container });
     }
     if (collected.length === 0) {
       throw new VaultError('storage_unavailable', `条目 ${id} 没有可导出的版本`);

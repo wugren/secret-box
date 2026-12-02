@@ -1,0 +1,134 @@
+import { createKeyring, newUuid, sealRecord } from '../../../shared/vault/crypto';
+import { VaultError } from '../../../shared/vault/errors';
+import { buildSecret, buildSummary } from '../../../shared/vault/items';
+import type { VaultStorage, WriteConditions } from '../../../shared/vault/storage';
+import type { ItemContainer, PasswordInput, StoredObject, StoredPointer } from '../../../shared/vault/types';
+import type { Binding } from '../../../extension/protocol';
+
+const generation = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+const master = 'fixture-master-password';
+const origin = 'https://id1.cloud.huawei.com';
+const unreadableId = '00000000-0000-4000-8000-000000000777';
+const data = setup();
+
+async function setup() {
+  const { keyring } = await createKeyring(master, newUuid(), generation);
+  let pointer: StoredPointer = {
+    value: { format: 'secret-vault-pointer', pointer_version: 1, generation, updated_at: keyring.created_at },
+    version: 1, etag: 'pointer', objId: 'fixture-pointer',
+  };
+  const records = new Map<string, StoredObject<ItemContainer>[]>();
+  const fixtureInputs = [
+    ['Alice personal', 'alice', 'fixture-A1!', origin],
+    ['Bob work', 'bob', 'fixture-B2!', origin],
+    ['First duplicate', 'duplicate', 'fixture-D1!', origin],
+    ['Second duplicate', 'duplicate', 'fixture-D2!', origin],
+    ['Conflict fixture', 'conflict', 'fixture-C1!', origin],
+    ['Existing inaccessible account', 'unreadable', 'fixture-U1!', origin],
+    ['Other site account', 'outsider', 'fixture-O1!', 'https://other.example.test'],
+  ];
+  function latest(id: string) {
+    const record = records.get(id)?.at(-1);
+    if (!record) throw new VaultError('not_found', 'fixture record missing');
+    return record;
+  }
+  function append(record: ItemContainer) {
+    const versions = records.get(record.item_id) ?? [];
+    const stored = { value: structuredClone(record), version: versions.length + 1, etag: record.record_version_id };
+    versions.push(stored);
+    records.set(record.item_id, versions);
+    pointer = { ...pointer, version: pointer.version + 1 };
+    return stored;
+  }
+  for (const [name, account, password, url] of fixtureInputs) {
+    const input: PasswordInput = { type: 'password', name, account, password, url, tag: 'fixture', note: 'fixture note' };
+    const id = account === 'unreadable' ? unreadableId : newUuid();
+    append(await sealRecord(keyring, buildSummary(id, input), buildSecret(input)));
+  }
+  let conflictExercised = false;
+  return {
+    readPointer: async () => pointer,
+    readKeyring: async () => ({ value: keyring, version: 1, etag: 'keyring' }),
+    requireActivePointer: async () => pointer,
+    listItemBindings: async () => [...records.keys()].map((id) => ({ key: `generations/${generation}/items/${id}.json`,
+      version: latest(id).version })),
+    listPasswordMetadata: async () => [...records.keys()].flatMap((id) => {
+      const { value } = latest(id);
+      return value.container_version === 2 && !value.metadata.deleted
+        ? [{ metadata: value.metadata, recordVersion: value.record_version_id }] : [];
+    }),
+    listLockedPasswordItems: async () => [...records.keys()].flatMap((id) => {
+      const { value } = latest(id);
+      if (value.container_version !== 2 || value.metadata.deleted) return [];
+      const { name, account, tag } = value.metadata;
+      return [{ id, name, account, tag }];
+    }),
+    readContainer: async (_generation: string, id: string, version?: number) => {
+      const record = version === undefined ? latest(id) : records.get(id)?.find((item) => item.version === version);
+      if (!record) throw new VaultError('not_found', 'fixture version missing');
+      return structuredClone(record);
+    },
+    writeActiveContainer: async (_generation: string, record: ItemContainer, conditions: WriteConditions,
+      _release: boolean, beforeCommit?: () => Promise<void>) => {
+      if (record.container_version === 2 && record.metadata.account === 'concurrent-new' && conditions.ifNoneMatch === '*' &&
+          ![...records.keys()].some((id) => {
+            const latestRecord = latest(id).value;
+            return latestRecord.container_version === 2 && latestRecord.metadata.account === 'concurrent-new';
+          })) {
+        const input: PasswordInput = { type: 'password', name: 'Written concurrently', account: 'concurrent-new',
+          password: 'external-first-write', url: origin, tag: 'fixture', note: 'fixture note' };
+        append(await sealRecord(keyring, buildSummary(newUuid(), input), buildSecret(input)));
+      }
+      const observedPointer = pointer.version;
+      await beforeCommit?.();
+      if (record.container_version === 2 && record.metadata.account === 'conflict' && !conflictExercised) {
+        conflictExercised = true;
+        const input: PasswordInput = { type: 'password', name: 'Conflict fixture', account: 'conflict',
+          password: 'external-edit', url: origin, tag: 'fixture', note: 'fixture note' };
+        const stored = latest(record.item_id).value;
+        if (stored.container_version !== 2) throw new Error('expected password record');
+        append(await sealRecord(keyring, buildSummary(record.item_id, input, stored.metadata), buildSecret(input)));
+      }
+      if (observedPointer !== pointer.version || conditions.ifNoneMatch === '*' && records.has(record.item_id) ||
+          conditions.ifMatch && latest(record.item_id).etag !== conditions.ifMatch) {
+        throw new VaultError('conflict', 'fixture record version changed');
+      }
+      const previous = records.get(record.item_id)?.at(-1);
+      const previousVersion = previous && JSON.stringify(previous);
+      const result = append(record);
+      if (previous && (!conditions.ifMatch || result.version !== previous.version + 1 ||
+          JSON.stringify(records.get(record.item_id)?.find((stored) => stored.version === previous.version)) !== previousVersion)) {
+        throw new Error('update did not preserve prior record version');
+      }
+      return result;
+    },
+  };
+}
+
+export class ZoneAuthorizationError extends Error {}
+
+export class ZoneAccess {
+  constructor(private readonly appOrigin: string) {}
+
+  async account(): Promise<Binding> {
+    return { appOrigin: this.appOrigin, userId: 'fixture-account', zoneHost: 'vault.example.test', label: 'Fixture' };
+  }
+
+  storage(): VaultStorage {
+    const unreadable = this.appOrigin === 'https://unreadable.example.test';
+    return new Proxy({}, {
+      get(_target, property) {
+        if (property === 'then') return undefined;
+        return async (...args: unknown[]) => {
+          if (unreadable && property === 'readContainer' && args[1] === unreadableId) {
+            throw new VaultError('not_found', 'fixture record temporarily unavailable');
+          }
+          const fixture = await data;
+          const method = fixture[property as keyof typeof fixture] as (...values: unknown[]) => unknown;
+          if (typeof method !== 'function') throw new Error(`Unexpected storage method ${String(property)}`);
+          return method(...args);
+        };
+      },
+    }) as VaultStorage;
+  }
+}

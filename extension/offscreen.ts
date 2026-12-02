@@ -1,0 +1,77 @@
+import type { Result, VaultRequest, VaultSessionReset, WritePermission } from './protocol';
+
+let worker: Worker | undefined;
+const outstanding = new Map<number, { respond: (result: Result<unknown>) => void; timer: ReturnType<typeof setTimeout> }>();
+let nextId = 0;
+
+type WorkerMessage = { id: number; result: Result<unknown> } |
+  ({ permit: number } & Omit<WritePermission, 'channel'>) | VaultSessionReset;
+
+function interrupt(current: Worker, error: string) {
+  if (worker !== current) return;
+  worker = undefined;
+  current.terminate();
+  for (const { respond, timer } of outstanding.values()) {
+    clearTimeout(timer);
+    respond({ error });
+  }
+  outstanding.clear();
+}
+
+function getWorker() {
+  if (worker) return worker;
+  const current = new Worker(new URL('./vault-worker.ts', import.meta.url), { type: 'module' });
+  worker = current;
+  const onError = () => interrupt(current, '密钥工作进程已中断，请重新操作');
+  current.addEventListener('error', onError);
+  current.addEventListener('messageerror', onError);
+  current.addEventListener('message', (event: MessageEvent<WorkerMessage>) => {
+    if (worker !== current) return;
+    const message = event.data;
+    if ('channel' in message) {
+      void chrome.runtime.sendMessage(message).catch(() => undefined);
+      return;
+    }
+    if ('permit' in message) {
+      const reply = (allowed: boolean) => {
+        if (worker === current) current.postMessage({ permit: message.permit, allowed });
+      };
+      void chrome.runtime.sendMessage({
+        channel: 'write-permission', binding: message.binding, target: message.target, epoch: message.epoch,
+        submissionId: message.submissionId, browser: message.browser,
+      } satisfies WritePermission).then(
+        (result: Result<boolean> | undefined) => reply(result?.value === true),
+        () => reply(false),
+      );
+      return;
+    }
+    const request = outstanding.get(message.id);
+    if (request) {
+      clearTimeout(request.timer);
+      outstanding.delete(message.id);
+      request.respond(message.result);
+    }
+  });
+  return current;
+}
+
+chrome.runtime.onMessage.addListener((message: VaultRequest, sender, respond) => {
+  if (message?.channel !== 'vault' || sender.id !== chrome.runtime.id || sender.tab ||
+      (sender.url && sender.url !== chrome.runtime.getURL('background.js'))) return false;
+  if (outstanding.size >= 32 && !['lock', 'state', 'policy-sync'].includes(message.command.type)) {
+    respond({ error: '密匣操作繁忙，请稍后重试' });
+    return false;
+  }
+  try {
+    const current = getWorker();
+    const id = ++nextId;
+    const timer = setTimeout(() => interrupt(current, '密钥操作超时，已结束会话，请重新操作'), 85_000);
+    outstanding.set(id, { respond, timer });
+    current.postMessage({ id, request: message });
+    return true;
+  } catch {
+    if (worker) interrupt(worker, '密钥工作进程未能启动，请重试');
+    else respond({ error: '密钥工作进程未能启动，请重试' });
+    return false;
+  }
+});

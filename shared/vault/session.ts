@@ -1,6 +1,6 @@
-import { assertGeneration, newUuid, openRecordSection, sealRecord, unlockRecipient } from './crypto';
+import { assertGeneration, newUuid, sealRecord, unlockRecipient } from './crypto';
 import { VaultError } from './errors';
-import { buildSecret, buildSummary, normalizeName, normalizeTag, openItemRecord, openItemSummary, validateSecret } from './items';
+import { buildSecret, buildSummary, normalizeName, normalizeTag, openItemRecord, openItemSecret, openItemSummary } from './items';
 import { itemIdFromBinding, VaultStorage, type WriteConditions } from './storage';
 import type {
   HistoryEntry,
@@ -81,12 +81,12 @@ export class VaultSession {
     return this.pointer;
   }
 
-  async loadList(): Promise<ItemSummary[]> {
+  async loadList({ cleanup = true } = {}): Promise<ItemSummary[]> {
     const recipient = this.activeRecipient();
     const keyring = this.keyring;
     const generation = keyring.generation_id;
     await this.storage.requireActivePointer(generation);
-    if (!this.cleanupStarted) {
+    if (cleanup && !this.cleanupStarted) {
       this.cleanupStarted = true;
       void this.storage.resumeCleanup().catch(() => undefined);
     }
@@ -112,20 +112,35 @@ export class VaultSession {
     this.assertSameSession(keyring, recipient);
     this.entries = nextEntries;
     this.issues = issues;
-    return this.summaries.sort((left, right) => right.updated_at.localeCompare(left.updated_at));
+    return Array.from(nextEntries.values(), (entry) => entry.summary)
+      .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
   }
 
-  async openSecret(id: string): Promise<ItemSecret> {
+  async openSecret(id: string, { cache = true } = {}): Promise<ItemSecret> {
     const recipient = this.activeRecipient();
     const keyring = this.keyring;
     const entry = await this.ensureEntry(id);
     this.assertSameSession(keyring, recipient);
     if (entry.secret) return entry.secret;
-    const value = await openRecordSection(entry.container, recipient, 'secret');
+    const secret = await openItemSecret(entry.container, recipient, entry.summary.type);
     this.assertSameSession(keyring, recipient);
     if (this.entries.get(id) !== entry) throw new VaultError('conflict', '条目已变更，请重新加载');
-    entry.secret = validateSecret(value, entry.summary.type);
-    return entry.secret;
+    if (cache) entry.secret = secret;
+    return secret;
+  }
+
+  async readCurrentItem(id: string, expectedRecordVersion?: string): Promise<{ summary: ItemSummary; secret: ItemSecret }> {
+    const recipient = this.activeRecipient();
+    const keyring = this.keyring;
+    const stored = await this.storage.readContainer(keyring.generation_id, id);
+    this.assertSameSession(keyring, recipient);
+    assertGeneration(stored.value, keyring);
+    if (expectedRecordVersion !== undefined && stored.value.record_version_id !== expectedRecordVersion) {
+      throw new VaultError('conflict', '条目已变化，请重新选择');
+    }
+    const item = await openItemRecord(stored.value, recipient);
+    this.assertSameSession(keyring, recipient);
+    return item;
   }
 
   async createItem(input: ItemInput): Promise<ItemSummary> {
@@ -133,10 +148,37 @@ export class VaultSession {
     return this.save(buildSummary(newUuid(), input), buildSecret(input), { ifNoneMatch: '*' });
   }
 
+  recordVersion(id: string): string | undefined {
+    return this.entries.get(id)?.container.record_version_id;
+  }
+
   async updateItem(id: string, input: ItemInput): Promise<ItemSummary> {
+    const { entry, summary, secret } = await this.updateInput(id, input);
+    return this.save(summary, secret, { ifMatch: entry.etag });
+  }
+
+  async prepareUpdate(id: string, input: ItemInput, expectedVersion: string): Promise<{
+    record: ItemContainer; conditions: WriteConditions;
+  }> {
+    const recipient = this.activeRecipient();
+    const keyring = this.keyring;
+    const { entry, summary, secret } = await this.updateInput(id, input, expectedVersion);
+    this.assertSameSession(keyring, recipient);
+    const record = await sealRecord(keyring, summary, secret);
+    this.assertSameSession(keyring, recipient);
+    return {
+      record,
+      conditions: { ifMatch: entry.etag },
+    };
+  }
+
+  private async updateInput(id: string, input: ItemInput, expectedVersion?: string) {
     const entry = await this.ensureEntry(id);
     if (entry.summary.type !== input.type) throw new VaultError('invalid_envelope', '不能修改条目类型');
-    return this.save(buildSummary(id, input, entry.summary), buildSecret(input), { ifMatch: entry.etag });
+    if (expectedVersion && expectedVersion !== entry.container.record_version_id) {
+      throw new VaultError('conflict', '条目已修改，请重新确认');
+    }
+    return { entry, summary: buildSummary(id, input, entry.summary), secret: buildSecret(input) };
   }
 
   async updateSummary(id: string, patch: Partial<Pick<ItemSummary, 'favorite' | 'deleted' | 'tag' | 'name' | 'account'>>): Promise<ItemSummary> {
@@ -150,7 +192,7 @@ export class VaultSession {
       tag: patch.tag !== undefined ? normalizeTag(patch.tag) : entry.summary.tag,
       updated_at: new Date().toISOString(),
     };
-    const secret = entry.secret ?? validateSecret(await openRecordSection(entry.container, recipient, 'secret'), entry.summary.type);
+    const secret = entry.secret ?? await openItemSecret(entry.container, recipient, entry.summary.type);
     this.assertSameSession(keyring, recipient);
     return this.save(summary, secret, { ifMatch: entry.etag }, {
       cacheSecret: entry.secret !== undefined,
