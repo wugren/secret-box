@@ -1,10 +1,11 @@
-import type { Result, VaultRequest, VaultSessionReset, WritePermission } from './protocol';
+import type { AccountUseTimes, Result, VaultRequest, VaultSessionReset, WritePermission } from './protocol';
 
 let worker: Worker | undefined;
 const outstanding = new Map<number, { respond: (result: Result<unknown>) => void; timer: ReturnType<typeof setTimeout> }>();
 let nextId = 0;
 
 type WorkerMessage = { id: number; result: Result<unknown> } |
+  { accountUseRequest: number; keys: string[] } |
   ({ permit: number } & Omit<WritePermission, 'channel'>) | VaultSessionReset;
 
 function interrupt(current: Worker, error: string) {
@@ -32,13 +33,20 @@ function getWorker() {
       void chrome.runtime.sendMessage(message).catch(() => undefined);
       return;
     }
+    if ('accountUseRequest' in message) {
+      const input = { channel: 'account-use-times', keys: message.keys } satisfies AccountUseTimes;
+      void chrome.runtime.sendMessage(input).catch(() => undefined).then((result: Result<Record<string, unknown>> | undefined) => {
+        if (worker === current) current.postMessage({ accountUseRequest: message.accountUseRequest, uses: result?.value ?? {} });
+      });
+      return;
+    }
     if ('permit' in message) {
       const reply = (allowed: boolean) => {
         if (worker === current) current.postMessage({ permit: message.permit, allowed });
       };
       void chrome.runtime.sendMessage({
         channel: 'write-permission', binding: message.binding, target: message.target, epoch: message.epoch,
-        submissionId: message.submissionId, browser: message.browser,
+        submissionId: message.submissionId, browser: message.browser, automatic: message.automatic,
       } satisfies WritePermission).then(
         (result: Result<boolean> | undefined) => reply(result?.value === true),
         () => reply(false),

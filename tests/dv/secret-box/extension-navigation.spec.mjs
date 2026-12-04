@@ -74,9 +74,13 @@ async function response(route, releaseResource) {
   if (url.origin === callback) {
     if (mode === 'network') return route.abort('failed');
     if (mode === 'http') return route.fulfill({ status: 500, contentType: 'text/html', body: '<h1>Fixture service unavailable</h1>' });
-    if (mode === 'challenge') return route.fulfill({ contentType: 'text/html',
-      body: '<form action="https://developer.huawei.com/result"><input autocomplete="one-time-code" required>' +
-        '<button type="submit">Continue authentication</button></form>' });
+    if (mode === 'challenge' || mode === 'shadow-challenge') {
+      const form = '<form action="https://developer.huawei.com/result"><input autocomplete="one-time-code" required>' +
+        '<button type="submit">Continue authentication</button></form>';
+      return route.fulfill({ contentType: 'text/html', body: mode === 'challenge' ? form :
+        '<div id="challenge"></div><script>document.querySelector("#challenge").attachShadow({mode:"open"}).innerHTML=' +
+          JSON.stringify(form) + '</script>' });
+    }
     const next = developer + '/result' + (mode === 'oauth-error' ? '?error=access_denied' : '');
     return route.fulfill({ contentType: 'text/html',
       body: '<script>location.replace(' + JSON.stringify(next) + ')</script>' });
@@ -256,16 +260,19 @@ dv('DV-003 discards errors and waits through a challenge', async ({ run }) => {
     await run.noPrompt();
     await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
   }
-  await run.load('challenge');
-  await run.fill('challenge-fixture', 'test-password-challenge!');
-  await run.submit();
-  await expect(run.page.getByRole('button', { name: 'Continue authentication' })).toBeVisible();
-  await run.noPrompt();
-  expect(await run.pending()).toBeTruthy();
-  await run.page.locator('[autocomplete=one-time-code]').fill('123456');
-  await run.page.getByRole('button', { name: 'Continue authentication' }).click();
-  await expect(run.page.getByRole('heading', { name: 'Welcome to the test account' })).toBeVisible();
-  await run.prompt('challenge-fixture');
+  for (const mode of ['challenge', 'shadow-challenge']) {
+    await run.load(mode);
+    const account = mode + '-fixture';
+    await run.fill(account, 'test-password-challenge!');
+    await run.submit();
+    await expect(run.page.getByRole('button', { name: 'Continue authentication' })).toBeVisible();
+    await run.noPrompt();
+    expect(await run.pending()).toBeTruthy();
+    await run.page.locator('[autocomplete=one-time-code]').fill('123456');
+    await run.page.getByRole('button', { name: 'Continue authentication' }).click();
+    await expect(run.page.getByRole('heading', { name: 'Welcome to the test account' })).toBeVisible();
+    await (await run.prompt(account)).getByRole('button', { name: '忽略' }).click();
+  }
 });
 
 dv('DV-004 rejects incomplete and synthetic gestures and unrelated navigation', async ({ run }) => {
@@ -295,7 +302,9 @@ dv('DV-004 rejects incomplete and synthetic gestures and unrelated navigation', 
     await expect.poll(async () => !!await run.pending()).toBe(true);
     await run.page.getByRole('button', { name: label, exact: true }).click();
     await expect.poll(() => run.page.url()).not.toContain(loginPath);
-    if (label !== 'Other section') await expect.poll(() => run.pending()).toBeUndefined();
+    if (label !== 'Other section') {
+      await expect.poll(() => run.pending(), { message: `No pending login after ${label}` }).toBeUndefined();
+    }
     await run.noPrompt();
     await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
   }

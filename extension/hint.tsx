@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ask } from './protocol';
-import type { HintQuery, HintState, HintView, SaveMode, SaveResult } from './protocol';
+import { accountSuggestionText, ask } from './protocol';
+import type { HintQuery, HintState, HintView, SaveMode, SavePromptDismissal, SaveResult } from './protocol';
 import './styles.css';
 
 const hintId = location.hash.slice(1);
@@ -13,6 +13,7 @@ export function Hint() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [selection, setSelection] = useState('');
+  const [previewId, setPreviewId] = useState<string>();
   const [accountEdit, setAccountEdit] = useState<string>();
   const [passwordEdit, setPasswordEdit] = useState<string>();
   const [query, setQuery] = useState<{ prefix: string; revision: number }>();
@@ -21,6 +22,7 @@ export function Hint() {
   const refreshFailed = useRef(false);
   const lastRefreshMessage = useRef(0);
   const reportedPresentation = useRef(false);
+  const promptConnection = useRef<chrome.runtime.Port>(null);
 
   function refresh() {
     refreshing.current ??= ask<HintView & { tracePresentation?: boolean }>({ type: 'hint-view', hintId }).then((next) => {
@@ -50,7 +52,14 @@ export function Hint() {
   useEffect(() => {
     if (!hintId) return;
     void refresh();
-    if (window.parent === window) return;
+    if (window.parent === window) {
+      function withdraw(message: { type?: string; hintId?: string }, sender: chrome.runtime.MessageSender) {
+        if (sender.url === chrome.runtime.getURL('background.js') &&
+            message?.type === 'save-prompt-withdrawn' && message.hintId === hintId) window.close();
+      }
+      chrome.runtime.onMessage.addListener(withdraw);
+      return () => chrome.runtime.onMessage.removeListener(withdraw);
+    }
     const box = root.current;
     if (!box) return;
     const observer = new ResizeObserver(() => {
@@ -98,7 +107,8 @@ export function Hint() {
   const prefix = query?.prefix.toLowerCase() ?? '';
   const accounts = view?.kind === 'accounts' ? view.accounts.filter(({ account }) =>
     account.toLowerCase().startsWith(prefix)) : [];
-  const hasSuggestions = accounts.length > 0;
+  const canGenerate = view?.kind === 'accounts' && view.canGenerate;
+  const hasSuggestions = accounts.length > 0 || !!canGenerate;
   useEffect(() => {
     if (!view?.tracePresentation || view.kind !== 'save' || view.action === 'none' || reportedPresentation.current) return;
     reportedPresentation.current = true;
@@ -111,14 +121,31 @@ export function Hint() {
     }
   }, [query, view, error, hasSuggestions]);
 
-  async function dismiss() {
+  useEffect(() => {
+    if (view?.kind === 'save' && view.trackDismissal && window.parent === window && !promptConnection.current) {
+      promptConnection.current = chrome.runtime.connect({ name: `save-prompt:${hintId}` });
+    }
+  }, [view]);
+
+  function closePresentation() {
+    if (window.parent === window) window.close();
+    else window.parent.postMessage({ type: 'secret-box-dismissed' }, '*');
+  }
+
+  async function dismiss(reason?: SavePromptDismissal) {
+    if (reason === 'never') {
+      await act(async () => {
+        await ask({ type: 'hint-dismiss', hintId, reason });
+        closePresentation();
+      });
+      return;
+    }
     try {
-      await ask({ type: 'hint-dismiss', hintId });
+      await ask({ type: 'hint-dismiss', hintId, reason });
     } catch {
       // The parent can still remove an expired hint.
     }
-    if (window.parent === window) window.close();
-    else window.parent.postMessage({ type: 'secret-box-dismissed' }, '*');
+    closePresentation();
   }
 
   async function act(action: () => Promise<unknown>) {
@@ -144,7 +171,7 @@ export function Hint() {
     if (!event.nativeEvent.isTrusted) return;
     if (event.key === 'Escape') {
       event.preventDefault();
-      void dismiss();
+      void dismiss('ignore');
     } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && view?.kind !== 'save') {
       const options = buttons();
       if (!options.length) return;
@@ -184,24 +211,39 @@ export function Hint() {
     });
   }
 
+  const preview = accounts.find(({ id }) => id === previewId);
   if (saveView?.action === 'none') return null;
 
   return <main className="hint" ref={root} onKeyDown={keydown}>
     <header className="hint-header">
       <span className="brand-mark" aria-hidden="true">密</span>
       <strong>{saveView ? saved ? '密匣' : updates ? '更新密码' : '保存登录信息' : '密匣账号'}</strong>
-      <button className="icon-button" aria-label="关闭" onClick={verifyClick(() => void dismiss())}>×</button>
+      <button className="icon-button" aria-label="关闭" onClick={verifyClick(() => void dismiss('ignore'))}>×</button>
     </header>
     {error && <p role="alert" className="notice error">{error}</p>}
     {!view && !error && <p role="status" className="muted">正在载入…</p>}
-    {view?.kind === 'accounts' && accounts.length > 0 &&
-      <div className="rows hint-accounts" aria-label="本站保存的账号">
+    {view?.kind === 'accounts' && hasSuggestions && <>
+      {canGenerate && <button className="button primary full" data-option disabled={busy}
+        onClick={verifyClick(() => void act(() => ask({ type: 'hint-generate', hintId })))}>生成密码，成功后保存</button>}
+      {accounts.length > 0 && <div className="rows hint-accounts" aria-label="可填充的账号">
         {accounts.map((item) => <button key={item.id} className="row" data-option disabled={busy}
+          onFocus={() => setPreviewId(item.id)} onBlur={() => setPreviewId(undefined)}
+          onPointerEnter={() => setPreviewId(item.id)} onPointerLeave={() => setPreviewId(undefined)}
           onClick={verifyClick(() => void act(() => ask({ type: 'hint-fill', hintId, itemId: item.id })))}>
-          <span className="avatar" aria-hidden="true">{item.account.slice(0, 1).toUpperCase()}</span>
-          <span className="row-label"><strong>{item.name}</strong><small>{item.account}</small></span>
+          <span className="avatar" aria-hidden="true">{(item.account || item.name).slice(0, 1).toUpperCase()}</span>
+          <span className="row-label"><strong>{accountSuggestionText(item.account)}</strong>
+            <small>{item.sourceOrigin ? new URL(item.sourceOrigin).host : item.name}</small></span>
         </button>)}
       </div>}
+      {preview && <dl className="credentials account-preview">
+        <div><dt>账号</dt><dd>{accountSuggestionText(preview.account)}</dd></div>
+        <div><dt>密码</dt><dd aria-label="密码已遮挡">••••••••</dd></div>
+      </dl>}
+      <footer className="hint-footer">
+        <button className="link" data-option disabled={busy}
+          onClick={verifyClick(() => void act(() => ask({ type: 'hint-manage', hintId })))}>管理密码</button>
+      </footer>
+    </>}
     {saveView && <>
       <dl className="credentials">
         <div><dt>站点</dt><dd>{saveView.origin}</dd></div>
@@ -220,7 +262,7 @@ export function Hint() {
               onChange={(event) => setPasswordEdit(event.target.value)} />
           </label> : saveView.canEditPassword && <button className="link" disabled={busy}
             onClick={verifyClick(() => setPasswordEdit(''))}>修改密码</button>}
-          <button className="link" disabled={busy || !accountEdit.trim() || passwordEdit === ''}
+          <button className="link" disabled={busy || passwordEdit === ''}
             onClick={verifyClick(applyEdit)}>应用修改</button>
           <button className="link" disabled={busy} onClick={verifyClick(() => {
             setAccountEdit(undefined);
@@ -231,7 +273,9 @@ export function Hint() {
         {updates && !unknown && <label className="field">更新的条目
           <select value={selection} onChange={(event) => setSelection(event.target.value)}>
             <option value="" disabled>选择条目</option>
-            {saveView.updates.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.account}</option>)}
+            {saveView.updates.map((item) => <option key={item.id} value={item.id}>
+              {item.name} · {item.account}{item.sourceOrigin && ' · ' + item.sourceOrigin}
+            </option>)}
           </select>
         </label>}
         {needsUnlock && !unknown && <button className="link" disabled={busy}
@@ -241,7 +285,9 @@ export function Hint() {
           }))}>解锁以比较已有账号</button>}
         {unavailable && !unknown && <p role="status" className="notice error">部分保险箱条目暂时无法读取。</p>}
         <div className="actions">
-          <button className="button" disabled={busy} onClick={verifyClick(() => void dismiss())}>
+          {saveView.action === 'new' && !result && <button className="link" disabled={busy}
+            onClick={verifyClick(() => void dismiss('never'))}>此站点不再自动询问</button>}
+          <button className="button" disabled={busy} onClick={verifyClick(() => void dismiss('ignore'))}>
             {updates ? '保留原密码' : '忽略'}
           </button>
           {unknown ? result.retry && <button className="button primary" disabled={busy}
@@ -251,7 +297,7 @@ export function Hint() {
             unavailable ? <button className="button primary" disabled={busy}
               onClick={verifyClick(() => void act(refresh))}>重试读取</button> :
             !needsUnlock && <button className="button primary"
-              disabled={busy || accountEdit !== undefined || (updates ? !selection : !saveView.account.trim())}
+              disabled={busy || accountEdit !== undefined || (updates && !selection)}
               onClick={verifyClick(() => submit(updates ? 'update' : 'new'))}>
               {updates ? '更新密码' : '保存登录信息'}
             </button>}

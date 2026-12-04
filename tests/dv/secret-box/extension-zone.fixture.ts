@@ -9,6 +9,7 @@ const generation = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const master = 'fixture-master-password';
 const origin = 'https://id1.cloud.huawei.com';
 const unreadableId = '00000000-0000-4000-8000-000000000777';
+const rotatingId = '00000000-0000-4000-8000-000000000778';
 const data = setup();
 
 async function setup() {
@@ -26,6 +27,15 @@ async function setup() {
     ['Conflict fixture', 'conflict', 'fixture-C1!', origin],
     ['Existing inaccessible account', 'unreadable', 'fixture-U1!', origin],
     ['Other site account', 'outsider', 'fixture-O1!', 'https://other.example.test'],
+    ['Related site account', 'related-user', 'fixture-R1!', 'https://login.psl-fixture.test'],
+    ['Exact site account', 'exact-user', 'fixture-E1!', 'https://accounts.psl-fixture.test'],
+    ['Private registry account', 'private-user', 'fixture-P1!', 'https://first.github.io'],
+    ['Wildcard registry account', 'wildcard-user', 'fixture-W1!', 'https://one.alpha.ck'],
+    ['Registry exception account', 'exception-user', 'fixture-X1!', 'https://one.www.ck'],
+    ['First ranked match', 'ranked-user', 'fixture-Lower1!', 'https://older.realm-rank.test'],
+    ['Preferred ranked match', 'ranked-user', 'fixture-Preferred2!', 'https://preferred.realm-rank.test'],
+    ['Empty username fixture', '', 'fixture-ExactEmpty1!', 'https://empty.realm-rank.test'],
+    ['Toolbar rotating record', 'rotating-user', 'fixture-Old1!', 'https://change.fixture.test'],
   ];
   function latest(id: string) {
     const record = records.get(id)?.at(-1);
@@ -42,10 +52,13 @@ async function setup() {
   }
   for (const [name, account, password, url] of fixtureInputs) {
     const input: PasswordInput = { type: 'password', name, account, password, url, tag: 'fixture', note: 'fixture note' };
-    const id = account === 'unreadable' ? unreadableId : newUuid();
-    append(await sealRecord(keyring, buildSummary(id, input), buildSecret(input)));
+    const id = account === 'unreadable' ? unreadableId : account === 'rotating-user' ? rotatingId : newUuid();
+    const summary = buildSummary(id, input);
+    if (name === 'Preferred ranked match') summary.updated_at = '2026-01-01T00:00:00.000Z';
+    append(await sealRecord(keyring, summary, buildSecret(input)));
   }
   let conflictExercised = false;
+  let toolbarReads = 0;
   return {
     readPointer: async () => pointer,
     readKeyring: async () => ({ value: keyring, version: 1, etag: 'keyring' }),
@@ -64,6 +77,11 @@ async function setup() {
       return [{ id, name, account, tag }];
     }),
     readContainer: async (_generation: string, id: string, version?: number) => {
+      if (id === rotatingId && version === undefined && ++toolbarReads === 2) {
+        const input: PasswordInput = { type: 'password', name: 'Toolbar rotating record', account: 'updated-user',
+          password: 'fixture-Replacement2!', url: 'https://change.fixture.test', tag: 'fixture', note: '' };
+        append(await sealRecord(keyring, buildSummary(id, input), buildSecret(input)));
+      }
       const record = version === undefined ? latest(id) : records.get(id)?.find((item) => item.version === version);
       if (!record) throw new VaultError('not_found', 'fixture version missing');
       return structuredClone(record);

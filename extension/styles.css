@@ -91,3 +91,5 @@ small { font-size: 12px; color: var(--muted); }
 .credentials > div { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 6px; }
 .credentials dt { color: var(--muted); }
 .credentials dd { margin: 0; overflow-wrap: anywhere; }
+.account-preview dd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hint-footer { border-top: 1px solid var(--line); padding-top: 8px; }

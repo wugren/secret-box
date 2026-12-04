@@ -1,29 +1,27 @@
 import { flutterLoginFields, flutterRegion, flutterRegionFields, watchFlutterSemantics } from './flutter-login';
-import { activeInput, authenticationVisible, formExited, hasAutocomplete, label, nativeFields, scriptLoginControl, shadowRootOf,
-  unownedFields, unownedRegion, visible, visibleControl, visibleLoginPasswords, visibleText } from './login-fields';
-import type { CredentialFields } from './login-fields';
-import { ask, HINT_TTL, INPUT_TTL, navigationAddress, navigationFingerprint, sameSiteEpoch } from './protocol';
-import type { Credentials, HintQuery, HintState, LoginPageTraceCode, LoginSignature, NavigationEvidence, PageCommand, SiteEpoch } from './protocol';
-
-const initialized = globalThis as typeof globalThis & { secretBoxContent?: boolean };
-if (location.protocol === 'https:' && !initialized.secretBoxContent) {
-  initialized.secretBoxContent = true;
-  attach();
-}
+import { activeInput, authenticationVisible, focusedElement, formExited, hasAutocomplete, label, nativeFields, oneTimeCode, possibleUsername,
+  shadowRootOf, standaloneUsernameInput, unownedControls, unownedFields, unownedRegion, visible, visibleControl, visibleCredentialRegions,
+  visibleLoginPasswords, visibleLoginUsernames, visibleText, visibleVerificationInputs } from './login-fields';
+import type { CredentialFields, ParseMode } from './login-fields';
+import { ask, HINT_TTL, INPUT_TTL, MINIMUM_GENERATED_PASSWORD_LENGTH, navigationAddress, navigationFingerprint, sameSiteEpoch, textFingerprint, USERNAME_TTL,
+  validLoginCredentials, validPreviousUsername } from './protocol';
+import type { Credentials, HintQuery, HintState, LoginPageTraceCode, LoginSignature, ManualFillField, NavigationEvidence, PageCommand, SiteEpoch } from './protocol';
 
 type LoginRegion = 'native' | 'flutter' | 'unowned';
 type SuggestionTrigger = 'click' | 'edit' | 'arrow' | 'autofocus';
 type InputChange = 'edit' | 'autofill' | 'script' | 'clear';
 const maximumSuggestionLength = 1000;
 const navigation = (window as Window & { navigation?: EventTarget & { currentEntry: { id: string } | null } }).navigation;
+const nodeIdentities = new WeakMap<Node, string>();
 
 interface LoginTarget extends CredentialFields {
   id: string;
   url: string;
   navigationEntry?: string;
   routeRevision: number;
-  region: Element;
+  region: Element | ShadowRoot;
   kind: LoginRegion;
+  mode: ParseMode;
 }
 
 interface Hint {
@@ -47,30 +45,45 @@ interface Submission {
   epoch: SiteEpoch;
   target: LoginTarget;
   staged: Promise<boolean>;
-  authenticatedBefore: boolean;
   root: Document | ShadowRoot;
+  previousFailures: Map<Element, string>;
+  previousVerification: ReadonlySet<HTMLInputElement>;
   input: boolean;
+  expiresAt: number;
   activeField: HTMLInputElement;
-  started: number;
-  endpoint?: string;
-  declaredAction?: string;
-  routeAction?: string;
-  challengeRoutes?: string[];
-  routed?: string;
+  requestSucceeded?: boolean;
+  pendingRoute?: string;
+  sameDocumentNavigation?: boolean;
+  autofill?: boolean;
   navigationOnly?: boolean;
   changeCleared?: boolean;
-  activation?: Event;
   disappeared: boolean;
   succeeded: boolean;
+  confirmationRequested?: boolean;
 }
+
+type UsernameCandidate = { account: string; expiresAt: number; marked?: boolean };
 
 function submissionForm(current: Submission) {
   return current.target.region;
 }
 
+function passwordChange(fields: CredentialFields) {
+  return !!fields.newPassword && (!!fields.password || !fields.account);
+}
+
+function passwordInputs(fields: CredentialFields) {
+  return [fields.password, fields.newPassword, fields.confirmation];
+}
+
 function submitControl(element: Element | null) {
   return (element instanceof HTMLButtonElement && element.type === 'submit' ||
       element instanceof HTMLInputElement && ['submit', 'image'].includes(element.type)) ? element : null;
+}
+
+function scriptLoginLink(element: Element | null): element is HTMLAnchorElement {
+  return element instanceof HTMLAnchorElement && /^javascript:/iu.test(element.href) &&
+    /^(?:log\s*in|sign\s*in|登\s*[录錄入])$/iu.test(label(element)) && visibleControl(element);
 }
 
 function eventInput(event: Event): HTMLInputElement | null {
@@ -80,79 +93,129 @@ function eventInput(event: Event): HTMLInputElement | null {
   return shadow ? activeInput(shadow) : null;
 }
 
-function invalid(target: LoginTarget) {
-  return [target.account, target.password, target.newPassword, target.confirmation].some((field) =>
-    field && (field.matches('[aria-invalid="true"], :invalid') || field.closest('[aria-invalid="true"]') !== null));
-}
-
 function fieldName(input: HTMLInputElement | null | undefined) {
   return input?.name || input?.id || undefined;
 }
 
-function matchesSignature(input: HTMLInputElement, signature: LoginSignature) {
-  const form = input.form;
-  if (form && form.getAttribute('action') && signature.action &&
-      navigationAddress(form.action) === signature.action) return true;
-  const fields = form ? nativeFields(form) : null;
-  return !!signature.passwordField && fieldName(input) === signature.passwordField &&
-    (!signature.accountField || fieldName(fields?.account) === signature.accountField);
+function nodeId(node?: Node | null) {
+  if (!node) return undefined;
+  let id = nodeIdentities.get(node);
+  if (!id) {
+    id = crypto.randomUUID();
+    nodeIdentities.set(node, id);
+  }
+  return id;
 }
 
-function routeAddress(value: string) {
-  const address = navigationAddress(value);
-  if (!address) return undefined;
-  const url = new URL(value);
-  const fragment = url.hash.startsWith('#/') ? url.hash : '';
-  return address + url.search + fragment;
+function credentialControls(region: Element | ShadowRoot) {
+  return region instanceof HTMLFormElement
+    ? Array.from(region.elements).filter((field): field is HTMLInputElement => field instanceof HTMLInputElement)
+    : unownedControls(region);
+}
+
+function matchesSignature(region: Element | ShadowRoot, signature: LoginSignature, reloadedChild = false) {
+  const form = region instanceof HTMLFormElement ? region : null;
+  if (form?.getAttribute('action') && (signature.actionFingerprint
+    ? navigationFingerprint(form.action) === signature.actionFingerprint
+    : signature.action && navigationAddress(form.action) === signature.action)) return true;
+  const controls = credentialControls(region);
+  if (signature.passwordField && signature.accountField &&
+      controls.some((field) => fieldName(field) === signature.passwordField) &&
+      controls.some((field) => fieldName(field) === signature.accountField)) return true;
+  if (reloadedChild && signature.newPasswordField && controls.some((field) =>
+    field.type === 'password' && visible(field) && fieldName(field) === signature.newPasswordField) &&
+    (!signature.accountField || controls.some((field) => fieldName(field) === signature.accountField))) return true;
+  const accountHash = signature.accountHash;
+  if (!accountHash) return false;
+  return controls.some((field) => !!field.value && field.value.length <= 4096 &&
+    textFingerprint(field.value) === accountHash);
+}
+
+function sameFormIdentity(region: Element | ShadowRoot, signature: LoginSignature) {
+  if (!signature.formId || nodeIdentities.get(region) !== signature.formId ||
+      (!signature.accountId && !signature.passwordId)) return false;
+  const controls = credentialControls(region);
+  return [signature.accountId, signature.passwordId].every((id) =>
+    !id || controls.some((field) => nodeIdentities.get(field) === id));
+}
+
+function changeFieldsEmpty(region: Element | ShadowRoot, signature: LoginSignature) {
+  const names = signature.changePasswordFields;
+  if (names) {
+    return !credentialControls(region).some((field) => {
+      const name = fieldName(field);
+      return !!field.value && (name === names.fresh || (!!name && (name === names.current || name === names.confirmation)));
+    });
+  }
+  const fields = region instanceof HTMLFormElement ? nativeFields(region) : unownedFields(region);
+  return !!fields?.newPassword && passwordInputs(fields).every((field) => !field?.value);
 }
 
 const signedInStatus = /^(?:signed in|logged in|you are (?:signed|logged) in|已登录|您已登录)[.!。！]?$/iu;
 const successfulAuthentication = /^(?:login successful|sign[ -]in successful|authentication successful|you (?:are|have) (?:now |successfully )(?:signed|logged) in|you have (?:signed|logged) in successfully|登录成功|已成功登录)[.!。！]?$/iu;
 const signedOutStatus = /^(?:(?:you are )?(?:signed out|logged out|not signed in|not logged in)|未登录|您尚未登录|您未登录|已退出登录)[.!。！]?$/iu;
+const loginFailureStatus = /^(?:login failed|sign[ -]in failed|authentication failed|invalid credentials|incorrect password|登录失败|认证失败|密码错误)(?:$|[.!。！])/iu;
+const oauthErrors = new Set(['invalid_request', 'unauthorized_client', 'access_denied', 'unsupported_response_type',
+  'invalid_scope', 'server_error', 'temporarily_unavailable']);
 
+const statusSelector = 'h1, [role="status"], [role="alert"], [aria-live]';
 function authenticationStatus(pattern: RegExp) {
-  return Array.from(document.querySelectorAll('h1, [role="status"], [role="alert"], [aria-live]')).some((element) =>
+  return Array.from(document.querySelectorAll(statusSelector)).some((element) =>
     pattern.test(visibleText(element)));
 }
 
-function authenticatedPage() {
-  return authenticationVisible() || authenticationStatus(
-    /^(?:signed in|logged in|login successful|sign-in successful|password (?:changed|updated)|已登录|登录成功|密码已更新|密码已修改)[.!。]?$/iu);
+function visibleLoginFailures(root: Document | ShadowRoot) {
+  const statuses = Array.from(document.querySelectorAll(statusSelector));
+  if (root !== document) statuses.push(...root.querySelectorAll(statusSelector));
+  const failures = new Map<Element, string>();
+  for (const status of statuses) {
+    const text = visibleText(status);
+    if (loginFailureStatus.test(text)) failures.set(status, text);
+  }
+  return failures;
 }
 
-function verificationInputs() {
-  return Array.from(document.querySelectorAll<HTMLInputElement>('input')).filter((input) => visible(input) &&
-    (hasAutocomplete(input, 'one-time-code') || /otp|captcha|verification[ _-]?code|验证码/iu.test(
-      `${input.name} ${input.id} ${input.placeholder} ${input.getAttribute('aria-label') ?? ''}`)));
+function reportsLoginFailure(submission: Submission) {
+  const visibleFailures = visibleLoginFailures(submission.root);
+  for (const [status, text] of submission.previousFailures) {
+    if (visibleFailures.get(status) !== text) submission.previousFailures.delete(status);
+  }
+  return Array.from(visibleFailures).some(([status, text]) =>
+    submission.previousFailures.get(status) !== text);
 }
 
-function navigationResult(sameDocumentSuccess = false, signature?: LoginSignature, authenticatedResult?: boolean): NavigationEvidence {
+function verificationPending(previous?: ReadonlySet<HTMLInputElement>) {
+  return visibleVerificationInputs().some((field) => !previous?.has(field));
+}
+
+function navigationResult(sameDocumentSuccess = false, signature?: LoginSignature, authenticatedResult?: boolean,
+  httpStatus?: number, previousVerification?: ReadonlySet<HTMLInputElement>): NavigationEvidence {
   const url = new URL(location.href);
   const entry = performance.getEntriesByType('navigation')[0];
-  const status = entry && 'responseStatus' in entry ? entry.responseStatus : 0;
+  const status = httpStatus ?? (entry && 'responseStatus' in entry ? Number(entry.responseStatus) : 0);
+  if (status >= 400) return { state: 'failure' };
+  const declaredFlow = authenticatedResult !== undefined;
+  const fragment = new URLSearchParams(url.hash.slice(1));
+  const oauthError = url.searchParams.get('error') ?? fragment.get('error');
+  if (signature && oauthError && oauthErrors.has(oauthError)) return { state: 'failure' };
   const failed = /\b(?:access denied|login failed|sign-in failed|authentication failed|invalid credentials|incorrect password)\b|登录失败|认证失败|访问被拒绝|密码错误/iu;
-  if (Number(status) >= 400 || url.searchParams.has('error') || new URLSearchParams(url.hash.slice(1)).has('error') ||
+  if (declaredFlow && (url.searchParams.has('error') || fragment.has('error') ||
       Array.from(document.querySelectorAll('title, h1, [role="alert"]')).some((element) =>
-        failed.test(element instanceof HTMLTitleElement ? element.textContent ?? '' : visibleText(element)))) {
+        failed.test(element instanceof HTMLTitleElement ? element.textContent ?? '' : visibleText(element))))) {
     return { state: 'failure' };
   }
-  const verification = verificationInputs();
-  const oauthCallback = url.searchParams.has('state') &&
+  const oauthCallback = declaredFlow && url.searchParams.has('state') &&
     (url.searchParams.has('code') || url.searchParams.has('authorization_code'));
-  if (verification.length || (oauthCallback && !authenticatedResult) ||
-      (!sameDocumentSuccess && (document.readyState !== 'complete' || Number(status) < 200 || Number(status) >= 300))) {
-    const challengeRoutes = verification.flatMap(({ form }) => {
-      const address = form?.getAttribute('action') && routeAddress(form.action);
-      return address ? [address] : [];
-    });
-    return { state: 'continue', challengeRoutes };
-  }
+  if (((declaredFlow || signature) && verificationPending(previousVerification)) || (oauthCallback && !authenticatedResult) ||
+      (!sameDocumentSuccess && document.readyState !== 'complete')) return { state: 'continue' };
   if (sameDocumentSuccess) return { state: 'success' };
-  const remaining = visibleLoginPasswords();
-  const login = signature?.action || signature?.passwordField
-    ? remaining.some((field) => matchesSignature(field, signature)) : remaining.length > 0;
-  if (login) return { state: 'failure' };
-  return { state: authenticatedResult !== undefined && (remaining.length > 0 || !authenticatedResult) ? 'continue' : 'success' };
+  for (const region of visibleCredentialRegions()) {
+    if (signature && !matchesSignature(region, signature)) continue;
+    if (signature && sameFormIdentity(region, signature)) return { state: 'continue' };
+    if (signature?.changePassword && changeFieldsEmpty(region, signature)) continue;
+    return { state: 'failure' };
+  }
+  return { state: declaredFlow && (!authenticatedResult || visibleLoginPasswords().length > 0) ? 'continue' : 'success' };
 }
 
 function expectedQueryValues(actual: URL, expected: URL, name: string) {
@@ -169,21 +232,17 @@ function matchesNavigationDeclaration(declared: string, actual: URL) {
     [...new Set(expected.searchParams.keys())].every((name) => expectedQueryValues(actual, expected, name));
 }
 
-function declaredCallback(value: string, actual: URL) {
-  const request = new URL(value);
-  const service = request.searchParams.get('service');
-  if (service && matchesNavigationDeclaration(service, actual)) return true;
-  const oauthRequest = service && navigationAddress(service) ? new URL(service) : request;
-  const callback = oauthRequest.searchParams.get('redirect_uri');
-  return !!callback && oauthRequest.searchParams.has('client_id') && oauthRequest.searchParams.has('response_type') &&
-    matchesNavigationDeclaration(callback, actual) &&
-    (!oauthRequest.searchParams.has('state') || expectedQueryValues(actual, oauthRequest, 'state'));
-}
-
 function formAction(form: HTMLFormElement, submitter?: Element | null, declaredOnly = false) {
   if ((submitter instanceof HTMLButtonElement || submitter instanceof HTMLInputElement) &&
       submitter.hasAttribute('formaction')) return submitter.formAction;
   return !declaredOnly || form.hasAttribute('action') ? form.action : undefined;
+}
+
+function targetsMainFrame(form: HTMLFormElement, submitter?: HTMLElement | null) {
+  const destination = (submitter?.getAttribute('formtarget') ?? form.getAttribute('target') ??
+    form.ownerDocument.querySelector('base[target]')?.getAttribute('target'))?.toLowerCase();
+  return window.top !== window && (destination === '_top' ||
+    (destination === '_parent' && window.parent === window.top));
 }
 
 function controlForm(element: Element) {
@@ -204,75 +263,103 @@ function attach() {
     traceUntil = until;
   }
 
-  const regions = new WeakMap<Element, LoginTarget>();
-  const userEdited = new WeakSet<HTMLInputElement>();
-  const filledValues = new WeakMap<HTMLInputElement, string>();
+  const regions = new WeakMap<Element | ShadowRoot, LoginTarget>();
+  const savingRegions = new WeakMap<Element | ShadowRoot, LoginTarget>();
+  let userEdited = new WeakSet<HTMLInputElement>();
+  let editValues = new WeakMap<HTMLInputElement, string>();
+  let filledValues = new WeakMap<HTMLInputElement, string>();
   const extensionOrigin = chrome.runtime.getURL('').replace(/\/$/u, '');
   let toolbarTarget: LoginTarget | undefined;
+  let toolbarField: { id: string; input: HTMLInputElement; field: ManualFillField; url: string; route: number; expiresAt: number } | undefined;
+  const acceptedPasswordFields = new WeakMap<Element | ShadowRoot, HTMLInputElement>();
   let hint: Hint | undefined;
   let submission: Submission | undefined;
+  let stagedSubmission: Submission | undefined;
+  let submissionRevision = 0;
   let focusing: { target: LoginTarget; input: HTMLInputElement; epoch: SiteEpoch; prefix: string } | undefined;
   let observer: MutationObserver | undefined;
-  let resourceObserver: PerformanceObserver | undefined;
   let fieldObserver: MutationObserver | undefined;
   let fieldListeners: AbortController | undefined;
   let observedRoots = new WeakSet<Node>();
   let tracked: { input: HTMLInputElement; target: LoginTarget | null; empty: boolean; source?: InputChange } | undefined;
   let monitoring: SiteEpoch | null = null;
   let monitorRevision = -1;
+  let monitorRequest = 0;
   let stopWatchingFlutter: (() => void) | undefined;
-  let gesture: { form: HTMLFormElement; submitter?: HTMLElement; expiresAt: number } | undefined;
+  let gestureForm: HTMLFormElement | undefined;
+  let recentFormData: { form: HTMLFormElement } | undefined;
+  const nativeSubmissions = new WeakMap<HTMLFormElement, { event: SubmitEvent; attempt: Submission }>();
   let queryRevision = 0;
   let clickRevision = 0;
   let flutterPress: { view: Element; before: HTMLInputElement | null; at: number } | undefined;
   let filling: { hint: Hint; input: HTMLInputElement } | undefined;
   let lastSubmittedAt = 0;
   let routeRevision = 0;
-  let usernameFlow: { account: string; region?: Element; expiresAt: number } | undefined;
-  let usernameLoading: Promise<void> | undefined;
+  const usernameFields = new Map<HTMLInputElement, UsernameCandidate>();
+  const pendingFormResets = new Map<HTMLFormElement, Event>();
   let initialFocusChecked = false;
-  let parentAuthenticated = false;
+  let initialSuggestionRequested = false;
+  let initialAutofocus: HTMLInputElement | null = null;
+  let preparedAccounts = false;
+  let accountPreparation: Promise<void> | undefined;
+  let storedUsernames = new Set<string>();
+  const generatedFields = new WeakMap<HTMLInputElement, { id: string; password: string; route: number }>();
+  let automaticallyFilled = new WeakSet<HTMLInputElement>();
+  let automaticFill: { id: string; target: LoginTarget; epoch: SiteEpoch; started: boolean; account?: string } | undefined;
   let activation: Event | undefined;
+  let lastActivationAt = 0;
   let documentInteracted = false;
   let competingResultAction = false;
+  let rejectedSubmissionId: string | undefined;
   let challengeNavigation: { form: HTMLFormElement; action: string; nativeGet: boolean; until: number } | undefined;
   let signedOutResultSeen = false;
   let resultCompletionSeen = false;
   let stopResultObservation: (() => void) | undefined;
 
-  function regionFields(region: Element, kind: LoginRegion): CredentialFields | null {
-    if (kind === 'native') return region instanceof HTMLFormElement ? nativeFields(region) : null;
-    return kind === 'flutter' ? flutterRegionFields(region) : unownedFields(region);
+  function savingValue(input: HTMLInputElement) {
+    return editValues.get(input) ?? (input.value ? filledValues.get(input) ?? input.value : '');
   }
 
-  function locate(region: Element, kind: LoginRegion): LoginTarget | null {
-    const inputs = regionFields(region, kind);
+  function regionFields(region: Element | ShadowRoot, kind: LoginRegion, mode: ParseMode): CredentialFields | null {
+    const value = mode === 'saving' ? savingValue : undefined;
+    const interaction = (field: HTMLInputElement) =>
+      userEdited.has(field) ? 'typed' : isAutofilled(field) ? 'filled' : undefined;
+    if (kind === 'native') return region instanceof HTMLFormElement ? nativeFields(region, mode, value, interaction, storedUsernames) : null;
+    if (kind === 'flutter') return region instanceof Element ? flutterRegionFields(region) : null;
+    return unownedFields(region, mode, value, interaction, storedUsernames);
+  }
+
+  function locate(region: Element | ShadowRoot, kind: LoginRegion, mode: ParseMode = 'filling'): LoginTarget | null {
+    const inputs = regionFields(region, kind, mode);
     if (!inputs) return null;
-    const known = regions.get(region);
+    const targets = mode === 'saving' ? savingRegions : regions;
+    const known = targets.get(region);
     const url = location.href;
     const navigationEntry = navigation?.currentEntry?.id;
     if (known?.account === inputs.account && known.password === inputs.password && known.newPassword === inputs.newPassword &&
-        known.confirmation === inputs.confirmation && known.kind === kind &&
+        known.confirmation === inputs.confirmation && known.onlyForFallback === inputs.onlyForFallback &&
+        known.acceptsWebAuthn === inputs.acceptsWebAuthn && known.kind === kind &&
         known.url === url && known.navigationEntry === navigationEntry && known.routeRevision === routeRevision) return known;
-    const target = { region, kind, ...inputs, id: crypto.randomUUID(), url, navigationEntry, routeRevision };
-    regions.set(region, target);
+    const target = { region, kind, mode, ...inputs, id: crypto.randomUUID(), url, navigationEntry, routeRevision };
+    targets.set(region, target);
     return target;
   }
 
-  function locateInput(input: HTMLInputElement) {
+  function locateInput(input: HTMLInputElement, mode: ParseMode = 'filling') {
     const flutter = flutterRegion(input);
     if (!input.form && !flutter && input.closest('flutter-view')) return null;
     const region = input.form ?? flutter ?? unownedRegion(input);
-    const target = region && locate(region, input.form ? 'native' : flutter ? 'flutter' : 'unowned');
+    const target = region && locate(region, input.form ? 'native' : flutter ? 'flutter' : 'unowned', mode);
     return target && [target.account, target.password, target.newPassword, target.confirmation].includes(input) ? target : null;
   }
 
   function unchanged(target: LoginTarget) {
     if (target.url !== location.href || target.navigationEntry !== navigation?.currentEntry?.id ||
         target.routeRevision !== routeRevision) return false;
-    const current = regionFields(target.region, target.kind);
+    const current = regionFields(target.region, target.kind, target.mode);
     return current?.account === target.account && current.password === target.password &&
-      current.newPassword === target.newPassword && current.confirmation === target.confirmation;
+      current.newPassword === target.newPassword && current.confirmation === target.confirmation &&
+      current.onlyForFallback === target.onlyForFallback && current.acceptsWebAuthn === target.acceptsWebAuthn;
   }
 
   function isAutofilled(input: HTMLInputElement) {
@@ -371,19 +458,26 @@ function attach() {
 
   async function suggest(input: HTMLInputElement, trigger: SuggestionTrigger) {
     const epoch = monitoring;
+    if (accountPreparation) await accountPreparation;
+    if (!sameSiteEpoch(epoch, monitoring)) return;
     if (!epoch || filling ||
         (hint?.kind === 'save' && (!hint.saved || trigger !== 'click')) || activeInput(document) !== input ||
         document.visibilityState !== 'visible') return;
     const target = locateInput(input);
-    if (!target || (input !== target.account && input !== target.password) || input.value.length > maximumSuggestionLength ||
+    const generate = target?.newPassword === input && !!generationFields(target);
+    const acceptedPassword = target && acceptedPasswordFields.get(target.region);
+    if (input.type === 'password' && acceptedPassword && input !== acceptedPassword) {
+      if (hint?.kind !== 'save') close();
+      return;
+    }
+    if (!target || !visible(input) || (!generate && input !== target.account && input !== target.password) || input.value.length > maximumSuggestionLength ||
         ((trigger === 'edit' || trigger === 'arrow') && !caretAtEnd(input)) ||
         (trigger === 'edit' && (!input.value || input.matches(':autofill')))) {
       if (hint?.kind !== 'save') close();
       return;
     }
 
-    const showAll = (trigger === 'click' || trigger === 'autofocus') &&
-      (!userEdited.has(input) || isAutofilled(input));
+    const showAll = (trigger === 'click' || trigger === 'autofocus') && (!userEdited.has(input) || isAutofilled(input));
     const prefix = input === target.account && !showAll ? input.value : '';
     if (trigger !== 'click' && hint?.kind === 'accounts' && hint.target === target && hint.anchor === input &&
         (hint.expiresAt ?? 0) > Date.now()) {
@@ -399,7 +493,7 @@ function attach() {
     focusing = current;
     const expiresAt = Date.now() + HINT_TTL;
     try {
-      const id = await ask<string | null>({ type: 'site-focus', formId: target.id, focusId: crypto.randomUUID(), epoch });
+      const id = await ask<string | null>({ type: 'site-focus', formId: target.id, focusId: crypto.randomUUID(), epoch, generate });
       if (!id) return;
       if (focusing === current && activeInput(document) === input && unchanged(target) &&
           sameSiteEpoch(epoch, monitoring) && document.visibilityState === 'visible' && Date.now() < expiresAt) {
@@ -414,45 +508,110 @@ function attach() {
 
   function clearSubmission() {
     submission = undefined;
+    stagedSubmission = undefined;
+    submissionRevision++;
     observer?.disconnect();
     observer = undefined;
-    resourceObserver?.disconnect();
-    resourceObserver = undefined;
+  }
+
+  function watchSubmission(current: Submission) {
+    observer?.disconnect();
+    submission = current;
+    observer = new MutationObserver(checkSubmission);
+    const options: MutationObserverInit = { subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ['aria-invalid', 'aria-hidden', 'aria-label', 'aria-disabled', 'disabled', 'hidden',
+        'aria-live', 'role', 'class', 'style', 'inert', 'type', 'form', 'id', 'tabindex'] };
+    observer.observe(current.root, options);
+    if (current.root !== document) observer.observe(document, options);
+  }
+
+  function resumeStagedSubmission() {
+    if (stagedSubmission && stagedSubmission.expiresAt > Date.now()) {
+      watchSubmission(stagedSubmission);
+      checkSubmission();
+    } else clearSubmission();
   }
 
   function abandonSubmission(current: Submission) {
-    clearSubmission();
-    if (hint?.kind === 'save') close(false);
+    if (submission === current) {
+      const previous = current !== stagedSubmission ? stagedSubmission : undefined;
+      clearSubmission();
+      const revision = submissionRevision;
+      if (previous) void current.staged.then((accepted) => {
+        if (!accepted && revision === submissionRevision && !submission) {
+          stagedSubmission = previous;
+          resumeStagedSubmission();
+        }
+      });
+      if (hint?.kind === 'save') close(false);
+    } else if (stagedSubmission === current) stagedSubmission = undefined;
+    else return;
     void ask({ type: 'site-failed', formId: current.target.id, submissionId: current.id,
       epoch: current.epoch }).catch(() => undefined);
   }
 
-  function discardCompetingControl(event: Event, current?: Submission) {
-    if (!current || submission !== current || event.target === hint?.host) return;
-    const subject = event.composedPath()[0];
-    if (!(subject instanceof Element)) return;
-    const control = subject.closest('a[href], button, input:is([type="button"], [type="submit"], [type="image"]), [role="button"], [onclick]');
-    const form = submissionForm(current);
-    if (control ? submitControl(control)?.form !== form :
-      !current.input && !(event instanceof KeyboardEvent && subject === current.activeField)) {
-      abandonSubmission(current);
-    }
-  }
-
   navigation?.addEventListener('navigate', (event) => {
-    const current = submission;
     const { destination, sourceElement, navigationType, userInitiated, downloadRequest, formData, signal } = event as NavigateEvent;
     if (!event.isTrusted || !destination || event.defaultPrevented || signal.aborted) return;
+    flushFormResets();
+    revokeInvalidUsernames();
+    const current = submission;
+    const trigger = activation?.composedPath()[0] ?? activation?.target;
+    const unrelatedActivation = current && trigger instanceof Element && !submissionForm(current).contains(trigger);
     if (destination.sameDocument) {
-      if (current && !sourceElement && ['push', 'replace'].includes(navigationType) &&
-          routeAddress(destination.url) !== routeAddress(location.href)) noteRoute(current, destination.url);
+      if (sourceElement instanceof HTMLAnchorElement || unrelatedActivation) {
+        if (stagedSubmission && stagedSubmission !== current) abandonSubmission(stagedSubmission);
+        if (current) abandonSubmission(current);
+        return;
+      }
+      if (!sourceElement && ['push', 'replace'].includes(navigationType) && destination.url !== location.href) {
+        for (const attempt of new Set([submission, stagedSubmission])) {
+          if (!attempt) continue;
+          attempt.pendingRoute = destination.url;
+          signal.addEventListener('abort', () => {
+            if (attempt.pendingRoute === destination.url) attempt.pendingRoute = undefined;
+          }, { once: true });
+        }
+      }
       return;
     }
     const address = navigationAddress(destination.url);
-    if (!address || downloadRequest != null || !['push', 'replace'].includes(navigationType)) return;
+    if (!address || downloadRequest != null) return;
+    if (monitoring && navigationType === 'reload' && !userInitiated && !sourceElement && !unrelatedActivation &&
+        (current || (window.top === window && !activation))) {
+      const fingerprint = navigationFingerprint(destination.url);
+      if (!fingerprint) return;
+      const report = { type: 'site-script-reload', observationId: crypto.randomUUID(), fingerprint,
+        submissionId: current?.id, activationAt: lastActivationAt } as const;
+      signal.addEventListener('abort', () => void ask({ ...report, aborted: true }).catch(() => undefined), { once: true });
+      void ask(report).catch(() => undefined);
+      return;
+    }
+    if (!['push', 'replace'].includes(navigationType)) return;
     const actual = new URL(destination.url);
     const sourceForm = sourceElement instanceof HTMLFormElement ? sourceElement :
       sourceElement instanceof HTMLButtonElement || sourceElement instanceof HTMLInputElement ? sourceElement.form : null;
+    const nativeForm = sourceForm ?? (formData ? recentFormData?.form : undefined);
+    const epoch = monitoring;
+    const trackedForm = activation || (current?.input && submissionForm(current) === nativeForm);
+    if (epoch && nativeForm && (formData || sourceElement === nativeForm ||
+        trackedForm && recentFormData?.form === nativeForm)) {
+      const submitter = sourceElement instanceof HTMLElement && sourceElement !== nativeForm ? sourceElement : undefined;
+      const action = formAction(nativeForm, submitter);
+      if (action && navigationAddress(action) === address) {
+        if (current && submissionForm(current) !== nativeForm) abandonSubmission(current);
+        const attempted = current && !current.input && submissionForm(current) === nativeForm;
+        if (attempted) {
+          void ask({ type: 'site-native-action', epoch, formId: current.target.id, submissionId: current.id,
+            action: address, observedAt: Date.now() }).catch(() => undefined);
+        } else if (!registerNativeNavigation(nativeForm, epoch, submitter)) return;
+        const attempt = submission;
+        signal.addEventListener('abort', () => {
+          if (attempt && submission === attempt) abandonSubmission(attempt);
+        }, { once: true });
+        return;
+      }
+    }
     const nativeGet = challengeNavigation?.nativeGet &&
       (!sourceElement || sourceForm === challengeNavigation.form) &&
       address === navigationAddress(challengeNavigation.action) && new URL(challengeNavigation.action).hash === actual.hash;
@@ -467,12 +626,15 @@ function attach() {
         return;
       }
     }
+    if (!challenge && current && unrelatedActivation) {
+      abandonSubmission(current);
+      return;
+    }
     if (!challenge && (userInitiated || formData)) {
       if (current && !current.input) tracePage('navigation-observation-unsupported');
       return;
     }
-    if (current ? current.input || !sourceNavigationMatches(current, actual) : documentInteracted && !challenge) {
-      if (current && !current.input) tracePage('navigation-source-unmatched');
+    if (!current && documentInteracted && !challenge) {
       return;
     }
     const fingerprint = navigationFingerprint(actual.href);
@@ -486,23 +648,22 @@ function attach() {
       challenge: challenge ? true : undefined, nativeQuery: challenge && !declaredChallenge ? true : undefined }).catch(() => undefined);
   });
 
-  function sourceNavigationMatches(current: Submission, actual: URL) {
-    return (!!activation && current.activation === activation) ||
-      (!!current.declaredAction && matchesNavigationDeclaration(current.declaredAction, actual)) ||
-      declaredCallback(current.target.url, actual);
-  }
-
   function resultEvidence(message: Extract<PageCommand, { type: 'navigation-result' }>): NavigationEvidence {
+    if (message.submissionId && message.submissionId === rejectedSubmissionId) return { state: 'failure' };
     if (message.providerAuthenticated) {
       if (competingResultAction) return { state: 'failure' };
       const query = new URL(location.href).searchParams;
       const body = document.body;
       const ready = !query.has('code') && !query.has('authorization_code') &&
         !!body && visibleControl(body) && !!body.innerText.trim();
-      return navigationResult(false, message.signature, ready);
+      return navigationResult(false, message.signature, ready, message.httpStatus);
     }
     if (!message.requireAuthentication) {
-      return navigationResult(!!submission?.succeeded && !discardFailed(), message.signature);
+      const current = submission;
+      if (current && current.id === message.submissionId && reportsLoginFailure(current)) return { state: 'failure' };
+      const localSuccess = !!current?.succeeded && current.id === message.submissionId && !discardFailed();
+      return navigationResult(localSuccess, message.signature, undefined, message.httpStatus,
+        current?.id === message.submissionId ? current?.previousVerification : undefined);
     }
     if (competingResultAction) return { state: 'failure' };
     const signedOut = authenticationStatus(signedOutStatus);
@@ -515,7 +676,7 @@ function attach() {
       resultCompletionSeen = true;
       signedOutResultSeen = false;
     } else if (!authenticated) resultCompletionSeen = false;
-    const result = navigationResult(false, message.signature, resultCompletionSeen);
+    const result = navigationResult(false, message.signature, resultCompletionSeen, message.httpStatus);
     if (!resultCompletionSeen && result.state === 'continue') tracePage('result-awaiting-auth-evidence');
     if (result.state === 'failure') {
       resultCompletionSeen = false;
@@ -540,7 +701,8 @@ function attach() {
       if (invalidated || next === 'failure' || (next === 'success' && !message.requireAuthentication)) {
         stopResultObservation?.();
       }
-      void ask({ type: invalidated || next === 'failure' ? 'site-result-interrupted' : 'site-result-changed' })
+      void ask({ type: invalidated || next === 'failure' ? 'site-result-interrupted' : 'site-result-changed',
+        submissionId: message.frameExit ? message.submissionId : undefined })
         .catch(() => undefined);
     };
     const resultObserver = new MutationObserver(checkResult);
@@ -589,7 +751,7 @@ function attach() {
     const control = subject.closest('button, input:is([type="button"], [type="submit"], [type="image"]), [role="button"]');
     const form = control && controlForm(control);
     const labelledInput = !control && event instanceof MouseEvent ? subject.closest('label')?.control : undefined;
-    const field = verificationInputs().find((input) => subject === input || labelledInput === input || (!!form && input.form === form));
+    const field = visibleVerificationInputs().find((input) => subject === input || labelledInput === input || (!!form && input.form === form));
     if (field) {
       if ((subject === field || labelledInput === field) && event instanceof MouseEvent) return;
       if (field.form && (subject === field || (control && verificationControl(control)))) {
@@ -600,35 +762,35 @@ function attach() {
     interruptResult();
   }
 
-  function noteRoute(current: Submission, url: string) {
-    const key = routeAddress(url);
-    if (key && key !== routeAddress(current.target.url) &&
-        (key === current.routeAction || current.challengeRoutes?.includes(key))) current.routed = key;
-    else if (key !== current.routed) current.routed = undefined;
+  function updateSubmissionRoute(current: Submission, url: string, history = false) {
+    if (history || current.pendingRoute === url) {
+      current.sameDocumentNavigation = true;
+      current.pendingRoute = undefined;
+    }
   }
 
   function discardFailed() {
     const current = submission;
     if (!current) return false;
-    current.disappeared ||= formExited(current.target.region, current.activeField);
-    const restored = (current.disappeared || current.succeeded) &&
-      visibleLoginPasswords(current.root).some((password) =>
-        relatedPassword(current.target, password));
-    if (current.changeCleared && ![current.target.account, current.target.password,
-      current.target.newPassword, current.target.confirmation].some((field) =>
-      field?.closest('[aria-invalid="true"]'))) return false;
-    if (!invalid(current.target) && !restored) return false;
+    const wasDisappeared = current.disappeared;
+    current.disappeared = formExited(current.target.region, current.activeField);
+    const restored = current.target.kind === 'native'
+      ? (wasDisappeared || current.disappeared || current.succeeded) &&
+        visibleLoginPasswords(current.root).some((password) => relatedPassword(current.target, password))
+      : wasDisappeared && !current.disappeared;
+    if (current.changeCleared) return false;
+    if (!restored) return false;
     abandonSubmission(current);
     return true;
   }
 
   function relatedPassword(target: LoginTarget, password: HTMLInputElement) {
-    if (password === target.password || password.form && password.form === target.region) return true;
+    if (password === target.password || password === target.newPassword || password.form && password.form === target.region) return true;
     if (target.region instanceof HTMLFormElement && password.form) {
       const action = target.region.getAttribute('action');
-      if (action && password.form.getAttribute('action') &&
-          navigationAddress(target.region.action) === navigationAddress(password.form.action)) return true;
-      return matchesSignature(password, { accountField: fieldName(target.account), passwordField: fieldName(target.password) });
+      return matchesSignature(password.form, { actionFingerprint: action ? navigationFingerprint(target.region.action) : undefined,
+        accountField: fieldName(target.account),
+        passwordField: fieldName(target.password ?? target.newPassword) });
     }
     return false;
   }
@@ -637,13 +799,17 @@ function attach() {
     const epoch = monitoring;
     if (!epoch || document.visibilityState !== 'visible') return;
     if (manual && discardFailed()) return;
-    if (current && (!await current.staged || submission !== current)) return;
-    const outcome = current?.succeeded ? 'authenticated' :
-      visibleLoginPasswords().length ? 'login-form' : authenticationVisible() ? 'authenticated' : undefined;
-    if (!manual && (!outcome || (current && outcome !== 'authenticated'))) return;
-    const id = await ask<string | null>({ type: 'site-pending', epoch, manual, outcome, submissionId: current?.id });
+    if (current && (!await current.staged || submission !== current || current.confirmationRequested ||
+        document.visibilityState !== 'visible')) return;
+    if (!manual && !current?.succeeded) return;
+    const outcome = current?.succeeded ? 'authenticated' : visibleLoginPasswords().length ? 'login-form' : undefined;
+    if (current) current.confirmationRequested = true;
+    const id = await ask<string | null>({ type: 'site-pending', epoch, manual, outcome, submissionId: current?.id })
+      .catch((error: unknown) => {
+        if (current) current.confirmationRequested = false;
+        throw error;
+      });
     if (id && (!current || submission === current) && document.visibilityState === 'visible' &&
-        (manual || (authenticationVisible() && !visibleLoginPasswords().length)) &&
         sameSiteEpoch(epoch, monitoring) && hint?.id !== id) display(id, 'save', epoch, current?.target);
   }
 
@@ -653,37 +819,36 @@ function attach() {
 
   function checkSubmission() {
     const current = submission;
-    if (!current || current.navigationOnly) return;
+    if (!current) return;
+    if (reportsLoginFailure(current)) {
+      rejectedSubmissionId = current.id;
+      abandonSubmission(current);
+      return;
+    }
+    if (current.navigationOnly || current.target.onlyForFallback ||
+        location.hostname === 'accounts.google.com') return;
     const outcome = navigationResult(true);
     if (outcome.state === 'failure') {
       abandonSubmission(current);
       return;
     }
-    if (discardFailed() || current.succeeded || document.visibilityState !== 'visible') return;
-    const routed = !!current.routed && current.routed === routeAddress(location.href);
-    if (outcome.state === 'continue') {
-      if (routed) current.challengeRoutes = outcome.challengeRoutes;
+    if (discardFailed() || document.visibilityState !== 'visible') return;
+    if (current.succeeded) {
+      if (!current.confirmationRequested) void pending(false, current).catch(() => undefined);
       return;
     }
-    if (!current.disappeared && !current.changeCleared) return;
-    const authenticated = !current.authenticatedBefore && authenticatedPage();
-    if (!routed && (!authenticated || (current.input && !successfulActionRequest(current)))) return;
+    if (outcome.state === 'continue' || verificationPending(current.previousVerification)) return;
+    const changeCompleted = current.changeCleared;
+    if (!current.disappeared && !changeCompleted) return;
+    if (!current.requestSucceeded && !current.sameDocumentNavigation && !current.autofill && !changeCompleted) return;
     current.succeeded = true;
     void pending(false, current).catch(() => undefined);
   }
 
-  function successfulActionRequest(current: Submission) {
-    return !!current.endpoint && performance.getEntriesByType('resource').some((entry) => {
-      const resource = entry as PerformanceResourceTiming & { responseStatus?: number };
-      return resource.startTime >= current.started && ['fetch', 'xmlhttprequest'].includes(resource.initiatorType) &&
-        navigationAddress(resource.name) === current.endpoint &&
-        Number(resource.responseStatus) >= 200 && Number(resource.responseStatus) < 300;
-    });
-  }
-
   function checkMonitoring() {
+    const request = ++monitorRequest;
     void ask<{ epoch: SiteEpoch | null; revision: number; traceUntil?: number } | null>({ type: 'site-status' }).then((status) => {
-      if (!status || status.revision < monitorRevision) return;
+      if (!status || request !== monitorRequest || status.revision < monitorRevision) return;
       if (status.traceUntil !== undefined) enableTrace(status.traceUntil);
       setMonitoring(status.epoch, status.revision);
       if (status.epoch) {
@@ -695,11 +860,118 @@ function attach() {
   }
 
   function checkInitialFocus() {
-    if (initialFocusChecked || !monitoring) return;
-    initialFocusChecked = true;
-    parentAuthenticated = window.top === window && authenticationVisible();
+    if (!monitoring) return;
     const input = activeInput(document);
-    if (input && !userEdited.has(input)) void suggest(input, 'autofocus').catch(() => undefined);
+    if (input?.autofocus && !documentInteracted && !initialSuggestionRequested) initialAutofocus = input;
+    if (!initialFocusChecked) {
+      initialFocusChecked = true;
+      prepareAccounts();
+    }
+    suggestInitialFocus();
+  }
+
+  function suggestInitialFocus() {
+    const input = initialAutofocus;
+    if (!monitoring || accountPreparation || !input?.autofocus || initialSuggestionRequested || documentInteracted || userEdited.has(input) ||
+        hint || focusing || activeInput(document) !== input || document.visibilityState !== 'visible') return;
+    const target = locateInput(input);
+    if (input !== target?.account && input !== target?.password &&
+        (input !== target?.newPassword || !generationFields(target))) return;
+    initialSuggestionRequested = true;
+    void suggest(input, 'autofocus').catch(() => undefined);
+  }
+
+  function prepareAccounts(input?: HTMLInputElement | null) {
+    const epoch = monitoring;
+    if (!epoch || accountPreparation || (!input && preparedAccounts) || document.visibilityState !== 'visible') return;
+    const active = activeInput(document);
+    const candidates = input ? [input] : [...visibleLoginPasswords(), ...visibleLoginUsernames()];
+    if (!input && active) candidates.push(active);
+    let found = false;
+    for (const input of candidates) {
+      const root = input.getRootNode();
+      if (root instanceof ShadowRoot) observeRoot(root);
+      const target = locateInput(input);
+      if (target) found = true;
+    }
+    if (!found) return;
+    preparedAccounts = true;
+    const preparation = ask<string[]>({ type: 'site-prepare-accounts', epoch }).then((accounts) => {
+      if (accountPreparation === preparation && sameSiteEpoch(epoch, monitoring)) {
+        storedUsernames = new Set(accounts);
+      }
+    }).catch(() => {
+      if (accountPreparation === preparation) preparedAccounts = false;
+    }).finally(() => {
+      if (accountPreparation === preparation) {
+        accountPreparation = undefined;
+        suggestInitialFocus();
+      }
+    });
+    accountPreparation = preparation;
+  }
+
+  function canAutomaticallyFill(target: LoginTarget): target is LoginTarget & { password: HTMLInputElement } {
+    const { account, password, region } = target;
+    if (!password || password.type !== 'password' || !visible(password) || password.value || userEdited.has(password) ||
+        target.kind === 'flutter' || target.newPassword || target.confirmation ||
+        (account && (!visibleControl(account) || userEdited.has(account) || (account.readOnly && !account.value))) ||
+        !unchanged(target)) return false;
+    if (!(region instanceof HTMLFormElement)) return true;
+    const action = formAction(region);
+    return !!action && !!navigationAddress(action) && new URL(action).origin === location.origin;
+  }
+
+  function exposedInput(input: HTMLInputElement) {
+    if (input.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return false;
+    const { left, right, top, bottom } = input.getBoundingClientRect();
+    if (right <= 0 || bottom <= 0 || left >= innerWidth || top >= innerHeight) return false;
+    const x = (Math.max(0, left) + Math.min(innerWidth, right)) / 2;
+    const y = (Math.max(0, top) + Math.min(innerHeight, bottom)) / 2;
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit !== input) {
+      const nested = shadowRootOf(hit)?.elementFromPoint(x, y);
+      if (!nested || nested === hit) return false;
+      hit = nested;
+    }
+    return hit === input;
+  }
+
+  function canDeliverAutomaticFill(target: LoginTarget): target is LoginTarget & { password: HTMLInputElement } {
+    if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
+    const active = focusedElement(document);
+    return !(active instanceof HTMLIFrameElement) &&
+      (!(active instanceof HTMLInputElement) || active === target.account || active === target.password) &&
+      canAutomaticallyFill(target) &&
+      exposedInput(target.password) && (!target.account || exposedInput(target.account));
+  }
+
+  function cancelAutomaticFillOnFrameFocus(event: Event) {
+    if (event.isTrusted && automaticFill && focusedElement(document) instanceof HTMLIFrameElement) automaticFill = undefined;
+  }
+
+  function requestAutomaticFill(event: Event, input?: HTMLInputElement | null): Promise<boolean> | undefined {
+    const epoch = monitoring;
+    if (!event.isTrusted || !epoch || automaticFill || document.visibilityState !== 'visible' ||
+        !document.hasFocus() || hint?.kind === 'save') return;
+    const selected = input && locateInput(input);
+    let target = selected && canAutomaticallyFill(selected) ? selected : undefined;
+    if (!input) {
+      for (const password of visibleLoginPasswords()) {
+        const candidate = locateInput(password);
+        if (!candidate || candidate.password !== password || !canAutomaticallyFill(candidate)) continue;
+        if (target) return;
+        target = candidate;
+      }
+    }
+    if (!target || !canDeliverAutomaticFill(target) || automaticallyFilled.has(target.password)) return;
+    const account = target.account?.value || undefined;
+    if (account && account.length > 4096) return;
+    const current = { id: crypto.randomUUID(), target, epoch, started: false, account };
+    automaticFill = current;
+    return ask<boolean>({ type: 'site-auto-fill', formId: target.id, requestId: current.id, epoch, account }).catch(() => false).finally(() => {
+      if (automaticFill === current) automaticFill = undefined;
+    });
   }
 
   function setMonitoring(epoch: SiteEpoch | null, revision: number) {
@@ -711,10 +983,23 @@ function attach() {
       if (!epoch) document.dispatchEvent(new Event('secret-box-stop-script-observer'));
       close(false);
       clearSubmission();
-      usernameFlow = undefined;
-      usernameLoading = undefined;
-      gesture = undefined;
+      usernameFields.clear();
+      pendingFormResets.clear();
+      initialFocusChecked = false;
+      initialSuggestionRequested = false;
+      initialAutofocus = null;
+      preparedAccounts = false;
+      accountPreparation = undefined;
+      storedUsernames.clear();
+      automaticFill = undefined;
+      automaticallyFilled = new WeakSet();
+      userEdited = new WeakSet();
+      editValues = new WeakMap();
+      filledValues = new WeakMap();
+      gestureForm = undefined;
+      recentFormData = undefined;
       toolbarTarget = undefined;
+      toolbarField = undefined;
       clickRevision++;
       flutterPress = undefined;
       monitoring = epoch;
@@ -741,36 +1026,46 @@ function attach() {
   function observeRoot(root: Node) {
     if (observedRoots.has(root) || !fieldObserver) return;
     fieldObserver.observe(root, { childList: true, subtree: true, attributes: true, characterData: true,
-      attributeFilter: ['type', 'form', 'autocomplete', 'name', 'id', 'role', 'disabled', 'readonly', 'hidden',
+      attributeFilter: ['type', 'form', 'autocomplete', 'name', 'id', 'role', 'placeholder', 'disabled', 'readonly', 'hidden',
         'inert', 'aria-hidden', 'aria-disabled', 'aria-label', 'class', 'style', 'value'] });
     observedRoots.add(root);
-    if (root instanceof ShadowRoot) root.addEventListener('reset', formReset, { capture: true, signal: fieldListeners?.signal });
+    if (root instanceof ShadowRoot) {
+      const options = { capture: true, signal: fieldListeners?.signal };
+      root.addEventListener('reset', formReset, options);
+      root.addEventListener('submit', onFormSubmit, options);
+      root.addEventListener('formdata', onFormData, options);
+      root.addEventListener('focusin', cancelAutomaticFillOnFrameFocus, options);
+    }
+  }
+
+  function revokeInvalidUsernames() {
+    for (const input of usernameFields.keys()) {
+      if (!standaloneUsernameInput(input) || !validPreviousUsername(savingValue(input).trim()) || !input.value.trim()) forgetUsername(input);
+    }
   }
 
   function recheckFields(records?: MutationRecord[]) {
+    revokeInvalidUsernames();
     if (tracked && (!visible(tracked.input) || (tracked.target && !unchanged(tracked.target)))) tracked = undefined;
     if (hint?.kind === 'accounts' && hint.target && !unchanged(hint.target)) close();
     if (focusing && !unchanged(focusing.target)) focusing = undefined;
-    if (!records || !monitoring || window.top !== window || !initialFocusChecked) return;
-    const authenticated = authenticationVisible();
+    if (!records || !monitoring || !initialFocusChecked) return;
+    prepareAccounts();
+    suggestInitialFocus();
     const removedFrame = records.some((record) => Array.from(record.removedNodes).some((node) =>
       node instanceof Element && (node.matches('iframe') || !!node.querySelector('iframe'))));
-    const addedFrame = records.some((record) => Array.from(record.addedNodes).some((node) =>
-      node instanceof Element && (node.matches('iframe') || !!node.querySelector('iframe'))));
-    if (authenticated && (!parentAuthenticated || removedFrame) && !addedFrame) {
+    if (removedFrame && !activation) {
       void ask({ type: 'site-frame-exit', epoch: monitoring }).catch(() => undefined);
     }
-    parentAuthenticated = authenticated;
   }
 
   function track(input: HTMLInputElement, source?: InputChange) {
-    if (!visible(input) || hasAutocomplete(input, 'one-time-code')) return;
-    const target = locateInput(input);
-    if (target?.password && !target.account && !target.newPassword && monitoring) loadUsername(monitoring);
-    if (!target && input.type !== 'password' && !hasAutocomplete(input, 'username') &&
+    if (!visible(input) || hasAutocomplete(input, 'one-time-code') || (input.type !== 'password' && oneTimeCode(input))) return;
+    const target = locateInput(input, 'saving');
+    if (!target && input.type !== 'password' && !possibleUsername(input) &&
         !hasAutocomplete(input, 'current-password') && !hasAutocomplete(input, 'new-password')) return;
     const empty = input.value === '';
-    if (source === 'script' && tracked?.input !== input && !target) return;
+    if (source === 'script' && tracked?.input !== input && (!target || target.region !== tracked?.target?.region)) return;
     tracked = { input, target, empty, source: tracked?.input === input && !tracked.empty && empty ? 'clear' : source };
     const root = input.getRootNode();
     if (root instanceof ShadowRoot) observeRoot(root);
@@ -784,30 +1079,24 @@ function attach() {
     if (target?.account === inputs.account) registerSubmit(target, epoch);
   }
 
-  function registerScriptSubmit(event: MouseEvent | KeyboardEvent, epoch: SiteEpoch) {
-    const subject = event.composedPath()[0];
-    if (!(subject instanceof Element)) return false;
-    const input = event instanceof KeyboardEvent ? eventInput(event) : null;
-    const form = subject.closest('form');
-    const target = input ? locateInput(input) : form instanceof HTMLFormElement ? locate(form, 'native') : tracked?.target;
-    if (!target || target.kind === 'flutter' || (input && input !== target.password) || !unchanged(target)) {
-      tracePage('login-form-unmatched');
-      return false;
-    }
-    if (!scriptLoginControl(target.region, input ? undefined : subject)) {
-      if (subject !== target.account && subject !== target.password) tracePage('login-control-unmatched');
-      return false;
-    }
-    return registerSubmit(target, epoch);
+  function registerScriptLogin(link: Element | null, epoch: SiteEpoch) {
+    if (!scriptLoginLink(link)) return false;
+    const form = link.closest('form');
+    const target = form && locate(form, 'native', 'saving');
+    return !!target && !!(target.password || target.newPassword) && registerSubmit(target, epoch, link);
   }
 
   document.addEventListener('focusin', (event) => {
+    cancelAutomaticFillOnFrameFocus(event);
     if (!monitoring || !event.isTrusted || event.target === hint?.host) return;
     const input = eventInput(event);
+    if (input) prepareAccounts(input);
     if (input) track(input);
     if (filling?.input === input) return;
     if (hint?.kind === 'accounts' && hint.anchor !== input) close();
     if (focusing?.input !== input) focusing = undefined;
+    if (input !== initialAutofocus) initialAutofocus = null;
+    if (input?.autofocus && !documentInteracted) checkInitialFocus();
   }, true);
   document.addEventListener('input', (event) => {
     if (!monitoring || !event.isTrusted) return;
@@ -816,11 +1105,22 @@ function attach() {
     if (filling) close();
     const autofilled = input.matches(':autofill');
     if (!autofilled && activeInput(document) !== input) return;
-    if (!autofilled) userEdited.add(input);
+    if (!autofilled) {
+      userEdited.add(input);
+      editValues.set(input, input.value);
+      if (!standaloneUsernameInput(input) || !validPreviousUsername(input.value.trim())) forgetUsername(input);
+      else if (!(event instanceof InputEvent && event.isComposing)) {
+        const region = input.form ?? unownedRegion(input);
+        const target = region && locate(region, input.form ? 'native' : 'unowned');
+        if (!target?.password && !target?.newPassword) recordUsername(input);
+      }
+    }
     filledValues.delete(input);
     track(input, autofilled ? 'autofill' : 'edit');
     if (tracked?.input !== input || (event instanceof InputEvent && event.isComposing)) return;
-    if (!autofilled) refreshInputCandidate(tracked.target, input);
+    if (!autofilled) {
+      refreshInputCandidate(tracked.target, input);
+    }
     if (tracked.source === 'autofill' || tracked.source === 'clear') {
       if (hint?.anchor === input || focusing?.input === input) close();
     } else void suggest(input, 'edit').catch(() => undefined);
@@ -830,12 +1130,33 @@ function attach() {
     const input = eventInput(event);
     if (!input) return;
     const current = submission;
+    const hadEnteredValue = !!(editValues.get(input) || filledValues.get(input));
+    if (!input.value) {
+      forgetUsername(input);
+      editValues.delete(input);
+      filledValues.delete(input);
+    }
+    for (const attempt of new Set([stagedSubmission, submission])) {
+      if (!attempt) continue;
+      const fields = passwordInputs(attempt.target);
+      const unownedChange = attempt.target.kind === 'unowned' && passwordChange(attempt.target) &&
+        input === attempt.target.newPassword;
+      if (unownedChange && attempt.changeCleared) {
+        if (input.value) abandonSubmission(attempt);
+      } else if (unownedChange && !input.value && hadEnteredValue) {
+        attempt.changeCleared = true;
+      } else if (!attempt.input && passwordChange(attempt.target) && fields.includes(input)) {
+        attempt.changeCleared = fields.every((field) => !field?.value);
+      } else if (!input.value && input === (attempt.target.newPassword ?? attempt.target.password)) {
+        abandonSubmission(attempt);
+      }
+    }
     track(input, 'script');
-    if (current && !current.input && input === current.target.newPassword && !input.value) current.changeCleared = true;
-    if (current?.input && [current.target.account, current.target.password,
+    if (current?.input && submission === current && !current.disappeared && !current.changeCleared &&
+        [current.target.account, current.target.password,
         current.target.newPassword, current.target.confirmation].includes(input)) {
       void current.staged.then((staged) => {
-        if (staged && submission === current) refreshInputCandidate(current.target, input);
+        if (staged && submission === current) refreshInputCandidate(locateInput(input, 'saving'), input);
       });
     }
     const prefix = hint?.anchor === input ? hint.query?.prefix
@@ -845,26 +1166,39 @@ function attach() {
     checkSubmission();
   }, true);
   function formReset(event: Event) {
-    const current = tracked;
-    if (!monitoring || !current || current.input.form !== event.target) return;
-    setTimeout(() => {
-      if (!monitoring || tracked !== current || event.defaultPrevented) return;
-      if (event.target instanceof HTMLFormElement) {
-        for (const field of event.target.elements) {
-          if (field instanceof HTMLInputElement) {
-            userEdited.delete(field);
-            filledValues.delete(field);
-          }
+    const form = event.target;
+    if (!monitoring || !event.isTrusted || !(form instanceof HTMLFormElement)) return;
+    pendingFormResets.set(form, event);
+    queueMicrotask(() => {
+      if (event.eventPhase === Event.NONE) flushFormResets();
+      else setTimeout(flushFormResets, 0);
+    });
+  }
+
+  function flushFormResets() {
+    for (const [form, event] of pendingFormResets) {
+      if (event.eventPhase !== Event.NONE) continue;
+      pendingFormResets.delete(form);
+      if (!monitoring || event.defaultPrevented) continue;
+      for (const field of form.elements) {
+        if (!(field instanceof HTMLInputElement)) continue;
+        forgetUsername(field);
+        userEdited.delete(field);
+        editValues.delete(field);
+        filledValues.delete(field);
+      }
+      if (tracked?.input.form === form) track(tracked.input, 'clear');
+      for (const attempt of new Set([stagedSubmission, submission])) {
+        if (!attempt || submissionForm(attempt) !== form) continue;
+        if (!attempt.input && passwordChange(attempt.target)) {
+          attempt.changeCleared = passwordInputs(attempt.target).every((field) => !field?.value);
+          if (submission === attempt) checkSubmission();
+        } else if ((attempt.target.newPassword ?? attempt.target.password)?.value === '') {
+          abandonSubmission(attempt);
         }
       }
-      track(current.input, 'clear');
-      if (submission?.input && submissionForm(submission) === event.target) abandonSubmission(submission);
-      else if (submission?.target.newPassword?.value === '' && submissionForm(submission) === event.target) {
-        submission.changeCleared = true;
-        checkSubmission();
-      }
-      if (hint?.target?.region === event.target || focusing?.target.region === event.target) close();
-    }, 0);
+      if (hint?.target?.region === form || focusing?.target.region === form) close();
+    }
   }
   document.addEventListener('reset', formReset, true);
   function suggestAfterFlutterClick(view: Element, clicked: HTMLInputElement | null, previous: HTMLInputElement | null,
@@ -881,7 +1215,10 @@ function attach() {
   }
 
   document.addEventListener('pointerdown', (event) => {
-    if (event.isTrusted) documentInteracted = true;
+    if (event.isTrusted) {
+      documentInteracted = true;
+      lastActivationAt = Date.now();
+    }
     if (!monitoring || !event.isTrusted || event.button !== 0) return;
     const subject = event.composedPath()[0];
     const view = subject instanceof Element && subject.closest('flutter-view');
@@ -902,24 +1239,30 @@ function attach() {
       flutterPress = undefined;
       if (filling) close();
       const subject = event.composedPath()[0];
-      const current = submission;
       const control = subject instanceof Element ? submitControl(subject.closest('button, input')) : null;
       if (control?.form && !control.matches(':disabled')) {
-        gesture = { form: control.form, submitter: control, expiresAt: performance.now() + 1200 };
+        gestureForm = control.form;
       } else {
-        gesture = undefined;
-        if (!registerScriptSubmit(event, epoch)) registerFlutterSubmit(event, epoch);
+        gestureForm = undefined;
+        if (subject instanceof Element && registerScriptLogin(subject.closest('a[href]'), epoch)) return;
+        registerFlutterSubmit(event, epoch);
       }
-      discardCompetingControl(event, current);
       if (event.target === hint?.host) return;
       const input = eventInput(event);
+      if (automaticFill && input !== automaticFill.target.account && input !== automaticFill.target.password) {
+        automaticFill = undefined;
+      }
       const view = input?.closest('flutter-view') ?? (subject instanceof Element ? subject.closest('flutter-view') : null);
       if (view && (!input || flutterRegion(input))) {
         const previous = press?.view === view && performance.now() - press.at <= 1000 ? press.before : activeInput(document);
         suggestAfterFlutterClick(view, input, previous, epoch, revision);
       } else if (input) {
-        void suggest(input, 'click').catch(() => undefined);
+        const automatic = requestAutomaticFill(event, input);
+        void (async () => {
+          if (!await automatic && revision === clickRevision) await suggest(input, 'click');
+        })().catch(() => undefined);
       } else if (hint?.kind === 'accounts' || focusing) close();
+      else if (!control) void requestAutomaticFill(event);
     }
   }, true);
   document.addEventListener('focusout', () => {
@@ -932,6 +1275,7 @@ function attach() {
   document.addEventListener('keydown', (event) => {
     if (!event.isTrusted) return;
     documentInteracted = true;
+    lastActivationAt = Date.now();
     const enter = event.key === 'Enter' && !event.isComposing && !event.repeat;
     if (enter) {
       markActivation(event);
@@ -940,15 +1284,19 @@ function attach() {
     const epoch = monitoring;
     const input = eventInput(event);
     if (epoch && enter) {
-      const current = submission;
       if (input?.form) {
-        if (locateInput(input)) {
-          gesture = { form: input.form, expiresAt: performance.now() + 1200 };
+        const target = locateInput(input);
+        if (target) {
+          gestureForm = input.form;
+          if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+              !input.form.querySelector('button:not([type]), button[type="submit"], input[type="submit"], input[type="image"]')) {
+            const links = [...input.form.querySelectorAll('a[href]')].filter(scriptLoginLink);
+            if (links.length === 1) registerScriptLogin(links[0], epoch);
+          }
         }
       }
       if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-        if (!registerScriptSubmit(event, epoch) && !input?.form) registerFlutterSubmit(event, epoch);
-        discardCompetingControl(event, current);
+        if (!input?.form) registerFlutterSubmit(event, epoch);
       }
     }
     if (event.key === 'Escape') {
@@ -956,69 +1304,137 @@ function attach() {
       if (hint?.kind === 'accounts' || focusing) close();
     }
     if (input && !event.isComposing && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-      if (hint?.kind === 'accounts' && hint.anchor === input && hint.hasSuggestions && hint.target && unchanged(hint.target)) {
+      if (hint?.kind === 'accounts' && hint.anchor === input && hint.hasSuggestions && hint.target &&
+          input.value.length <= maximumSuggestionLength && caretAtEnd(input) && unchanged(hint.target)) {
         event.preventDefault();
         hint.iframe.focus();
         hint.iframe.contentWindow?.postMessage({ type: 'secret-box-focus', hintId: hint.id, last: event.key === 'ArrowUp' }, extensionOrigin);
       } else void suggest(input, 'arrow').catch(() => undefined);
+    } else if ((event.key === 'Tab' || (!input && event.key === ' ')) &&
+        !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      void requestAutomaticFill(event, input);
     }
   }, true);
 
   function markActivation(event: Event) {
     activation = event;
-    setTimeout(() => { if (activation === event) activation = undefined; }, 0);
+    lastActivationAt = Date.now();
+    setTimeout(() => {
+      if (activation !== event) return;
+      activation = undefined;
+      gestureForm = undefined;
+    }, 0);
   }
 
-  document.addEventListener('submit', (event) => {
+  function onFormSubmit(event: Event) {
     if (!event.isTrusted || !(event instanceof SubmitEvent) || !(event.target instanceof HTMLFormElement)) return;
+    flushFormResets();
+    revokeInvalidUsernames();
+    if (submission?.navigationOnly && submissionForm(submission) !== event.target) abandonSubmission(submission);
     if (activation && challengeNavigation?.form === event.target && challengeNavigation.until >= performance.now()) {
       if (!event.submitter || verificationControl(event.submitter)) recordVerificationNavigation(event.target, event.submitter, true);
       else interruptResult();
     }
     const epoch = monitoring;
     if (!epoch) return;
-    if (submission && event.target !== submissionForm(submission)) {
-      abandonSubmission(submission);
+    gestureForm = undefined;
+    const form = event.target;
+    if (nativeSubmissions.has(form) && !nativeSubmissions.get(form)?.event.defaultPrevented) return;
+    const target = locate(form, 'native', 'saving');
+    const previous = submission;
+    if (target && registerSubmit(target, epoch, event.submitter) && submission && submission !== previous &&
+        submissionForm(submission) === form) {
+      const observed = { event, attempt: submission };
+      nativeSubmissions.set(form, observed);
+      setTimeout(() => {
+        if (nativeSubmissions.get(form) === observed) nativeSubmissions.delete(form);
+      }, 0);
     }
-    const matchingGesture = gesture?.form === event.target && gesture.expiresAt >= performance.now() &&
-      (!gesture.submitter || gesture.submitter === event.submitter);
-    if (!matchingGesture && !activation) return;
-    gesture = undefined;
-    const target = locate(event.target, 'native');
-    if (target) registerSubmit(target, epoch, event.submitter);
-  }, true);
-  document.addEventListener('formdata', (event) => {
-    const current = submission;
+  }
+  document.addEventListener('submit', onFormSubmit, true);
+
+  function onFormData(event: Event) {
     if (!event.isTrusted || !(event.target instanceof HTMLFormElement)) return;
-    if (current && event.target === submissionForm(current)) return;
-    if (current) abandonSubmission(current);
-    if (!monitoring || !activation) return;
-    const target = locate(event.target, 'native');
-    const field = target?.password ?? target?.newPassword;
-    if (target && field) registerSubmit(target, monitoring, undefined, field, true);
-  }, true);
+    flushFormResets();
+    revokeInvalidUsernames();
+    const observed = { form: event.target };
+    recentFormData = observed;
+    setTimeout(() => { if (recentFormData === observed) recentFormData = undefined; }, 0);
+    const native = nativeSubmissions.get(observed.form);
+    // FormData constructed by a submit handler is dispatched before that submit event finishes.
+    if (native && native.event.currentTarget === null && !native.event.defaultPrevented) {
+      nativeSubmissions.delete(observed.form);
+      const observedAt = Date.now();
+      setTimeout(() => {
+        const { form } = observed;
+        const submitter = native.event.submitter;
+        if (!form.isConnected || !sameSiteEpoch(monitoring, native.attempt.epoch) || !targetsMainFrame(form, submitter)) return;
+        const url = formAction(form, submitter);
+        const action = url && navigationAddress(url);
+        if (action) void ask({ type: 'site-native-top', epoch: native.attempt.epoch, formId: native.attempt.target.id,
+          submissionId: native.attempt.id, action, observedAt }).catch(() => undefined);
+      }, 0);
+    }
+    if (!navigation && monitoring && activation && (gestureForm ?? tracked?.input.form) === observed.form) {
+      registerNativeNavigation(observed.form, monitoring);
+    }
+  }
+  document.addEventListener('formdata', onFormData, true);
+
+  function registerNativeNavigation(form: HTMLFormElement, epoch: SiteEpoch, submitter?: HTMLElement) {
+    if (submission && submissionForm(submission) === form && !submission.input) return false;
+    const target = locate(form, 'native', 'saving');
+    const field = target?.newPassword ?? target?.password;
+    return !!target && !!field && registerSubmit(target, epoch, submitter, field, true);
+  }
 
   function refreshInputCandidate(target: LoginTarget | null, input: HTMLInputElement) {
-    if (!target || !monitoring || (submission && !submission.input)) return;
-    if (!registerSubmit(target, monitoring, undefined, input) && submission?.input && submission.target === target) {
-      abandonSubmission(submission);
+    if (!monitoring) return;
+    const current = submission;
+    if (current && input === (current.target.newPassword ?? current.target.password) && !savingValue(input)) {
+      abandonSubmission(current);
+      return;
+    }
+    if (target && registerSubmit(target, monitoring, undefined, input)) return;
+    if (current && !current.succeeded && (current.target.region === target?.region ||
+        [current.target.account, current.target.password, current.target.newPassword, current.target.confirmation].includes(input))) {
+      abandonSubmission(current);
     }
   }
 
-  function loadUsername(epoch: SiteEpoch) {
-    if (usernameLoading) return;
-    usernameLoading = ask<string | null>({ type: 'site-username-read', epoch }).then((account) => {
-      if (account && sameSiteEpoch(epoch, monitoring)) {
-        usernameFlow = { account, expiresAt: Date.now() + INPUT_TTL };
-        const field = activeInput(document);
-        if (field && userEdited.has(field)) refreshInputCandidate(locateInput(field), field);
-      }
-    }).catch(() => undefined);
+  function forgetUsername(input: HTMLInputElement) {
+    if (!usernameFields.delete(input) || !monitoring) return;
+    void ask({ type: 'site-username', account: '', edited: true, fieldId: nodeId(input),
+      observedAt: Date.now(), epoch: monitoring }).catch(() => undefined);
+  }
+
+  function recordUsername(input: HTMLInputElement, action?: string) {
+    const account = savingValue(input).trim();
+    if (!validPreviousUsername(account) || !standaloneUsernameInput(input)) {
+      forgetUsername(input);
+      return;
+    }
+    const marked = hasAutocomplete(input, 'username');
+    const observedAt = Date.now();
+    usernameFields.delete(input);
+    const oldest = usernameFields.keys().next().value;
+    if (usernameFields.size >= 32 && oldest) forgetUsername(oldest);
+    usernameFields.set(input, { account, marked, expiresAt: observedAt + USERNAME_TTL });
+    if (monitoring) void ask({ type: 'site-username', account, action, edited: userEdited.has(input),
+      fieldId: nodeId(input), marked, observedAt, epoch: monitoring }).catch(() => undefined);
+  }
+
+  function usernameFor(region: Element | ShadowRoot) {
+    const now = Date.now();
+    const fields = new Set(credentialControls(region));
+    const recent = Array.from(usernameFields).flatMap(([input, candidate]) =>
+      !fields.has(input) && candidate.marked && standaloneUsernameInput(input) && candidate.expiresAt >= now ? [candidate] : []);
+    return recent.sort((left, right) => right.expiresAt - left.expiresAt)[0];
   }
 
   function registerSubmit(target: LoginTarget, epoch: SiteEpoch, submitter?: HTMLElement | null,
     input?: HTMLInputElement, navigationOnly = false) {
-    if (document.visibilityState !== 'visible' || invalid(target)) {
+    if (document.visibilityState !== 'visible') {
       if (!input) tracePage('login-fields-rejected');
       return false;
     }
@@ -1028,53 +1444,71 @@ function attach() {
     const address = action && navigationAddress(action);
     const actions = address ? [address] : [];
     if (!target.password && !target.newPassword) {
-      const account = target.account?.value.trim();
+      const account = target.account && savingValue(target.account).trim();
       if (input || !account) return false;
-      usernameFlow = { account, region: target.region, expiresAt: Date.now() + INPUT_TTL };
-      void ask({ type: 'site-username', account, action: actions[0], epoch }).catch(() => undefined);
+      if (target.account) recordUsername(target.account, actions[0]);
       return true;
     }
-    const flow = usernameFlow && usernameFlow.expiresAt > Date.now() &&
-      (!usernameFlow.region || usernameFlow.region === target.region) ? usernameFlow.account : undefined;
-    const credentials = { account: target.account?.value ?? flow ?? '', password: (target.newPassword ?? target.password)!.value };
-    const currentPassword = target.newPassword ? target.password?.value : undefined;
-    if ((!credentials.account.trim() && !currentPassword) || !credentials.password ||
-        (target.confirmation && target.confirmation.value !== credentials.password)) {
+    const flow = usernameFor(target.region);
+    const accountValue = target.account ? savingValue(target.account) : '';
+    const account = accountValue.trim();
+    const passwordField = (target.newPassword ?? target.password)!;
+    const credentials = { account: account || flow?.account || '',
+      password: savingValue(passwordField) };
+    const currentPassword = target.newPassword && target.password ? savingValue(target.password) : undefined;
+    const submittedAccount = account ? accountValue : credentials.account;
+    const changePassword = passwordChange(target);
+    if (!validLoginCredentials(credentials, currentPassword)) {
       if (!input) tracePage('login-fields-rejected');
       return false;
     }
     if (!input || hint?.kind === 'save') close();
-    clearSubmission();
     const id = crypto.randomUUID();
-    const authenticatedBefore = authenticatedPage();
     const submittedAt = lastSubmittedAt = Math.max(Date.now(), lastSubmittedAt + 0.01);
-    const staged = ask<boolean>({ type: input ? 'site-input' : 'site-submit', formId: target.id, id, submittedAt, credentials,
-      actions, currentPassword, epoch, navigationOnly, signature: {
+    const fromInput = !!input && !navigationOnly;
+    const usernameStep = credentials.account ? undefined : 'marked';
+    const generated = generatedFields.get(passwordField);
+    const generatedId = generated?.password === credentials.password && generated.password === passwordField.value &&
+      generated.route === routeRevision && (!target.confirmation || target.confirmation.value === generated.password)
+      ? generated.id : undefined;
+    const staged = ask<boolean>({ type: fromInput ? 'site-input' : 'site-submit', formId: target.id, id, submittedAt, credentials,
+      actions, currentPassword, newPasswordOnly: !!target.newPassword && !target.password, epoch, navigationOnly, usernameStep, generatedId,
+      scriptSubmit: submitter instanceof HTMLAnchorElement,
+      onlyForFallback: target.onlyForFallback || credentials.password.length <= 1,
+      signature: {
         action: declaredAction ? actions[0] : undefined,
-        accountField: fieldName(target.account), passwordField: fieldName(target.password),
+        actionFingerprint: declaredAction ? navigationFingerprint(declaredAction) : undefined,
+        accountField: fieldName(target.account), passwordField: fieldName(target.password), newPasswordField: fieldName(target.newPassword),
+        formId: nodeId(target.region), accountId: nodeId(target.account), passwordId: nodeId(target.password),
+        accountHash: submittedAccount && submittedAccount.length <= 4096 ? textFingerprint(submittedAccount) : undefined,
+        changePassword,
+        changePasswordFields: changePassword ? { current: fieldName(target.password), fresh: fieldName(target.newPassword),
+          confirmation: fieldName(target.confirmation) } : undefined,
       } }).catch(() => false);
     const node = target.region.getRootNode();
     const root = node instanceof ShadowRoot ? node : document;
-    const endpoint = declaredAction ? actions[0] : undefined;
-    const routeAction = declaredAction ? routeAddress(declaredAction) : undefined;
-    const current = { target, epoch, id, staged, authenticatedBefore, root, input: !!input, navigationOnly, routeAction,
-      activeField: input ?? (target.newPassword ?? target.password)!, started: performance.now(), endpoint, declaredAction,
-      succeeded: false, disappeared: false, activation };
-    submission = current;
-    observer = new MutationObserver(checkSubmission);
-    observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true,
-      attributeFilter: ['aria-invalid', 'aria-hidden', 'aria-label', 'disabled', 'hidden', 'class', 'style', 'inert'] });
-    if (root !== document) observer.observe(document, { subtree: true, childList: true });
-    if (endpoint && PerformanceObserver.supportedEntryTypes.includes('resource')) {
-      resourceObserver = new PerformanceObserver(checkSubmission);
-      resourceObserver.observe({ type: 'resource' });
-    }
-    setTimeout(() => { if (submission === current) clearSubmission(); }, input ? INPUT_TTL : HINT_TTL);
+    const expiresAt = submittedAt + (fromInput ? INPUT_TTL : HINT_TTL);
+    const current: Submission = { target, epoch, id, staged, root, input: fromInput, navigationOnly, expiresAt,
+      activeField: input ?? passwordField, autofill: !!input && isAutofilled(input),
+      previousFailures: visibleLoginFailures(root),
+      previousVerification: new Set(visibleVerificationInputs()),
+      succeeded: false, disappeared: false };
+    const revision = submissionRevision;
+    watchSubmission(current);
+    void staged.then((accepted) => {
+      if (revision !== submissionRevision) return;
+      if (accepted) {
+        for (const field of credentialControls(target.region)) forgetUsername(field);
+        stagedSubmission = current;
+        if (submission === current) checkSubmission();
+      } else if (submission === current) resumeStagedSubmission();
+    });
+    setTimeout(() => {
+      if (stagedSubmission === current) stagedSubmission = undefined;
+      if (submission === current) clearSubmission();
+    }, Math.max(0, expiresAt - Date.now()));
     return true;
   }
-  document.addEventListener('invalid', (event) => {
-    if (event.isTrusted && (event.target === submission?.target.account || event.target === submission?.target.password)) discardFailed();
-  }, true);
 
   window.addEventListener('message', (event) => {
     const current = hint;
@@ -1089,6 +1523,10 @@ function attach() {
     } else if ((event.data as Partial<HintState> | undefined)?.type === 'secret-box-state' &&
         current.kind === 'accounts' && event.data.revision === current.query?.revision &&
         typeof event.data.hasSuggestions === 'boolean') {
+      if (document.visibilityState !== 'visible' || !ownsFocus(current) || !current.target || !unchanged(current.target)) {
+        close();
+        return;
+      }
       current.hasSuggestions = event.data.hasSuggestions;
       current.host.style.setProperty('visibility', current.hasSuggestions ? 'visible' : 'hidden', 'important');
       if (current.hasSuggestions) position(current);
@@ -1114,15 +1552,19 @@ function attach() {
     if (hint || focusing) close();
     tracked = undefined;
     toolbarTarget = undefined;
+    toolbarField = undefined;
+    automaticFill = undefined;
+    automaticallyFilled = new WeakSet();
     clickRevision++;
     flutterPress = undefined;
-    if (submission?.routed && submission.routed !== routeAddress(location.href)) submission.routed = undefined;
     checkSubmission();
   }
   window.addEventListener('hashchange', routeChanged);
   window.addEventListener('popstate', routeChanged);
   navigation?.addEventListener('currententrychange', routeChanged);
   window.addEventListener('pagehide', () => {
+    flushFormResets();
+    revokeInvalidUsernames();
     stopResultObservation?.();
     challengeNavigation = undefined;
     signedOutResultSeen = false;
@@ -1131,28 +1573,88 @@ function attach() {
     document.dispatchEvent(new Event('secret-box-stop-script-observer'));
     close();
     clearSubmission();
-    usernameFlow = undefined;
-    usernameLoading = undefined;
+    usernameFields.clear();
     clickRevision++;
     flutterPress = undefined;
     toolbarTarget = undefined;
+    toolbarField = undefined;
+    automaticFill = undefined;
     monitoring = null;
   });
   window.addEventListener('pageshow', (event) => {
     if (event.isTrusted && event.persisted) checkMonitoring();
   });
+  window.addEventListener('blur', (event) => {
+    if (event.isTrusted) automaticFill = undefined;
+  });
   document.addEventListener('visibilitychange', (event) => {
     if (!event.isTrusted) return;
     if (document.visibilityState === 'visible') {
+      if (!monitoring) checkMonitoring();
+      else {
+        prepareAccounts();
+        suggestInitialFocus();
+      }
       if (submission) checkSubmission();
       else if (hint?.kind !== 'save') checkPending();
-    } else if ((hint?.kind === 'accounts' && !ownsFocus(hint)) || focusing) close();
+    } else {
+      automaticFill = undefined;
+      if ((hint?.kind === 'accounts' && !ownsFocus(hint)) || focusing) close();
+    }
   });
+
+  function notifyFieldEdited(input: HTMLInputElement) {
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertReplacementText' }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
 
   function setField(input: HTMLInputElement, value: string) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value);
-    input.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertReplacementText' }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
+    notifyFieldEdited(input);
+  }
+
+  async function fillAutomatically(message: Extract<PageCommand, { type: 'form-fill' }>) {
+    const current = automaticFill;
+    const { formId, credentials, expiresAt, grantId } = message;
+    if (!current || current.id !== message.automatic || current.started || !grantId || current.target.id !== formId) return false;
+    current.started = true;
+    if (!await ask<boolean>({ type: 'site-fill-check', grantId, epoch: current.epoch })) return false;
+    const { target } = current;
+    if (automaticFill !== current || !sameSiteEpoch(current.epoch, monitoring) || Date.now() >= expiresAt ||
+        current.account !== (target.account?.value || undefined) || (current.account && current.account !== credentials.account) ||
+        !canDeliverAutomaticFill(target)) return false;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    if (!setter) return false;
+    const account = credentials.account && !current.account ? target.account : null;
+    if (account) {
+      setter.call(account, credentials.account);
+      if (account.value !== credentials.account) {
+        setter.call(account, '');
+        return false;
+      }
+    }
+    setter.call(target.password, credentials.password);
+    if (target.password.value !== credentials.password) {
+      if (account) setter.call(account, '');
+      setter.call(target.password, '');
+      return false;
+    }
+    automaticallyFilled.add(target.password);
+    const fields = [[account, credentials.account], [target.password, credentials.password]] as const;
+    for (const [field, value] of fields) {
+      if (!field) continue;
+      filledValues.set(field, value);
+      editValues.delete(field);
+    }
+    if (hint?.kind === 'accounts' && hint.target === target) close();
+    for (const [field] of fields) {
+      if (field?.isConnected && target.url === location.href) notifyFieldEdited(field);
+    }
+    if (automaticFill === current && unchanged(target) && target.password.value === credentials.password) {
+      track(target.password, 'autofill');
+      refreshInputCandidate(locateInput(target.password, 'saving'), target.password);
+    }
+    return true;
   }
 
   function waitForEditingFrame(): Promise<boolean> {
@@ -1174,6 +1676,7 @@ function attach() {
     grantId?: string): Promise<boolean> {
     const target = hintId ? hintTarget(formId, hintId) : toolbarTarget;
     if (!target || target.id !== formId || filling || (hintId && !hint?.hasSuggestions)) return false;
+    automaticFill = undefined;
     const current = hint;
     const operation = target.kind === 'flutter' && current && hintId && target.account
       ? { hint: current, input: target.account } : undefined;
@@ -1185,9 +1688,11 @@ function attach() {
 
     try {
       if (hintId && !operation && (!grantId || !await ask<boolean>({ type: 'site-fill-check', grantId, epoch: current!.epoch }))) return false;
-      const account = current?.anchor === target.password && target.account?.value && !isAutofilled(target.account)
-        ? null : target.account;
-      const fields = [[account, credentials.account], [target.password, credentials.password]] as const;
+      const account = credentials.account && target.account && visible(target.account) &&
+        (current?.anchor !== target.password || !target.account.value || isAutofilled(target.account)) ? target.account : null;
+      const password = target.password && visible(target.password) ? target.password : null;
+      const fields = [[account, credentials.account], [password, credentials.password]] as const;
+      if (!fields.some(([field]) => field !== null)) return false;
       for (const [field, value] of fields) {
         if (!field) continue;
         if (!valid()) return false;
@@ -1199,13 +1704,17 @@ function attach() {
               activeInput(document) !== field || !valid()) return false;
         }
         setField(field, value);
-        if (field.value === value) filledValues.set(field, value);
+        if (field.value === value) {
+          filledValues.set(field, value);
+          editValues.delete(field);
+        }
       }
       if (!valid() || fields.some(([field, value]) => field && field.value !== value)) return false;
-      const filled = target.password ?? target.account;
+      if (hintId && password && current?.anchor?.type === 'password') acceptedPasswordFields.set(target.region, password);
+      const filled = password ?? account;
       if (filled) {
         track(filled, 'autofill');
-        refreshInputCandidate(target, filled);
+        refreshInputCandidate(locateInput(filled, 'saving'), filled);
       }
       return true;
     } finally {
@@ -1218,22 +1727,99 @@ function attach() {
     }
   }
 
+  function editableField(field: ManualFillField) {
+    const input = activeInput(document);
+    if (!input || !visible(input)) return null;
+    if (field === 'password') return input.type === 'password' ? input : null;
+    return ['text', 'email', 'search', 'tel', 'url', 'password'].includes(input.type) ? input : null;
+  }
+
+  function manualInput(formId: string, field: ManualFillField) {
+    const target = toolbarField;
+    if (target?.id !== formId || target.field !== field || target.url !== location.href ||
+        target.route !== routeRevision || Date.now() >= target.expiresAt || document.visibilityState !== 'visible' ||
+        editableField(field) !== target.input) return null;
+    return target.input;
+  }
+
+  function fillManualField(message: Extract<PageCommand, { type: 'form-fill' }>) {
+    const { field } = message;
+    if (!field || Date.now() >= message.expiresAt) return false;
+    const input = manualInput(message.formId, field);
+    toolbarField = undefined;
+    if (!input) return false;
+    const value = message.credentials[field];
+    setField(input, value);
+    if (input.value !== value) return false;
+    filledValues.set(input, value);
+    editValues.delete(input);
+    track(input, 'autofill');
+    refreshInputCandidate(locateInput(input, 'saving'), input);
+    return true;
+  }
+
+  function generationFields(target: LoginTarget) {
+    const fresh = target.newPassword;
+    if (!fresh || !hasAutocomplete(fresh, 'new-password') || target.acceptsWebAuthn || fresh.type !== 'password') return;
+    const fields = [fresh];
+    if (target.confirmation) fields.push(target.confirmation);
+    if (fields.some((field) => !visible(field) || field.value)) return;
+    const minimum = Math.max(MINIMUM_GENERATED_PASSWORD_LENGTH, ...fields.map((field) => field.minLength));
+    const maximum = Math.min(128, ...fields.map((field) => field.maxLength < 0 ? 128 : field.maxLength));
+    if (minimum <= maximum) return { fresh, fields, length: Math.min(Math.max(20, minimum), maximum) };
+  }
+
+  function generateTarget(formId: string, hintId: string) {
+    const target = hintTarget(formId, hintId);
+    const generation = target && hint?.anchor === target.newPassword && generationFields(target);
+    if (!target || !generation || !hint?.hasSuggestions) return;
+    return { target, ...generation };
+  }
+
+  function framePosition(parent: Window, child: Window | null) {
+    if (!child) return -1;
+    for (let index = 0; index < parent.length; index++) {
+      if (parent.frames[index] === child) return index;
+    }
+    return -1;
+  }
+
   chrome.runtime.onMessage.addListener((message: PageCommand, sender, respond) => {
     if (sender.id !== chrome.runtime.id || sender.tab || !message) return false;
     switch (message.type) {
+      case 'focused-frame': {
+        const active = focusedElement(document);
+        const child = active instanceof HTMLIFrameElement || active instanceof HTMLFrameElement ? active.contentWindow : null;
+        respond({ index: framePosition(window.parent, window), child: framePosition(window, child) });
+        break;
+      }
       case 'form-target': {
+        if (message.field) {
+          const input = editableField(message.field);
+          toolbarField = input ? { id: crypto.randomUUID(), input, field: message.field, url: location.href,
+            route: routeRevision, expiresAt: Date.now() + HINT_TTL } : undefined;
+          respond(toolbarField?.id ?? null);
+          break;
+        }
         const active = activeInput(document);
-        toolbarTarget = active?.form ? locateInput(active) ?? undefined : undefined;
+        toolbarTarget = active ? locateInput(active) ?? undefined : undefined;
         if (!toolbarTarget) {
           const candidates = Array.from(document.forms, (form) => locate(form, 'native'))
-            .filter((form): form is LoginTarget => form !== null);
+            .filter((form): form is LoginTarget => !!form && (!!form.account || !!form.password));
           toolbarTarget = candidates.length === 1 ? candidates[0] : undefined;
         }
         respond(toolbarTarget?.id ?? null);
         break;
       }
       case 'form-check':
-        if (message.hintId) respond(!!hintTarget(message.formId, message.hintId));
+        if (message.field) respond(!!manualInput(message.formId, message.field));
+        else if (message.automatic) {
+          const current = automaticFill;
+          respond(!!current && current.id === message.automatic && current.target.id === message.formId &&
+            sameSiteEpoch(current.epoch, monitoring) &&
+            current.account === (current.target.account?.value || undefined) &&
+            canDeliverAutomaticFill(current.target));
+        } else if (message.hintId) respond(!!hintTarget(message.formId, message.hintId));
         else {
           const target = focusing?.target.id === message.formId && focusing.input === activeInput(document)
             ? focusing.target : toolbarTarget;
@@ -1241,12 +1827,56 @@ function attach() {
         }
         break;
       case 'form-fill':
-        void fill(message.formId, message.credentials, message.expiresAt, message.hintId, message.grantId)
+        if (message.field) {
+          respond(fillManualField(message));
+          break;
+        }
+        void (message.automatic ? fillAutomatically(message)
+          : fill(message.formId, message.credentials, message.expiresAt, message.hintId, message.grantId))
           .then(respond, () => respond(false));
         return true;
+      case 'generation-target': {
+        const generation = generateTarget(message.formId, message.hintId);
+        respond(generation ? { length: generation.length, account: generation.target.account?.value ?? '' } : null);
+        break;
+      }
+      case 'generation-fill': {
+        const generation = generateTarget(message.formId, message.hintId);
+        if (!generation || message.password.length !== generation.length) {
+          respond(false);
+          break;
+        }
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        if (!setter) {
+          respond(false);
+          break;
+        }
+        for (const field of generation.fields) setter.call(field, message.password);
+        generatedFields.set(generation.fresh, { id: message.generatedId, password: message.password, route: routeRevision });
+        for (const field of generation.fields) {
+          filledValues.set(field, message.password);
+          editValues.delete(field);
+          notifyFieldEdited(field);
+        }
+        const applied = unchanged(generation.target) && generation.fields.every((field) => field.value === message.password);
+        if (applied) {
+          track(generation.fresh, 'autofill');
+          refreshInputCandidate(locateInput(generation.fresh, 'saving'), generation.fresh);
+        }
+        respond(applied);
+        break;
+      }
       case 'hint-close':
         if (hint?.id === message.hintId) close(false);
         respond(true);
+        break;
+      case 'login-confirmed':
+        if (submission?.id === message.submissionId || stagedSubmission?.id === message.submissionId) usernameFields.clear();
+        respond(null);
+        break;
+      case 'reloaded-login-form':
+        respond(document.readyState === 'complete' ? innerWidth > 0 && innerHeight > 0 &&
+          visibleCredentialRegions().some((region) => matchesSignature(region, message.signature, true)) : null);
         break;
       case 'hint-hold':
         if (hint?.id === message.hintId) hint.heldUntil = Date.now() + 120_000;
@@ -1270,13 +1900,12 @@ function attach() {
         respond(true);
         break;
       case 'navigation-result':
-        respond(message.frameExit
-          ? navigationResult(true).state === 'success' && authenticationVisible() ? { state: 'success' } : { state: 'continue' }
-          : message.observeUntil ? observeResult(message) : resultEvidence(message));
+        respond(message.observeUntil ? observeResult(message) : resultEvidence(message));
         break;
       case 'login-trace-enable':
         enableTrace(message.until);
         tracePage(monitoring ? 'page-monitor-ready' : 'page-monitor-unavailable');
+        if (!monitoring) checkMonitoring();
         respond(true);
         break;
       case 'site-monitor':
@@ -1284,14 +1913,23 @@ function attach() {
         respond(true);
         break;
       case 'site-route': {
-        const current = submission;
+        const current = submission?.id === message.submissionId ? submission : stagedSubmission;
         if (current?.id === message.submissionId) {
           const next = new URL(message.url);
           const original = new URL(current.target.url);
           if (next.origin === original.origin && next.href === location.href) {
-            noteRoute(current, next.href);
-            checkSubmission();
+            updateSubmissionRoute(current, next.href, message.history);
+            if (current === submission) checkSubmission();
           }
+        }
+        respond(true);
+        break;
+      }
+      case 'site-request-completed': {
+        const current = submission?.id === message.submissionId ? submission : stagedSubmission;
+        if (current?.id === message.submissionId) {
+          current.requestSucceeded = true;
+          if (current === submission) checkSubmission();
         }
         respond(true);
         break;
@@ -1301,4 +1939,10 @@ function attach() {
   });
 
   checkMonitoring();
+}
+
+const initialized = globalThis as typeof globalThis & { secretBoxContent?: boolean };
+if (location.protocol === 'https:' && !initialized.secretBoxContent) {
+  initialized.secretBoxContent = true;
+  attach();
 }

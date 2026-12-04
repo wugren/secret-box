@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { matchesQuery } from '../shared/vault/item-search';
 import { ask } from './protocol';
-import type { Duration, PasswordDetail, PopupItems, PopupState, VaultSessionReset } from './protocol';
+import type { Duration, ManualFillField, PasswordDetail, PopupItems, PopupState, Target, VaultSessionReset } from './protocol';
 import { appOriginOf } from './origins';
 import './styles.css';
 
@@ -18,6 +18,7 @@ const emptyState: PopupState = { binding: null, expiresAt: 0 };
 function Popup() {
   const [state, setState] = useState(emptyState);
   const [toolbarTarget, setToolbarTarget] = useState<PopupState['toolbarTarget']>();
+  const [toolbarAccounts, setToolbarAccounts] = useState<PopupState['toolbarAccounts']>();
   const [loading, setLoading] = useState(true);
   const [originDraft, setOriginDraft] = useState(() => hintId ? null : localStorage.getItem(connectionDraftKey));
   const [settings, setSettings] = useState(false);
@@ -26,6 +27,8 @@ function Popup() {
   const [items, setItems] = useState<PopupItems>();
   const [query, setQuery] = useState('');
   const [detail, setDetail] = useState<PasswordDetail>();
+  const [manualFill, setManualFill] = useState<{ target: Target; field: ManualFillField; itemId: string; source: string;
+    recordVersion: string }>();
   const [unlockFor, setUnlockFor] = useState<{ itemId?: string } | null>(null);
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -41,6 +44,7 @@ function Popup() {
   function clearSensitive() {
     viewRevision.current += 1;
     setDetail(undefined);
+    setManualFill(undefined);
     setVisible(false);
     setItems((current) => current?.locked ? current : undefined);
   }
@@ -62,7 +66,10 @@ function Popup() {
     const revision = ++reloadRevision.current;
     const next = await ask<PopupState>({ type: 'state', captureTarget });
     if (revision !== reloadRevision.current) return;
-    if (captureTarget) setToolbarTarget(next.toolbarTarget);
+    if (captureTarget) {
+      setToolbarTarget(next.toolbarTarget);
+      setToolbarAccounts(next.toolbarAccounts);
+    }
     setState(next);
   }
 
@@ -230,6 +237,7 @@ function Popup() {
       return;
     }
     setVisible(false);
+    setManualFill(undefined);
     const next = await currentDetail(id, expiresAt);
     if (next) setDetail(next);
   }
@@ -261,9 +269,53 @@ function Popup() {
       [item.name, item.account, item.tag].some((field) => field?.toLowerCase().includes(search)),
     )
     : displayedItems?.items.filter((item) => matchesQuery(item, query)) ?? [];
-  const canFill = !!detail && !!toolbarTarget && (() => {
-    try { return new URL(detail.secret.url).origin === toolbarTarget.origin; } catch { return false; }
+  const sourceOrigin = (() => {
+    try {
+      const url = new URL(detail?.secret.url ?? '');
+      if (url.protocol === 'https:') return url.origin;
+    } catch {
+      return undefined;
+    }
   })();
+  const canFill = !!sourceOrigin && sourceOrigin === toolbarTarget?.origin;
+  const filteredById = new Map(filtered.map((item) => [item.id, item]));
+  const recommended = (toolbarAccounts ?? []).flatMap((id) => {
+    const item = filteredById.get(id);
+    if (!item) return [];
+    filteredById.delete(id);
+    return [item];
+  });
+  const otherPasswords = [...filteredById.values()];
+
+  function passwordRows(records: typeof filtered, heading?: string) {
+    if (!records.length) return null;
+    return <section aria-label={heading}>
+      {heading && <h3>{heading}</h3>}
+      <div className="rows password-list">
+        {records.map((item) => <button className="row" key={item.id} disabled={busy} onClick={() => void run(() => openDetail(item.id))}>
+          <span className="avatar" aria-hidden="true">{item.name.slice(0, 1).toUpperCase()}</span>
+          <span className="row-label"><strong>{item.name}</strong>
+            {item.account !== undefined && <small>{item.account || '未填写账号'}</small>}
+          </span>
+          <span aria-hidden="true">›</span>
+        </button>)}
+      </div>
+    </section>;
+  }
+
+  async function fillField(operation: NonNullable<typeof manualFill>) {
+    const { target, field, itemId, source, recordVersion } = operation;
+    await ask({ type: 'toolbar-fill', itemId, target, manual: { field, sourceOrigin: source, formId: target.formId, recordVersion } });
+    window.close();
+  }
+
+  async function chooseFillField(field: ManualFillField) {
+    if (!toolbarTarget || !detail || !sourceOrigin) return;
+    const target = await ask<Target>({ type: 'toolbar-field', target: toolbarTarget, field });
+    const operation = { target, field, itemId: detail.summary.id, source: sourceOrigin, recordVersion: detail.recordVersion };
+    if (sourceOrigin === target.origin) await fillField(operation);
+    else setManualFill(operation);
+  }
 
   return <main className="popup">
     <header className="popup-header">
@@ -316,7 +368,7 @@ function Popup() {
             window.close();
           })}>查看待保存的登录信息</button>}
         {!settings && !unlockFor && (unlocked && detail ? <section className="panel detail">
-          <button className="link" onClick={() => { setDetail(undefined); setVisible(false); }}>← 返回密码列表</button>
+          <button className="link" onClick={() => { setDetail(undefined); setVisible(false); setManualFill(undefined); }}>← 返回密码列表</button>
           <h2>{detail.summary.name}</h2>
           <label className="field">账号
             <span className="value-line"><span>{detail.summary.account || '未填写'}</span>
@@ -345,19 +397,24 @@ function Popup() {
             await ask({ type: 'toolbar-fill', itemId: detail.summary.id, target: toolbarTarget });
             window.close();
           })}>填充到当前站点</button>
+          {toolbarTarget && sourceOrigin && (manualFill?.itemId === detail.summary.id ? <section className="notice" role="group" aria-label="跨站填充确认">
+            <p>将 {manualFill.source} 的{manualFill.field === 'account' ? '账号' : '密码'}填入 {manualFill.target.origin}？</p>
+            <button className="button" disabled={busy} onClick={() => void run(() => fillField(manualFill))}>确认填充</button>
+            <button className="button" disabled={busy} onClick={() => setManualFill(undefined)}>取消</button>
+          </section> : <div className="actions">
+            <button className="button" disabled={busy || !detail.summary.account}
+              onClick={() => void run(() => chooseFillField('account'))}>填入选中的账号字段</button>
+            <button className="button" disabled={busy}
+              onClick={() => void run(() => chooseFillField('password'))}>填入选中的密码字段</button>
+          </div>)}
         </section> : <section className="panel">
           <h2>密码</h2>
           <input className="search" type="search" aria-label="搜索密码" placeholder="搜索名称、账号或标签" value={query}
             onChange={(event) => setQuery(event.target.value)} />
-          {filtered.length ? <div className="rows password-list">
-            {filtered.map((item) => <button className="row" key={item.id} disabled={busy} onClick={() => void run(() => openDetail(item.id))}>
-              <span className="avatar" aria-hidden="true">{item.name.slice(0, 1).toUpperCase()}</span>
-              <span className="row-label"><strong>{item.name}</strong>
-                {item.account !== undefined && <small>{item.account || '未填写账号'}</small>}
-              </span>
-              <span aria-hidden="true">›</span>
-            </button>)}
-          </div> : <p className="muted">{query.trim() ? '没有匹配的密码。' : '没有可显示的密码。'}</p>}
+          {filtered.length ? <>
+            {passwordRows(recommended, '当前站点的建议账号')}
+            {passwordRows(otherPasswords, recommended.length ? '其他密码' : undefined)}
+          </> : <p className="muted">{query.trim() ? '没有匹配的密码。' : '没有可显示的密码。'}</p>}
         </section>)}
         {settings && <section className="panel" aria-label="保险箱绑定">
           <button className="link danger" disabled={busy} onClick={() => void run(async () => {

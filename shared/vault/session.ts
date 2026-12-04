@@ -129,7 +129,7 @@ export class VaultSession {
     return secret;
   }
 
-  async readCurrentItem(id: string, expectedRecordVersion?: string): Promise<{ summary: ItemSummary; secret: ItemSecret }> {
+  async readCurrentItem(id: string, expectedRecordVersion?: string): Promise<{ summary: ItemSummary; secret: ItemSecret; recordVersion: string }> {
     const recipient = this.activeRecipient();
     const keyring = this.keyring;
     const stored = await this.storage.readContainer(keyring.generation_id, id);
@@ -140,7 +140,7 @@ export class VaultSession {
     }
     const item = await openItemRecord(stored.value, recipient);
     this.assertSameSession(keyring, recipient);
-    return item;
+    return { ...item, recordVersion: stored.value.record_version_id };
   }
 
   async createItem(input: ItemInput): Promise<ItemSummary> {

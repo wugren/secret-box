@@ -1,7 +1,10 @@
 import type {
-  Binding, ExtensionRequest, FillDecision, HintView, NavigationEvidence, PageCommand, PopupState, Result, SaveResult, SiteEpoch, SiteRequest, SubmissionConfirmation, Target, VaultCommand, VaultPolicy, VaultRequest, WritePermission,
+  AccountUseTimes, AutomaticFillChoice, Binding, ExtensionRequest, FillDecision, HintView, ManualFill, ManualFillField, NavigationEvidence, PageCommand, PopupState,
+  Result, SavePromptDismissal, SaveResult, SiteEpoch, SiteRequest, SubmissionConfirmation, Target,
+  VaultCommand, VaultPolicy, VaultRequest, WritePermission,
 } from './protocol';
-import { loginPageTraceCodes, navigationAddress, navigationFingerprint, sameBinding, sameSiteEpoch, siteEpoch, within } from './protocol';
+import { accountUseKey, HINT_TTL, loginPageTraceCodes, navigationAddress, navigationFingerprint, sameBinding, sameSiteEpoch, siteEpoch, textFingerprint, USERNAME_TTL,
+  validLoginCredentials, validPreviousUsername, within } from './protocol';
 import { forgetExpiredLogin, forgetLogin, linkedDeclaredTransition, linkedTransition, loginExpiresAt, loginTabs, manualPendingInSource, onlyRemovedQuery,
   rememberLogin, resultLocation, trackedLogin, trackLogin } from './login-navigation';
 import type { NavigationStart, TrackedLogin } from './login-navigation';
@@ -9,6 +12,7 @@ import { appOriginOf, sitePermission } from './origins';
 import { observeScriptValues } from './script-values';
 import { loginTraceUntil, readLoginTrace, recordLoginTrace, startLoginTrace, stopLoginTrace, tracedLoginTab } from './login-trace';
 import { readDeclaredAuth } from './declared-auth';
+import { passwordOriginMatch } from './credential-origin';
 
 type HintTarget = { target: Target; epoch: SiteEpoch; submissionId?: string; selectedItemId?: string; save: boolean; browser?: boolean };
 type SiteTarget = Omit<Target, 'formId' | 'documentId'> & { documentId?: string };
@@ -18,11 +22,145 @@ const documentGrants = new Map<string, { epoch: SiteEpoch; source: Omit<Target, 
 type NavigationReport = { source: Omit<Target, 'formId'>; observationId: string; address: string; fingerprint: string;
   submissionId?: string; challenge?: boolean; nativeQuery?: boolean; observedAt: number };
 const navigationReports = new Map<string, NavigationReport>();
+const reloadReports = new Map<string, Omit<NavigationReport, 'address'> & { activationAt: number }>();
+const abortedReloads = new Set<string>();
+const reloadEvidenceLifetime = 2500;
+const submissionQueue = new Map<number, Promise<unknown>>();
 const settledNavigationReports = new Map<string, TrackedLogin | null>();
 const abortedDeclaredNavigations = new Set<string>();
-const usernameSteps = new Map<number, {
-  account: string; source: Omit<Target, 'formId'>; address: string; expiresAt: number; next?: string;
-}>();
+type UsernameStep = { account: string; source: Omit<Target, 'formId'>; epoch: SiteEpoch; address?: string; edited?: boolean;
+  marked?: boolean; observedAt: number; expiresAt: number; next?: string };
+type UsernameNavigation = { from: string; to: string; origin: string | null; address?: string; observedAt: number;
+  isForm: boolean; manualSubframe: boolean; clientRedirect: boolean };
+type UsernameDocument = { id: string; expiresAt: number };
+const usernameSteps = new Map<number, Map<string, UsernameStep>>();
+const usernameDocuments = new Map<string, UsernameDocument>();
+const usernameArrivals = new Map<number, Map<string, UsernameNavigation>>();
+const rendererMessageGrace = 250;
+
+function rememberUsernameDocument(key: string, id: string) {
+  const document = { id, expiresAt: Date.now() + 2 * USERNAME_TTL };
+  usernameDocuments.set(key, document);
+  setTimeout(() => {
+    if (usernameDocuments.get(key) === document) usernameDocuments.delete(key);
+  }, 2 * USERNAME_TTL);
+}
+
+function rememberUsernameArrival(tabId: number, navigation: UsernameNavigation) {
+  const arrivals = usernameArrivals.get(tabId) ?? new Map<string, UsernameNavigation>();
+  if (arrivals.size >= 32) {
+    const oldest = arrivals.keys().next().value;
+    if (oldest !== undefined) arrivals.delete(oldest);
+  }
+  arrivals.set(navigation.to, navigation);
+  usernameArrivals.set(tabId, arrivals);
+  setTimeout(() => {
+    if (usernameArrivals.get(tabId) !== arrivals || arrivals.get(navigation.to) !== navigation) return;
+    arrivals.delete(navigation.to);
+    if (!arrivals.size) usernameArrivals.delete(tabId);
+  }, USERNAME_TTL + 1);
+}
+
+function usernameDestination(step: UsernameStep, navigation?: UsernameNavigation) {
+  if (!navigation || step.source.documentId !== navigation.from || !passwordOriginMatch(step.source.origin, navigation.origin) ||
+      step.observedAt > navigation.observedAt || navigation.observedAt > step.expiresAt ||
+      (step.address && step.address !== navigation.address) ||
+      !(navigation.isForm || navigation.manualSubframe && step.address || step.edited && navigation.clientRedirect)) {
+    return undefined;
+  }
+  return navigation.to;
+}
+
+async function previousUsername(saved: VaultPolicy, source: Omit<Target, 'formId'>) {
+  const steps = usernameSteps.get(source.tabId);
+  if (!steps) return undefined;
+  const now = Date.now();
+  const candidates = Array.from(steps.values()).filter((step) => step.next === source.documentId &&
+    step.source.frameId === source.frameId && step.marked && step.expiresAt >= now &&
+    sameSiteEpoch(step.epoch, siteEpoch(saved, step.source.origin)) && passwordOriginMatch(source.origin, step.source.origin));
+  for (const step of candidates.sort((left, right) => right.observedAt - left.observedAt)) {
+    if (await hasOrigin(step.source.origin)) return step.account;
+  }
+}
+
+function clearPreviousUsernames(source: Target, epoch: SiteEpoch) {
+  const steps = usernameSteps.get(source.tabId);
+  if (steps) {
+    for (const [key, step] of steps) {
+      if (epoch.bindingId === step.epoch.bindingId && epoch.revision === step.epoch.revision &&
+          (step.next === source.documentId || step.source.documentId === source.documentId)) steps.delete(key);
+    }
+    if (!steps.size) usernameSteps.delete(source.tabId);
+  }
+  const arrivals = usernameArrivals.get(source.tabId);
+  if (arrivals) {
+    for (const [key, navigation] of arrivals) {
+      if (key === source.documentId || navigation.from === source.documentId) arrivals.delete(key);
+    }
+    if (!arrivals.size) usernameArrivals.delete(source.tabId);
+  }
+}
+
+async function reconcileSubmissionUsername(saved: VaultPolicy, tabId: number) {
+  const login = await trackedLogin(tabId);
+  if (!login?.usernameStep || login.result || !login.signature) return;
+  const stepAccount = await previousUsername(saved, login.source);
+  const accountHash = stepAccount === undefined ? login.accountHashBeforeStep : textFingerprint(stepAccount);
+  if (login.signature.accountHash === accountHash) return;
+  const updated = await vault<boolean>({ type: 'submission-username', target: login.source, epoch: login.epoch,
+    submissionId: login.id, stepAccount }, saved.binding);
+  if (updated && !login.result && await trackedLogin(tabId) === login) {
+    login.signature.accountHash = accountHash;
+    await rememberLogin(login).catch(() => undefined);
+  }
+}
+
+function markAccountUsed(epoch: SiteEpoch, itemId: string) {
+  return chrome.storage.local.set({ [accountUseKey(epoch.bindingId, itemId)]: Date.now() }).catch(() => undefined);
+}
+
+type SavePromptPreference = { blocked?: boolean; dismissals?: Record<string, number> };
+const savePromptDismissalThreshold = 3;
+const countedPromptClosures = new Set<string>();
+
+function savePromptKey(epoch: SiteEpoch) {
+  return `save-prompt:${epoch.bindingId}:${textFingerprint(epoch.origin)}`;
+}
+
+async function savePromptPreference(epoch: SiteEpoch): Promise<SavePromptPreference> {
+  await trustedStorage;
+  const key = savePromptKey(epoch);
+  return (await chrome.storage.local.get({ [key]: {} }))[key] as SavePromptPreference;
+}
+
+function recordSavePromptDismissal(epoch: SiteEpoch, hintId: string, account: string, reason: SavePromptDismissal) {
+  if (reason === 'ignore') {
+    if (countedPromptClosures.has(hintId)) return Promise.resolve();
+    countedPromptClosures.add(hintId);
+    setTimeout(() => countedPromptClosures.delete(hintId), HINT_TTL);
+  }
+  return updateProfile(async () => {
+    const preference = await savePromptPreference(epoch);
+    const accountKey = textFingerprint(account);
+    if (reason === 'never') {
+      await chrome.storage.local.set({ [savePromptKey(epoch)]: { blocked: true } });
+    } else if (!preference.blocked) {
+      const count = preference.dismissals?.[accountKey] ?? 0;
+      await chrome.storage.local.set({ [savePromptKey(epoch)]: {
+        dismissals: { ...preference.dismissals, [accountKey]: Math.min(count + 1, savePromptDismissalThreshold) },
+      } });
+    }
+  });
+}
+
+function clearSavePromptDismissals(epoch: SiteEpoch) {
+  return updateProfile(async () => {
+    const preference = await savePromptPreference(epoch);
+    if (preference.dismissals) {
+      await chrome.storage.local.set({ [savePromptKey(epoch)]: { blocked: !!preference.blocked } });
+    }
+  });
+}
 
 function settleNavigationReport(key: string, login: TrackedLogin | null) {
   settledNavigationReports.set(key, login);
@@ -53,7 +191,7 @@ const offscreenUrl = chrome.runtime.getURL('offscreen.html');
 let opening: Promise<void> | undefined;
 let authorizationRev = 0;
 const activeFills = new Map<string, {
-  target: Target; hintId: string; authorization: number; expiresAt: number;
+  target: Target; hintId?: string; automatic?: string; authorization: number; expiresAt: number;
 }>();
 
 async function ensureOffscreen() {
@@ -89,36 +227,55 @@ async function hasOrigin(origin: string) {
   return await chrome.permissions.contains({ origins: [sitePermission(origin)] });
 }
 
-async function siteAccess(saved: VaultPolicy, target: SiteTarget) {
+async function siteAccess(saved: VaultPolicy, target: SiteTarget, unavailable?: (reason: string) => void) {
+  function deny(reason: string) {
+    unavailable?.(reason);
+    return null;
+  }
   const { tabId, origin, documentId, frameId = 0 } = target;
   const epoch = siteEpoch(saved, origin);
-  if (!epoch || !saved.binding || !await hasOrigin(saved.binding.appOrigin)) return null;
+  if (!saved.binding) return deny('page-monitor-binding-required');
+  if (!saved.binding.bindingId) return deny('page-monitor-binding-identity-missing');
+  if (!epoch) return deny('page-monitor-protected-site');
+  if (!await hasOrigin(saved.binding.appOrigin)) return deny('page-monitor-node-permission-missing');
+  if (unavailable && !await hasOrigin(origin)) return deny('page-monitor-site-permission-missing');
   const document = await snapshotDocument(tabId, origin, frameId).catch(() => undefined);
-  if (document && frameId) {
+  if (!document || (documentId && document.documentId !== documentId)) return deny('page-monitor-document-unavailable');
+  let sameOriginAncestors = true;
+  if (frameId) {
     const seen = new Set<number>([frameId]);
     let frame = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => null);
-    if (!frame || frame.documentLifecycle !== 'active' || frame.documentId !== document.documentId) return null;
+    if (!frame || frame.documentLifecycle !== 'active' || frame.documentId !== document.documentId) {
+      return deny('page-monitor-document-unavailable');
+    }
     document.parentFrameId = frame.parentFrameId;
+    document.parentDocumentId = frame.parentDocumentId;
     while (frame && frame.parentFrameId >= 0) {
       const parentId: number = frame.parentFrameId;
-      if (seen.has(parentId)) return null;
+      if (seen.has(parentId)) return deny('page-monitor-ancestor-unavailable');
       seen.add(parentId);
       const parent = await chrome.webNavigation.getFrame({ tabId, frameId: parentId }).catch(() => null);
       const parentOrigin = secureOrigin(parent?.url);
-      if (!parent || parent.documentLifecycle !== 'active' || parent.documentId !== frame.parentDocumentId ||
-          !parentOrigin || !siteEpoch(saved, parentOrigin) || !await hasOrigin(parentOrigin)) return null;
+      if (!parent || parent.documentLifecycle !== 'active' || parent.documentId !== frame.parentDocumentId) {
+        return deny('page-monitor-ancestor-unavailable');
+      }
+      if (!parentOrigin || !siteEpoch(saved, parentOrigin)) return deny('page-monitor-protected-ancestor');
+      if (!await hasOrigin(parentOrigin)) return deny('page-monitor-ancestor-permission-missing');
+      if (parentOrigin !== origin) sameOriginAncestors = false;
       if (parentId === 0) {
         if ((target.topOrigin && target.topOrigin !== parentOrigin) ||
             (target.topDocumentId && target.topDocumentId !== parent.documentId) ||
-            (await snapshotDocument(tabId, parentOrigin).catch(() => undefined))?.documentId !== parent.documentId) return null;
+            (await snapshotDocument(tabId, parentOrigin).catch(() => undefined))?.documentId !== parent.documentId) {
+          return deny('page-monitor-ancestor-unavailable');
+        }
         document.topOrigin = parentOrigin;
         document.topDocumentId = parent.documentId;
       }
       frame = parent;
     }
-    if (!document.topDocumentId) return null;
+    if (!document.topDocumentId) return deny('page-monitor-ancestor-unavailable');
   }
-  return document && (!documentId || document.documentId === documentId) ? { epoch, document } : null;
+  return { epoch, document, sameOriginAncestors };
 }
 
 async function activeTab() {
@@ -142,6 +299,43 @@ async function notify<T>(target: Target, message: PageCommand): Promise<T> {
   return await chrome.tabs.sendMessage(target.tabId, message, { documentId: target.documentId }) as T;
 }
 
+async function focusedToolbarDocument(saved: VaultPolicy, root: Omit<Target, 'formId'>) {
+  type Focus = { index: number; child: number };
+  const focusOf = (document: Omit<Target, 'formId'>) =>
+    notify<Focus>({ ...document, formId: '' }, { type: 'focused-frame' }).catch(() => undefined);
+  let document = root;
+  let focus: Focus | undefined = await focusOf(root);
+  if (!focus || focus.child < 0) return root;
+  const frames = await chrome.webNavigation.getAllFrames({ tabId: root.tabId }).catch(() => null);
+  while (focus && focus.child >= 0) {
+    const children = frames?.filter((frame) => frame.parentFrameId === document.frameId &&
+      frame.parentDocumentId === document.documentId && frame.documentLifecycle === 'active') ?? [];
+    const focusedChild: number = focus.child;
+    const candidates = await Promise.all(children.map(async ({ frameId, documentId, url }) => {
+      const origin = secureOrigin(url);
+      if (!origin) return;
+      const access = await siteAccess(saved, { tabId: root.tabId, frameId, documentId, origin,
+        topOrigin: root.origin, topDocumentId: root.documentId });
+      if (!access) return;
+      const focus = await focusOf(access.document);
+      if (focus?.index === focusedChild) return { document: access.document, focus };
+    }));
+    const [match, ambiguous] = candidates.filter((candidate) => candidate !== undefined);
+    if (!match || ambiguous) return undefined;
+    ({ document, focus } = match);
+  }
+  return document;
+}
+
+async function verifyToolbarFocus(saved: VaultPolicy, target: Omit<Target, 'formId'>) {
+  if (!target.topOrigin) return;
+  const { tabId, topOrigin, topDocumentId, documentId } = target;
+  const root = (await siteAccess(saved, { tabId, origin: topOrigin, documentId: topDocumentId }))?.document;
+  if (!root || (await focusedToolbarDocument(saved, root))?.documentId !== documentId) {
+    throw new Error('原登录页面或表单已变化，请重新操作');
+  }
+}
+
 async function traceHint(hintId: string, code: 'popup-rendered' | 'popup-view-failed') {
   const tabId = tracedLoginTab();
   if (tabId !== undefined && typeof hintId === 'string' && hintId && (await trackedLogin(tabId))?.hintId === hintId) {
@@ -149,10 +343,19 @@ async function traceHint(hintId: string, code: 'popup-rendered' | 'popup-view-fa
   }
 }
 
-async function verifyTarget(target: Target, form = true, hintId?: string) {
+async function verifyTarget(target: Target, form = true, hintId?: string, automatic?: string, field?: ManualFillField) {
   const current = await chrome.tabs.get(target.tabId);
   if (!current.active || secureOrigin(current.url) !== (target.topOrigin ?? target.origin) ||
-      !await notify<boolean>(target, { type: 'form-check', formId: form ? target.formId : '', hintId })) {
+      (automatic && (current.incognito || !(await chrome.windows.get(current.windowId)).focused)) ||
+      !await notify<boolean>(target, { type: 'form-check', formId: form ? target.formId : '', hintId, automatic, field })) {
+    throw new Error('原登录页面或表单已变化，请重新操作');
+  }
+}
+
+async function verifyFillSite(saved: VaultPolicy, target: Target, epoch: SiteEpoch, automatic: boolean) {
+  if (!automatic) return verifySite(saved, target, epoch);
+  const access = await siteAccess(saved, target);
+  if (!access?.sameOriginAncestors || !sameSiteEpoch(access.epoch, epoch)) {
     throw new Error('原登录页面或表单已变化，请重新操作');
   }
 }
@@ -185,12 +388,18 @@ async function snapshotDocument(tabId: number, origin: string, frameId = 0): Pro
   return undefined;
 }
 
-async function validSubmitter(saved: VaultPolicy, login: TrackedLogin) {
+async function validSubmitter(saved: VaultPolicy, login: TrackedLogin, staging = false) {
+  const grant = staging && !login.input ? documentGrants.get(login.source.documentId) : undefined;
+  const authorizedDeparture = grant?.source.tabId === login.source.tabId &&
+    grant.source.topDocumentId === login.source.topDocumentId && sameSiteEpoch(grant.epoch, login.epoch);
+  const mainResult = login.destination?.frameId === 0 ? login.destination : undefined;
   return !!saved.binding && sameSiteEpoch(login.epoch, siteEpoch(saved, login.source.origin)) &&
     await chrome.permissions.contains({ permissions: ['webNavigation'] }) &&
     await hasOrigin(saved.binding.appOrigin) && await hasOrigin(login.source.origin) &&
-    (!login.source.frameId || !!login.source.topOrigin &&
-      (await snapshotDocument(login.source.tabId, login.source.topOrigin).catch(() => undefined))?.documentId === login.source.topDocumentId);
+    (!login.source.frameId || !!login.source.topOrigin && await hasOrigin(login.source.topOrigin) &&
+      (authorizedDeparture ||
+        (await snapshotDocument(login.source.tabId, mainResult?.origin ?? login.source.topOrigin).catch(() => undefined))?.documentId ===
+          (mainResult?.documentId ?? login.source.topDocumentId)));
 }
 
 function documentTarget(sender: chrome.runtime.MessageSender, submitted = false): Omit<Target, 'formId'> | null {
@@ -208,9 +417,12 @@ async function restoreToolbar(tabId: number, hintId?: string) {
   }
 }
 
-async function discardLogin(login: TrackedLogin, saved?: VaultPolicy) {
+async function discardLogin(login: TrackedLogin, saved?: VaultPolicy, withdrawPrompt = false) {
   const { tabId } = login.source;
   if (!await forgetLogin(tabId, login)) return;
+  if (withdrawPrompt && login.hintId) {
+    void chrome.runtime.sendMessage({ type: 'save-prompt-withdrawn', hintId: login.hintId }).catch(() => undefined);
+  }
   if (Date.now() >= loginExpiresAt(login)) recordLoginTrace(tabId, 'candidate-expired');
   await restoreToolbar(tabId, login.hintId).catch(() => undefined);
   const { binding } = saved ?? await profile();
@@ -223,12 +435,17 @@ async function checkBrowserResult(saved: VaultPolicy, login: TrackedLogin, activ
     throw new Error('待保存登录已失效');
   }
   const tab = await chrome.tabs.get(result.tabId);
+  if (login.frameExit && !await sourceFrameRemoved(login)) throw new Error('登录框架已变化');
   if ((active && !tab.active) || !await siteAccess(saved, result) ||
       (login.declaredPhase && !onlyRemovedQuery(login.destinationLocation, await resultLocation(tab.url ?? ''))) ||
       (await notify<NavigationEvidence>({ ...result, formId: '' },
-        { type: 'navigation-result', frameExit: login.frameExit, signature: login.signature,
+        { type: 'navigation-result', signature: login.signature,
+          httpStatus: login.destinationHttpStatus,
           requireAuthentication: login.requireAuthentication,
+           frameExit: login.frameExit,
+          submissionId: login.id,
           providerAuthenticated: login.declaredPhase === 'authorized' }))?.state !== 'success' ||
+      (login.parentReload && await reloadedChildResult(login) !== 'success') ||
       await trackedLogin(result.tabId) !== login || login.result !== result ||
       (login.declaredPhase && (!login.completed || login.attempt))) {
     throw new Error('待保存登录页面已变化');
@@ -236,79 +453,162 @@ async function checkBrowserResult(saved: VaultPolicy, login: TrackedLogin, activ
   return tab;
 }
 
-async function presentBrowserHint(saved: VaultPolicy, login: TrackedLogin) {
+const browserHintPreparations = new WeakMap<TrackedLogin, { result: Omit<Target, 'formId'>; manual: boolean }>();
+
+async function presentBrowserHint(saved: VaultPolicy, login: TrackedLogin, manual = false) {
   const result = login.result;
-  if (!login.hintId || login.presented || !result) return;
-  const tab = await checkBrowserResult(saved, login, false);
-  if (!tab.active || login.presented) {
-    if (!tab.active) recordLoginTrace(login.source.tabId, 'popup-tab-inactive');
-    return;
+  const { hintId } = login;
+  const previous = browserHintPreparations.get(login);
+  if (!hintId || login.presented || !result || (previous?.result === result && (!manual || previous.manual))) return;
+  const preparation = { result, manual };
+  const { tabId } = result;
+  browserHintPreparations.set(login, preparation);
+  const popup = `hint.html#${hintId}`;
+  async function isCurrent() {
+    return await trackedLogin(tabId) === login && browserHintPreparations.get(login) === preparation &&
+      login.result === result && login.hintId === hintId;
   }
-  const sourceWindow = await chrome.windows.get(tab.windowId);
-  if (!sourceWindow.focused || login.presented || login.result !== result) {
-    if (!sourceWindow.focused) recordLoginTrace(login.source.tabId, 'popup-window-inactive');
-    return;
+  function resumeReturnedResult() {
+    if (browserHintPreparations.get(login) !== preparation || !login.declaredReturned ||
+        !login.result || login.result === result) return;
+    login.presented = false;
+    void profile().then((current) => presentBrowserHint(current, login)).catch(() => undefined);
   }
-  login.presented = true;
-  const popup = `hint.html#${login.hintId}`;
+  let autoNew = false;
+  function opening() {
+    login.presented = true;
+    login.autoPresented = !manual;
+    login.autoNewPresented = autoNew;
+  }
   try {
-    await rememberLogin(login);
+    const tab = await checkBrowserResult(saved, login, false);
+    if (!await isCurrent()) return;
+    if (!tab.active) {
+      recordLoginTrace(login.source.tabId, 'popup-tab-inactive');
+      return;
+    }
+    const sourceWindow = await chrome.windows.get(tab.windowId);
+    if (!await isCurrent()) return;
+    if (!sourceWindow.focused) {
+      recordLoginTrace(login.source.tabId, 'popup-window-inactive');
+      return;
+    }
+    if (!manual) {
+      const view = await vault<HintView>({ type: 'hint-view', hintId }, saved.binding);
+      if (!await isCurrent()) return;
+      if (view.kind !== 'save' || view.action === 'none') return await discardLogin(login, saved);
+      autoNew = view.action === 'new';
+      if (autoNew) {
+        const preference = await savePromptPreference(login.epoch);
+        if (preference.blocked ||
+            (preference.dismissals?.[textFingerprint(view.account)] ?? 0) >= savePromptDismissalThreshold) return;
+      }
+    }
     await checkBrowserResult(await profile(), login);
-    if (login.result !== result) throw new Error('待保存登录页面已变化');
+    if (!await isCurrent()) return;
+    let toolbarOpened = false;
     try {
       await chrome.action.setPopup({ tabId: login.source.tabId, popup });
-      if (login.result !== result) throw new Error('待保存登录页面已变化');
-      if (typeof chrome.action.openPopup === 'function') {
-        await chrome.action.openPopup({ windowId: tab.windowId });
-        if (login.result !== result) throw new Error('待保存登录页面已变化');
-        recordLoginTrace(login.source.tabId, 'popup-opened');
+      if (!await isCurrent()) {
+        if (await trackedLogin(result.tabId) !== login) await restoreToolbar(result.tabId, hintId).catch(() => undefined);
+        resumeReturnedResult();
         return;
       }
+      if (typeof chrome.action.openPopup === 'function') {
+        opening();
+        await chrome.action.openPopup({ windowId: tab.windowId });
+        toolbarOpened = true;
+      }
     } catch {
+      if (!await isCurrent()) return resumeReturnedResult();
+      login.presented = false;
       recordLoginTrace(login.source.tabId, 'popup-toolbar-unavailable');
-      await checkBrowserResult(await profile(), login);
     }
-    if (login.result !== result) throw new Error('待保存登录页面已变化');
-    await chrome.windows.create({ url: chrome.runtime.getURL(popup), type: 'popup', width: 385, height: 410, focused: true });
-    if (login.result !== result) throw new Error('待保存登录页面已变化');
-    recordLoginTrace(login.source.tabId, 'popup-window-opened');
+    if (!toolbarOpened) {
+      await checkBrowserResult(await profile(), login);
+      if (!await isCurrent()) return;
+      opening();
+      await chrome.windows.create({ url: chrome.runtime.getURL(popup), type: 'popup', width: 385, height: 410, focused: true });
+    }
+    if (!await isCurrent()) return resumeReturnedResult();
+    await rememberLogin(login).catch(() => undefined);
+    recordLoginTrace(login.source.tabId, toolbarOpened ? 'popup-opened' : 'popup-window-opened');
   } catch (error) {
+    if (!await isCurrent()) return resumeReturnedResult();
     recordLoginTrace(login.source.tabId, 'popup-open-failed');
     login.presented = false;
+    login.autoPresented = manual ? false : undefined;
+    login.autoNewPresented = undefined;
     await rememberLogin(login);
-    await restoreToolbar(login.source.tabId, login.hintId).catch(() => undefined);
-    if (login.declaredReturned && login.result && login.result !== result) {
-      void profile().then((current) => presentBrowserHint(current, login)).catch(() => undefined);
-    }
+    if (await isCurrent()) await restoreToolbar(login.source.tabId, hintId).catch(() => undefined);
     throw error;
+  } finally {
+    if (browserHintPreparations.get(login) === preparation) browserHintPreparations.delete(login);
   }
 }
 
-async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omit<Target, 'formId'>) {
-  if (!login.staged || await trackedLogin(result.tabId) !== login || login.result) return;
+async function settleUsernameReports(login: TrackedLogin) {
+  if (login.usernameStep) {
+    const incoming = usernameArrivals.get(login.source.tabId)?.has(login.source.documentId);
+    const wait = login.submittedAt + rendererMessageGrace - Date.now();
+    if (incoming && wait > 0) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+  await submissionQueue.get(login.source.tabId)?.catch(() => undefined);
+}
+
+const submissionConfirmations = new WeakMap<TrackedLogin, Promise<SubmissionConfirmation>>();
+
+async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omit<Target, 'formId'>, manual = false) {
+  await settleUsernameReports(login);
+  if (!login.staged || (login.onlyForFallback && !manual) || await trackedLogin(result.tabId) !== login || login.result) return;
+  if (!login.destination && login.source.origin === 'https://accounts.google.com') return;
   if ((login.destination && login.destination.documentId !== result.documentId) ||
       (login.declaredPhase && (!login.completed || login.attempt))) return;
   login.result = result;
-  await rememberLogin(login);
+  if (!login.destination && login.source.frameId) {
+    recordLoginTrace(result.tabId, result.frameId === 0 ? 'frame-exit-confirmation-started' : 'frame-confirmation-started');
+  }
   try {
+    await rememberLogin(login);
     await checkBrowserResult(saved, login, false);
     if (login.result !== result) return;
     if (!login.hintId) {
-      const confirmation = await vault<SubmissionConfirmation>({ type: 'submission-confirm', target: login.source, epoch: login.epoch,
-        submissionId: login.id }, saved.binding);
+      const allowAutomatic = !manual && !(await savePromptPreference(login.epoch)).blocked;
       if (await trackedLogin(result.tabId) !== login || login.result !== result) return;
+      let request = submissionConfirmations.get(login);
+      if (!request) {
+        const confirmation = vault<SubmissionConfirmation>({ type: 'submission-confirm', target: login.source, epoch: login.epoch,
+          submissionId: login.id, manual, allowAutomatic }, saved.binding);
+        submissionConfirmations.set(login, confirmation);
+        void confirmation.catch(() => {
+          if (submissionConfirmations.get(login) === confirmation) submissionConfirmations.delete(login);
+        });
+        request = confirmation;
+      }
+      const confirmation = await request;
+      if (await trackedLogin(result.tabId) !== login || login.result !== result) return;
+      if (confirmation.kind !== 'unavailable') {
+        clearPreviousUsernames(login.source, login.epoch);
+        void notify({ ...result, formId: '' }, { type: 'login-confirmed', submissionId: login.id }).catch(() => undefined);
+      }
       if (confirmation.kind !== 'hint') {
-        recordLoginTrace(result.tabId, confirmation.kind === 'duplicate' ? 'credentials-duplicate' : 'confirmation-unavailable');
+        if (confirmation.kind === 'duplicate' && confirmation.itemId) void markAccountUsed(login.epoch, confirmation.itemId);
+        const code = confirmation.kind === 'copied' ? 'credentials-copied' : confirmation.kind === 'generated' ? 'generated-password-saved' :
+          confirmation.kind === 'duplicate' ? 'credentials-duplicate' : 'confirmation-unavailable';
+        recordLoginTrace(result.tabId, code);
         return await discardLogin(login, saved);
       }
       login.hintId = confirmation.id;
       recordLoginTrace(result.tabId, 'save-hint-created');
       await rememberLogin(login);
     }
-    await presentBrowserHint(saved, login);
+    await presentBrowserHint(saved, login, manual);
   } catch (error) {
+    if (await trackedLogin(result.tabId) !== login || login.result !== result) return;
     recordLoginTrace(result.tabId, 'confirmation-failed');
-    if (!login.hintId && login.result === result) {
+    if (!login.hintId) {
       login.result = undefined;
       await rememberLogin(login);
     }
@@ -320,17 +620,20 @@ async function inspectNavigation(login: TrackedLogin) {
   const destination = login.destination;
   if (!destination || !login.staged || !login.completed) return;
   if (login.result) return;
+  if (login.usernameStep) await settleUsernameReports(login);
   const saved = await profile();
   if (!await validSubmitter(saved, login) || !await siteAccess(saved, destination)) {
     recordLoginTrace(destination.tabId, 'result-site-unavailable');
     return;
   }
-  const outcome = await notify<NavigationEvidence>({ ...destination, formId: '' },
+  const reported = await notify<NavigationEvidence>({ ...destination, formId: '' },
     { type: 'navigation-result', signature: login.signature, requireAuthentication: login.requireAuthentication,
+      httpStatus: login.destinationHttpStatus,
       providerAuthenticated: login.declaredPhase === 'authorized', observeUntil: loginExpiresAt(login) }).catch((error: unknown) => {
     recordLoginTrace(destination.tabId, 'result-document-unreachable');
     throw error;
   });
+  const outcome = login.parentReload && reported?.state === 'success' ? { state: await reloadedChildResult(login) } : reported;
   if (await trackedLogin(destination.tabId) !== login || login.destination !== destination || !login.completed) return;
   if (outcome?.state === 'failure') {
     recordLoginTrace(destination.tabId, 'result-failed');
@@ -343,18 +646,56 @@ async function inspectNavigation(login: TrackedLogin) {
   }
 }
 
-async function inspectFrameExit(saved: VaultPolicy, login: TrackedLogin, parent: Omit<Target, 'formId'>) {
-  if (login.input || !login.staged || login.destination || login.result ||
-      login.source.parentFrameId !== 0 || login.parentAuthenticatedBefore !== false || !login.parentFrames ||
-      login.source.topDocumentId !== parent.documentId || parent.frameId !== 0) return;
-  const frames = await chrome.webNavigation.getAllFrames({ tabId: parent.tabId }).catch(() => null);
-  if (!frames || frames.some((frame) => frame.frameId === login.source.frameId ||
-      (frame.parentFrameId === 0 && !login.parentFrames!.includes(frame.frameId))) ||
-      await trackedLogin(parent.tabId) !== login) return;
-  const outcome = await notify<NavigationEvidence>({ ...parent, formId: '' },
-    { type: 'navigation-result', frameExit: true }).catch(() => null);
-  if (outcome?.state !== 'success' || await trackedLogin(parent.tabId) !== login) return;
+async function reloadedChildResult(login: TrackedLogin): Promise<NavigationEvidence['state']> {
+  const { destination, sourceAddress, signature } = login;
+  if (!login.parentReload || !destination || !sourceAddress || !signature) return 'success';
+  const frames = await chrome.webNavigation.getAllFrames({ tabId: destination.tabId }).catch(() => null);
+  if (!frames?.some((frame) => frame.frameId === 0 && frame.documentId === destination.documentId)) return 'continue';
+  const sourceFrames = frames.filter((frame) => frame.frameId > 0 && frame.documentLifecycle === 'active' &&
+    navigationAddress(frame.url) === sourceAddress);
+  const matches = await Promise.all(sourceFrames.map(({ documentId }) =>
+    notify<boolean | null>({ tabId: destination.tabId, documentId, origin: login.source.origin, formId: '' },
+      { type: 'reloaded-login-form', signature }).catch(() => null)));
+  if (matches.includes(true)) return 'failure';
+  return matches.includes(null) ? 'continue' : 'success';
+}
+
+async function sourceFrameRemoved(login: TrackedLogin) {
+  if (!login.source.frameId) return false;
+  const frames = await chrome.webNavigation.getAllFrames({ tabId: login.source.tabId }).catch(() => null);
+  return !!frames && frames.some((frame) => frame.documentId === login.source.topDocumentId && frame.frameId === 0) &&
+    !frames.some((frame) => frame.frameId === login.source.frameId ||
+      (login.siblingFrameIds && frame.parentFrameId === login.source.parentFrameId &&
+        secureOrigin(frame.url) === login.source.origin && !login.siblingFrameIds.includes(frame.frameId)));
+}
+
+async function inspectFrameExit(saved: VaultPolicy, login: TrackedLogin, reporter?: Omit<Target, 'formId'>, retry = false) {
+  if (login.destination || login.result || login.onlyForFallback ||
+      !login.source.frameId || !login.source.topDocumentId || !login.source.topOrigin) return;
+  const linkedReporter = reporter && ((reporter.documentId === login.source.parentDocumentId &&
+    reporter.frameId === login.source.parentFrameId) ||
+    (reporter.documentId === login.source.topDocumentId && reporter.frameId === 0));
+  if (linkedReporter) login.frameExitReported = true;
+  if (!login.staged || (!login.requestSucceeded && (login.input || login.scriptSubmit || !login.frameExitReported))) return;
+  if (!await sourceFrameRemoved(login)) {
+    if (linkedReporter && !retry) {
+      setTimeout(() => void inspectFrameExit(saved, login, reporter, true).catch(() => undefined), 100);
+    }
+    return;
+  }
+  const parent = { tabId: login.source.tabId, frameId: 0,
+    documentId: login.source.topDocumentId, origin: login.source.topOrigin };
+  if (await trackedLogin(parent.tabId) !== login || login.destination || login.result) return;
   login.frameExit = true;
+  if (login.usernameStep) await settleUsernameReports(login);
+  if (!await siteAccess(saved, parent)) return;
+  const outcome = await notify<NavigationEvidence>({ ...parent, formId: '' }, {
+    type: 'navigation-result', signature: login.signature, submissionId: login.id,
+    frameExit: true, observeUntil: loginExpiresAt(login),
+  });
+  if (await trackedLogin(parent.tabId) !== login || login.destination || login.result) return;
+  if (outcome?.state === 'failure') return discardLogin(login, saved);
+  if (outcome?.state !== 'success') return;
   await confirmLogin(saved, login, parent);
 }
 
@@ -393,27 +734,35 @@ async function resolveHint(saved: VaultPolicy, hintId: string, sender?: chrome.r
   return hint;
 }
 
-async function fill(saved: VaultPolicy, target: Target, itemId: string, epoch: SiteEpoch, hintId?: string, resume = false) {
+async function fill(saved: VaultPolicy, target: Target, itemId: string, epoch: SiteEpoch, hintId?: string, resume = false,
+  automatic?: { id: string; recordVersion: string }, manual?: ManualFill) {
   const expected = authorizationRev;
-  await verifyTarget(target, true, hintId);
+  await verifyTarget(target, true, hintId, automatic?.id, manual?.field);
   await verifyBinding(saved.binding);
-  const decision = await vault<FillDecision>({ type: 'fill', target, itemId, hintId, resume }, saved.binding, { ...target, epoch });
-  await verifyTarget(target, true, hintId);
+  const decision = await vault<FillDecision>({
+    type: 'fill', target, itemId, hintId, resume, recordVersion: automatic?.recordVersion, manual,
+  }, saved.binding, { ...target, epoch });
+  await verifyTarget(target, true, hintId, automatic?.id, manual?.field);
   const current = await verifyBinding(saved.binding);
-  await verifySite(current, target, epoch);
+  await verifyFillSite(current, target, epoch, !!automatic);
+  if (manual) await verifyToolbarFocus(current, target);
   if (expected !== authorizationRev) throw new Error('密匣授权状态已变化，请重新填充');
   if (decision.kind === 'locked') return false;
   const { credentials, expiresAt } = decision;
   if (Date.now() >= expiresAt) throw new Error('密匣授权状态已变化，请重新填充');
-  const grantId = hintId ? crypto.randomUUID() : undefined;
-  if (grantId && hintId) activeFills.set(grantId, { target, hintId, authorization: expected, expiresAt });
+  const grantId = hintId || automatic ? crypto.randomUUID() : undefined;
+  if (grantId) activeFills.set(grantId, { target, hintId, authorization: expected, expiresAt, automatic: automatic?.id });
   try {
-    if (!await notify<boolean>(target, { type: 'form-fill', formId: target.formId, itemId, hintId, grantId, credentials, expiresAt })) {
+    if (!await notify<boolean>(target, {
+      type: 'form-fill', formId: target.formId, itemId, hintId, grantId, credentials, expiresAt, automatic: automatic?.id,
+      field: manual?.field,
+    })) {
       throw new Error('登录字段或填充授权已变化，请重新选择账号');
     }
   } finally {
     if (grantId) activeFills.delete(grantId);
   }
+  await markAccountUsed(epoch, itemId);
   return true;
 }
 
@@ -438,29 +787,59 @@ async function openUnlock(target: Target, hintId: string, fillId?: string, brows
   }
 }
 
-async function monitorDocument(saved: VaultPolicy, sender: chrome.runtime.MessageSender) {
+type MonitorStatus = { epoch: SiteEpoch | null; revision: number; reason?: string };
+const monitorRequests = new Map<string, { revision: number; result: Promise<MonitorStatus> }>();
+
+async function monitorDocument(saved: VaultPolicy, sender: chrome.runtime.MessageSender): Promise<MonitorStatus> {
   const { tab, documentId, documentLifecycle, frameId } = sender;
   const origin = secureOrigin(sender.url);
-  let epoch: SiteEpoch | null = null;
   if (tab?.id === undefined || !documentId || !origin || frameId === undefined ||
-      (documentLifecycle !== undefined && documentLifecycle !== 'active')) return { epoch, revision: saved.revision };
+      (documentLifecycle !== undefined && documentLifecycle !== 'active')) {
+    return { epoch: null, revision: saved.revision, reason: 'page-monitor-inactive-document' };
+  }
 
-  const access = await siteAccess(saved, { tabId: tab.id, origin, documentId, frameId });
-  epoch = access?.epoch ?? null;
+  const pending = monitorRequests.get(documentId);
+  if (pending?.revision === saved.revision) return pending.result;
+  if (pending && pending.revision > saved.revision) {
+    return { epoch: null, revision: saved.revision, reason: 'page-monitor-policy-changed' };
+  }
+  const result = inspectMonitorDocument(saved, { tabId: tab.id, origin, documentId, frameId }).finally(() => {
+    if (monitorRequests.get(documentId)?.result === result) monitorRequests.delete(documentId);
+  });
+  monitorRequests.set(documentId, { revision: saved.revision, result });
+  return result;
+}
+
+async function inspectMonitorDocument(saved: VaultPolicy, target: Required<Pick<Target, 'tabId' | 'origin' | 'documentId' | 'frameId'>>) {
+  const { tabId, documentId, frameId } = target;
+  let reason: string | undefined;
+  const report = (failure: string) => { reason = failure; };
+  let access = await siteAccess(saved, target, report);
+  if (reason === 'page-monitor-document-unavailable' || reason === 'page-monitor-ancestor-unavailable') {
+    // At document_start Chrome can expose the sender before script injection can inspect the same document.
+    await new Promise((resolve) => setTimeout(resolve, 125));
+    const policy = await profile();
+    if (policy.revision !== saved.revision) return { epoch: null, revision: saved.revision, reason: 'page-monitor-policy-changed' };
+    reason = undefined;
+    access = await siteAccess(policy, target, report);
+  }
   const current = await profile();
-  if (current.revision !== saved.revision) return { epoch: null, revision: saved.revision };
+  if (current.revision !== saved.revision) return { epoch: null, revision: saved.revision, reason: 'page-monitor-policy-changed' };
+  const epoch = access?.epoch ?? null;
   if (access) {
     const grant = { epoch: access.epoch, source: access.document };
     documentGrants.set(documentId, grant);
+    const frameKey = navigationKey({ tabId, frameId });
+    if (!usernameDocuments.has(frameKey)) rememberUsernameDocument(frameKey, documentId);
     setTimeout(() => {
       if (documentGrants.get(documentId) === grant) documentGrants.delete(documentId);
     }, 120_000);
   } else documentGrants.delete(documentId);
-  void chrome.scripting.executeScript({
-    target: { tabId: tab.id, documentIds: [documentId] },
+  await chrome.scripting.executeScript({
+    target: { tabId, documentIds: [documentId] },
     world: 'MAIN', injectImmediately: true, func: observeScriptValues, args: [epoch !== null, saved.revision],
   }).catch(() => undefined);
-  return { epoch, revision: saved.revision };
+  return { epoch, revision: saved.revision, reason };
 }
 
 async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chrome.runtime.MessageSender, submitted?: TrackedLogin) {
@@ -469,38 +848,63 @@ async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chro
     const traceUntil = loginTraceUntil(sender.tab?.id);
     if (!traceUntil) return status;
     recordLoginTrace(sender.tab?.id, status.epoch ? 'page-monitor-ready' : 'page-monitor-unavailable');
+    if (!status.epoch && status.reason) recordLoginTrace(sender.tab?.id, status.reason);
     return { ...status, traceUntil };
   }
   const target = documentTarget(sender, message.type === 'site-submit');
   if (!target) return null;
   if (message.type === 'site-submit' || message.type === 'site-input') {
-    if (!submitted || !await validSubmitter(saved, submitted) ||
+    if (!submitted || !await validSubmitter(saved, submitted, true) ||
         (submitted.input && !await siteAccess(saved, submitted.source))) {
       if (!submitted?.input) recordLoginTrace(target.tabId, 'submission-site-rejected');
-      if (submitted) await discardLogin(submitted, saved);
       return false;
     }
-    const staged = await vault<boolean>({ type: 'submission-stage', target: submitted.source, epoch: submitted.epoch,
-      submission: { id: message.id, submittedAt: message.submittedAt, credentials: message.credentials,
-        actions: submitted.actions, input: submitted.input, currentPassword: message.currentPassword } }, saved.binding).catch((error: unknown) => {
+    const previous = await trackedLogin(target.tabId);
+    if ((previous?.submittedAt ?? 0) > submitted.submittedAt || Date.now() >= loginExpiresAt(submitted)) return false;
+    if (submitted.source.frameId) {
+      const frames = await chrome.webNavigation.getAllFrames({ tabId: target.tabId }).catch(() => null);
+      if (frames?.some((frame) => frame.documentId === submitted.source.documentId)) {
+        submitted.siblingFrameIds = frames.filter((frame) => frame.parentFrameId === submitted.source.parentFrameId)
+          .map((frame) => frame.frameId);
+        submitted.uniqueSourceOrigin = frames.filter((frame) => frame.documentLifecycle === 'active' &&
+          secureOrigin(frame.url) === submitted.source.origin).length === 1;
+      } else if (previous?.source.documentId === submitted.source.documentId) {
+        submitted.siblingFrameIds = previous.siblingFrameIds;
+        submitted.uniqueSourceOrigin = previous.uniqueSourceOrigin;
+      }
+    }
+    const stepAccount = submitted.usernameStep
+      ? await previousUsername(saved, submitted.source) : undefined;
+    if (stepAccount && submitted.signature) submitted.signature.accountHash = textFingerprint(stepAccount);
+    const staged = await vault<boolean>({ type: 'submission-stage', target: submitted.source, epoch: submitted.epoch, stepAccount,
+      submission: { id: message.id, submittedAt: message.submittedAt, credentials: message.credentials, usernameStep: submitted.usernameStep,
+        generatedId: typeof message.generatedId === 'string' && message.generatedId.length === 36 ? message.generatedId : undefined,
+        actions: submitted.actions, input: submitted.input, currentPassword: message.currentPassword,
+        newPasswordOnly: message.newPasswordOnly === true,
+        onlyForFallback: submitted.onlyForFallback } }, saved.binding).catch((error: unknown) => {
       if (!submitted.input) recordLoginTrace(target.tabId, 'submission-storage-failed');
       throw error;
     });
-    if (!staged || await trackedLogin(target.tabId) !== submitted) {
-      if (!submitted.input) recordLoginTrace(target.tabId, staged ? 'submission-superseded' : 'submission-storage-rejected');
-      if (staged) await vault({ type: 'pending-dismiss', tabId: target.tabId, submissionId: submitted.id }, saved.binding);
-      else await discardLogin(submitted, saved);
+    if (!staged) {
+      if (!submitted.input) recordLoginTrace(target.tabId, 'submission-storage-rejected');
       return false;
     }
     submitted.staged = true;
+    if (!await trackLogin(submitted)) {
+      await vault({ type: 'pending-dismiss', tabId: target.tabId, submissionId: submitted.id }, saved.binding);
+      return false;
+    }
+    expireLogin(submitted);
     if (!submitted.input) recordLoginTrace(target.tabId, 'submission-staged');
-    await rememberLogin(submitted);
+    void applyAjaxSuccess(submitted).catch(() => undefined);
     if (submitted.completed) void inspectNavigation(submitted).catch(() => undefined);
-    if (submitted.source.topDocumentId && submitted.source.topOrigin) {
-      void inspectFrameExit(saved, submitted, { tabId: target.tabId, frameId: 0,
-        documentId: submitted.source.topDocumentId, origin: submitted.source.topOrigin }).catch(() => undefined);
+    if (submitted.frameExitReported) {
+      void inspectFrameExit(saved, submitted).catch(() => undefined);
     }
     return true;
+  }
+  if (message.type === 'site-frame-exit' || message.type === 'site-pending') {
+    await submissionQueue.get(target.tabId)?.catch(() => undefined);
   }
   const login = await trackedLogin(target.tabId);
   const access = await siteAccess(saved, target);
@@ -512,12 +916,6 @@ async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chro
       if (login) await inspectFrameExit(saved, login, authorized);
       return null;
     }
-    case 'site-username-read': {
-      const step = usernameSteps.get(target.tabId);
-      if (step?.next !== target.documentId || step.source.origin !== target.origin || Date.now() >= step.expiresAt) return null;
-      usernameSteps.delete(target.tabId);
-      return step.account;
-    }
     case 'site-pending': {
       if (!message.manual) {
         if (login && login.id === message.submissionId && login.source.documentId === target.documentId &&
@@ -527,17 +925,36 @@ async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chro
       if (!manualPendingInSource(login) || login.source.documentId !== target.documentId) return null;
       return vault({ type: 'hint-pending', target: authorized, epoch, manual: true, outcome: message.outcome }, saved.binding, authorized);
     }
+    case 'site-prepare-accounts':
+      return vault({ type: 'prepare-accounts', origin: target.origin, epoch }, saved.binding, authorized);
+    case 'site-auto-fill': {
+      const { requestId, account } = message;
+      if (!access?.sameOriginAncestors || sender.tab?.incognito ||
+          typeof requestId !== 'string' || requestId.length !== 36 ||
+          (account !== undefined && (typeof account !== 'string' || account.length > 4096))) return false;
+      const formTarget = { ...authorized, formId: message.formId };
+      await verifyTarget(formTarget, true, undefined, requestId);
+      const accounts = await vault<AutomaticFillChoice[]>({
+        type: 'auto-fill-accounts', origin: target.origin, epoch,
+      }, saved.binding, authorized);
+      const preferred = account ? accounts.find((entry) => entry.account === account) : accounts[0];
+      return !!preferred && await fill(saved, formTarget, preferred.id, epoch, undefined, false, {
+        id: requestId, recordVersion: preferred.recordVersion,
+      });
+    }
     case 'site-focus': {
       const formTarget = { ...authorized, formId: message.formId };
       await verifyTarget(formTarget);
-      return vault({ type: 'hint-create', target: formTarget, epoch, focusId: message.focusId }, saved.binding, authorized);
+      return vault({ type: 'hint-create', target: formTarget, epoch, focusId: message.focusId, generate: message.generate === true },
+        saved.binding, authorized);
     }
     case 'site-fill-check': {
       const grant = activeFills.get(message.grantId);
       if (!grant || grant.authorization !== authorizationRev || grant.expiresAt <= Date.now() ||
           grant.target.tabId !== target.tabId || grant.target.documentId !== target.documentId ||
           grant.target.origin !== target.origin) return false;
-      await verifyTarget(grant.target, true, grant.hintId);
+      await verifyTarget(grant.target, true, grant.hintId, grant.automatic);
+      if (grant.automatic) await verifyFillSite(await verifyBinding(saved.binding), grant.target, epoch, true);
       const state = await vault<{ expiresAt: number }>({ type: 'check-connection' }, saved.binding, authorized);
       return state.expiresAt === grant.expiresAt && grant.expiresAt > Date.now() &&
         grant.authorization === authorizationRev && activeFills.get(message.grantId) === grant;
@@ -554,6 +971,10 @@ async function handleHint(message: Extract<ExtensionRequest, { type: `hint-${str
     case 'hint-view': {
       const view = await vault<HintView>({ type: 'hint-view', hintId }, saved.binding);
       await resolveHint(await profile(), hintId, sender);
+      if (browser && view.kind === 'save' && view.action === 'new' && !view.result) {
+        const login = await trackedLogin(target.tabId);
+        view.trackDismissal = login?.hintId === hintId && login.autoNewPresented === true;
+      }
       if (!browser || !loginTraceUntil(target.tabId)) return view;
       if (view.kind === 'save' && view.action === 'none') recordLoginTrace(target.tabId, 'credentials-duplicate');
       return { ...view, tracePresentation: true };
@@ -563,6 +984,16 @@ async function handleHint(message: Extract<ExtensionRequest, { type: `hint-${str
       const view = await vault(message, saved.binding);
       await resolveHint(await profile(), hintId, sender);
       return view;
+    }
+    case 'hint-manage': {
+      if (save) throw new Error('当前提示用于保存');
+      const current = await verifyBinding(saved.binding);
+      if (!current.binding) throw new Error('请先连接密匣');
+      await resolveHint(current, hintId, sender);
+      await chrome.tabs.create({ url: appOriginOf(current.binding.appOrigin) });
+      await notify(target, { type: 'hint-close', hintId }).catch(() => undefined);
+      await vault({ type: 'site-close', target, hintId }, current.binding).catch(() => undefined);
+      return null;
     }
     case 'hint-unlock':
       if (!save) throw new Error('请先选择账号');
@@ -576,25 +1007,83 @@ async function handleHint(message: Extract<ExtensionRequest, { type: `hint-${str
       }
       await notify(target, { type: 'hint-close', hintId }).catch(() => undefined);
       return vault({ type: 'hint-dismiss', hintId }, saved.binding);
+    case 'hint-generate': {
+      if (save) throw new Error('此提示用于保存已有密码');
+      const fields = await notify<{ length: number; account: string } | null>(target,
+        { type: 'generation-target', formId: target.formId, hintId });
+      if (!fields) throw new Error('当前字段无法生成密码');
+      const draft = await vault<{ id: string; password: string }>({ type: 'hint-generate', hintId, ...fields }, saved.binding,
+        { ...target, epoch });
+      try {
+        const current = await verifyBinding(saved.binding);
+        await verifySite(current, target, epoch);
+        if (!await notify<boolean>(target, { type: 'generation-fill', formId: target.formId, hintId,
+          generatedId: draft.id, password: draft.password })) throw new Error('新密码字段已变化，请重新操作');
+      } catch (error) {
+        await vault({ type: 'generation-cancel', generatedId: draft.id }, saved.binding).catch(() => undefined);
+        throw error;
+      }
+      await notify(target, { type: 'hint-close', hintId }).catch(() => undefined);
+      return vault({ type: 'hint-dismiss', hintId }, saved.binding);
+    }
     case 'hint-save': {
       if (!save) throw new Error('当前没有待保存的登录信息');
       const result = await vault<SaveResult>({ type: 'hint-save', hintId, mode: message.mode, itemId: message.itemId }, saved.binding);
       if (result.state === 'saved' && submissionId) {
+        if (message.mode === 'new') await clearSavePromptDismissals(epoch).catch(() => undefined);
+        if (message.mode === 'update' && message.itemId) await markAccountUsed(epoch, message.itemId);
+        const login = await trackedLogin(target.tabId);
+        if (login?.id === submissionId) clearPreviousUsernames(login.source, login.epoch);
         if (browser) {
-          const login = await trackedLogin(target.tabId);
           if (login?.hintId === hintId && login.id === submissionId) await discardLogin(login, saved).catch(() => undefined);
         } else await notify(target, { type: 'mark-saved', submissionId, hintId }).catch(() => undefined);
       }
       return result;
     }
     case 'hint-dismiss': {
-      await vault({ type: 'hint-dismiss', hintId }, saved.binding);
       const login = save ? await trackedLogin(target.tabId) : undefined;
+      if (save && (message.reason === 'never' || (message.reason === 'ignore' && login?.autoNewPresented))) {
+        const view = await vault<HintView>({ type: 'hint-view', hintId }, saved.binding);
+        if (view.kind === 'save' && view.action === 'new' && !view.result) {
+          await recordSavePromptDismissal(epoch, hintId, view.account, message.reason);
+        }
+      }
+      await vault({ type: 'hint-dismiss', hintId }, saved.binding);
       if (login && login.id === submissionId) await discardLogin(login, saved);
       return null;
     }
   }
 }
+
+chrome.runtime.onConnect.addListener((port) => {
+  const sender = port.sender;
+  const hintId = port.name.slice('save-prompt:'.length);
+  if (!port.name.startsWith('save-prompt:') || !hintId || !sender || uiPath(sender) !== 'hint') return;
+  let countDismissal: (() => Promise<void>) | undefined;
+  let closed = false;
+  port.onDisconnect.addListener(() => {
+    closed = true;
+    void countDismissal?.().catch(() => undefined);
+  });
+  void (async () => {
+    const saved = await profile();
+    const hint = await resolveHint(saved, hintId, sender);
+    if (!hint.browser || !hint.save) return;
+    const login = await trackedLogin(hint.target.tabId);
+    if (login?.hintId !== hintId || !login.autoNewPresented) return;
+    countDismissal = async () => {
+      if (await trackedLogin(hint.target.tabId) !== login || login.hintId !== hintId) return;
+      const current = await profile();
+      if (!sameSiteEpoch(hint.epoch, siteEpoch(current, hint.target.origin))) return;
+      const view = await vault<HintView>({ type: 'hint-view', hintId }, current.binding);
+      if (view.kind === 'save' && view.action === 'new' && !view.result &&
+          await trackedLogin(hint.target.tabId) === login && login.hintId === hintId && login.autoNewPresented) {
+        await recordSavePromptDismissal(hint.epoch, hintId, view.account, 'ignore');
+      }
+    };
+    if (closed) await countDismissal();
+  })().catch(() => undefined);
+});
 
 async function monitorTabs() {
   for (const { id, url } of await chrome.tabs.query({})) {
@@ -613,6 +1102,8 @@ async function reattachOpenTabs() {
 async function storePolicy(saved: VaultPolicy, binding: Binding | null) {
   authorizationRev++;
   usernameSteps.clear();
+  usernameDocuments.clear();
+  usernameArrivals.clear();
   documentGrants.clear();
   await chrome.storage.local.set({ revision: saved.revision + 1, binding } satisfies VaultPolicy);
   for (const tabId of await loginTabs()) {
@@ -639,6 +1130,33 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
   if (message.type === 'site-login-trace') {
     if (documentTarget(sender, true) && loginPageTraceCodes.includes(message.code)) recordLoginTrace(sender.tab?.id, message.code);
     return null;
+  }
+  if (message.type === 'site-script-reload') {
+    const source = documentTarget(sender, true);
+    const observedAt = Date.now();
+    if (!source || typeof message.observationId !== 'string' || message.observationId.length !== 36 ||
+        !Number.isFinite(message.activationAt) || message.activationAt < 0 || message.activationAt > observedAt ||
+        !/^[a-zA-Z0-9+/]{43}=$/u.test(message.fingerprint) ||
+        navigationFingerprint(sender.url ?? '') !== message.fingerprint) return false;
+    const key = `${source.documentId}:${message.observationId}`;
+    if (message.aborted) {
+      abortedReloads.add(key);
+      setTimeout(() => abortedReloads.delete(key), reloadEvidenceLifetime);
+      if (reloadReports.get(source.documentId)?.observationId === message.observationId) reloadReports.delete(source.documentId);
+      recordLoginTrace(source.tabId, 'renderer-reload-aborted');
+      return true;
+    }
+    if (!documentGrants.has(source.documentId) && !await siteAccess(await profile(), source)) return false;
+    if (abortedReloads.has(key) || Date.now() - observedAt >= reloadEvidenceLifetime) return false;
+    const report = { source, observationId: message.observationId, fingerprint: message.fingerprint,
+      submissionId: message.submissionId, observedAt, activationAt: message.activationAt };
+    reloadReports.set(source.documentId, report);
+    recordLoginTrace(source.tabId, 'renderer-reload-observed');
+    recordLoginTrace(source.tabId, source.frameId === 0 ? 'renderer-reload-observed-in-top' : 'renderer-reload-observed-in-frame');
+    setTimeout(() => {
+      if (reloadReports.get(source.documentId) === report) reloadReports.delete(source.documentId);
+    }, reloadEvidenceLifetime);
+    return true;
   }
   if (message.type === 'site-script-navigation' || message.type === 'site-script-navigation-aborted') {
     const observedAt = Date.now();
@@ -677,7 +1195,8 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
         navigationAddress(message.address) !== message.address) return false;
     if (message.submissionId === undefined) {
       const login = await trackedLogin(source.tabId);
-      if (!login || login.result || source.frameId !== login.source.frameId) return false;
+      if (!login || login.result || (source.frameId !== login.source.frameId &&
+          !(source.frameId === 0 && source.documentId === login.source.topDocumentId))) return false;
     } else if (typeof message.submissionId !== 'string' || message.submissionId.length !== 36) {
       return false;
     }
@@ -696,28 +1215,95 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
   if (message.type === 'site-result-changed' || message.type === 'site-result-interrupted') {
     const source = documentTarget(sender, message.type === 'site-result-interrupted');
     const login = source && await trackedLogin(source.tabId);
-    if (!source || !login || (login.destination?.documentId !== source.documentId &&
-        (message.type !== 'site-result-interrupted' || login.declaredReturnFromDocumentId !== source.documentId))) return false;
+    if (!source || !login) return false;
+    const frameExit = message.submissionId === login.id && login.frameExit && !login.destination &&
+      source.frameId === 0 && source.documentId === login.source.topDocumentId;
+    if (!frameExit && (message.submissionId !== undefined || (login.destination?.documentId !== source.documentId &&
+        (message.type !== 'site-result-interrupted' || login.declaredReturnFromDocumentId !== source.documentId)))) return false;
     if (message.type === 'site-result-interrupted') {
       recordLoginTrace(login.source.tabId, 'result-interrupted');
-      await discardLogin(login);
+      await discardLogin(login, undefined, true);
     }
+    else if (frameExit) await inspectFrameExit(await profile(), login, source);
     else await inspectNavigation(login);
     return null;
   }
   if (message.type === 'site-username') {
     const source = documentTarget(sender, true);
-    const grant = source && documentGrants.get(source.documentId);
+    if (!source) return false;
+    const grant = documentGrants.get(source.documentId) ?? await siteAccess(await profile(), source).then((access) =>
+      access && { source: access.document, epoch: access.epoch });
     const account = typeof message.account === 'string' ? message.account.trim() : '';
     const address = message.action && navigationAddress(message.action);
-    if (!grant || !source || grant.source.tabId !== source.tabId || grant.source.origin !== source.origin ||
-        !sameSiteEpoch(grant.epoch, message.epoch) || !account || account.length > 4096 ||
-        !address || secureOrigin(address) !== source.origin) return false;
-    const step = { account, source: grant.source, address, expiresAt: Date.now() + 90_000 };
-    usernameSteps.set(source.tabId, step);
+    const fieldId = typeof message.fieldId === 'string' && message.fieldId.length <= 64 ? message.fieldId : '';
+    const observedAt = message.observedAt ?? Date.now();
+    const saved = await profile();
+    if (!grant || grant.source.tabId !== source.tabId || grant.source.origin !== source.origin ||
+        !sameSiteEpoch(grant.epoch, message.epoch) || (!!account && !validPreviousUsername(account)) ||
+        !sameSiteEpoch(grant.epoch, siteEpoch(saved, source.origin)) ||
+        !Number.isFinite(observedAt) || observedAt > Date.now() || Date.now() - observedAt > USERNAME_TTL ||
+        (address ? !passwordOriginMatch(source.origin, secureOrigin(address)) : !message.edited)) return false;
+    const steps = usernameSteps.get(source.tabId) ?? new Map<string, UsernameStep>();
+    const key = `${source.documentId}:${fieldId}`;
+    steps.delete(key);
+    if (!account) {
+      if (!steps.size) usernameSteps.delete(source.tabId);
+      await reconcileSubmissionUsername(saved, source.tabId).catch(() => undefined);
+      return false;
+    }
+    const step: UsernameStep = { account, source: grant.source, epoch: grant.epoch, address, edited: message.edited,
+      marked: message.marked === true, observedAt, expiresAt: observedAt + USERNAME_TTL };
+    const frameKey = navigationKey({ tabId: source.tabId, frameId: source.frameId ?? 0 });
+    const document = usernameDocuments.get(frameKey);
+    if (document?.id !== source.documentId) {
+      const arrivals = usernameArrivals.get(source.tabId);
+      for (const navigation of arrivals?.values() ?? []) {
+        step.next = usernameDestination(step, navigation);
+        if (step.next) break;
+      }
+      if (!step.next) {
+        if (document || sender.documentLifecycle === 'pending_deletion') return false;
+        rememberUsernameDocument(frameKey, source.documentId);
+      }
+    } else if (document.expiresAt < step.expiresAt) {
+      rememberUsernameDocument(frameKey, source.documentId);
+    }
+    if (steps.size >= 32) {
+      const oldest = steps.keys().next().value;
+      if (oldest !== undefined) steps.delete(oldest);
+    }
+    steps.set(key, step);
+    usernameSteps.set(source.tabId, steps);
     setTimeout(() => {
-      if (usernameSteps.get(source.tabId) === step) usernameSteps.delete(source.tabId);
-    }, 90_000);
+      if (usernameSteps.get(source.tabId) !== steps || steps.get(key) !== step) return;
+      steps.delete(key);
+      if (!steps.size) usernameSteps.delete(source.tabId);
+    }, Math.max(0, step.expiresAt - Date.now() + 1));
+    if (step.next) await reconcileSubmissionUsername(saved, source.tabId).catch(() => undefined);
+    return true;
+  }
+  if (message.type === 'site-native-top' || message.type === 'site-native-action') {
+    const source = documentTarget(sender, true);
+    const top = message.type === 'site-native-top';
+    if (!source || (top && !source.frameId) || typeof message.action !== 'string' || message.action.length > 4096 ||
+        navigationAddress(message.action) !== message.action || !Number.isFinite(message.observedAt) ||
+        message.observedAt > Date.now() || Date.now() - message.observedAt > 2500) return false;
+    const login = await trackedLogin(source.tabId);
+    if (!login || login.input || login.destination || login.result ||
+        login.id !== message.submissionId || login.source.formId !== message.formId ||
+        login.source.frameId !== source.frameId || login.source.documentId !== source.documentId ||
+        login.source.origin !== source.origin || !sameSiteEpoch(login.epoch, message.epoch) ||
+        message.observedAt < Math.floor(login.submittedAt)) return false;
+    if (top) {
+      login.topSubmissionAt = message.observedAt;
+      login.topSubmissionAction = message.action;
+    }
+    if (!login.actions.includes(message.action)) login.actions = [...login.actions.slice(-4), message.action];
+    if (top && matchesTopSubmission(login, failedTopStarts.get(source.tabId))) {
+      await discardLogin(login);
+      return false;
+    }
+    await rememberLogin(login).catch(() => undefined);
     return true;
   }
   if (message.type === 'site-failed') {
@@ -727,7 +1313,7 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
         login.source.origin === source.origin && login.source.formId === message.formId &&
         sameSiteEpoch(login.epoch, message.epoch)) {
       recordLoginTrace(login.source.tabId, 'submission-discarded');
-      await discardLogin(login);
+      await discardLogin(login, undefined, true);
     }
     return null;
   }
@@ -735,15 +1321,18 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
     if (message.type === 'site-submit') recordLoginTrace(sender.tab?.id, 'login-submitted');
     let source = documentTarget(sender, message.type === 'site-submit');
     if (!source || typeof message.id !== 'string' || !Number.isFinite(message.submittedAt) ||
-        message.submittedAt > Date.now() + 1000) {
+        message.submittedAt > Date.now() + 1000 || !validLoginCredentials(message.credentials, message.currentPassword)) {
       if (message.type === 'site-submit') recordLoginTrace(sender.tab?.id, 'submission-document-rejected');
       return false;
     }
+    const currentPolicy = await profile();
+    if (!sameSiteEpoch(message.epoch, siteEpoch(currentPolicy, source.origin)) ||
+        !currentPolicy.binding || !await hasOrigin(currentPolicy.binding.appOrigin) || !await hasOrigin(source.origin)) return false;
     if (source.frameId) {
       const grant = message.type === 'site-submit' ? documentGrants.get(source.documentId) : undefined;
       const access = grant?.source.origin === source.origin && grant.source.tabId === source.tabId
         ? { document: grant.source, epoch: grant.epoch }
-        : await siteAccess(await profile(), source);
+        : await siteAccess(currentPolicy, source);
       if (!access || !sameSiteEpoch(access.epoch, message.epoch)) {
         if (message.type === 'site-submit') recordLoginTrace(source.tabId, 'submission-frame-rejected');
         return false;
@@ -754,33 +1343,25 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
       typeof address === 'string' && navigationAddress(address) === address) : [];
     submitted = { source: { ...source, formId: message.formId }, epoch: message.epoch, id: message.id,
       submittedAt: message.submittedAt, actions, staged: false, input: message.type === 'site-input',
-      signature: message.signature, navigationOnly: message.type === 'site-input' && message.navigationOnly === true };
+      signature: message.signature, onlyForFallback: message.onlyForFallback === true,
+      scriptSubmit: message.type === 'site-submit' && message.scriptSubmit === true,
+      sourceAddress: navigationAddress(sender.url ?? ''),
+      accountHashBeforeStep: message.signature?.accountHash,
+      usernameStep: message.usernameStep === 'marked' && !message.credentials.account.trim() ? 'marked' : undefined,
+      navigationOnly: message.navigationOnly === true };
     if (!submitted.input && source.frameId === 0 && message.currentPassword === undefined) {
       submitted.declaredAuth = readDeclaredAuth(sender.url);
-    }
-    if (!await trackLogin(submitted)) {
-      if (!submitted.input) recordLoginTrace(source.tabId, 'submission-tracking-rejected');
-      return false;
-    }
-    expireLogin(submitted);
-    if (source.parentFrameId === 0 && source.topDocumentId && source.topOrigin && !submitted.input) {
-      const parent = await notify<NavigationEvidence>({
-        tabId: source.tabId, documentId: source.topDocumentId, origin: source.topOrigin, formId: '',
-      }, { type: 'navigation-result', frameExit: true }).catch(() => undefined);
-      if (parent) submitted.parentAuthenticatedBefore = parent.state === 'success';
-      const frames = await chrome.webNavigation.getAllFrames({ tabId: source.tabId }).catch(() => null);
-      if (frames?.some((frame) => frame.documentId === source.documentId)) {
-        submitted.parentFrames = frames.filter((frame) => frame.parentFrameId === 0).map((frame) => frame.frameId);
-      }
     }
   }
   const saved = await profile();
   const { binding } = saved;
-  if (message.type === 'site-status' || message.type === 'site-focus' || message.type === 'site-fill-check' ||
+  if (message.type === 'site-status' || message.type === 'site-prepare-accounts' || message.type === 'site-auto-fill' ||
+      message.type === 'site-focus' || message.type === 'site-fill-check' ||
       message.type === 'site-submit' || message.type === 'site-input' || message.type === 'site-pending' ||
-      message.type === 'site-username-read' || message.type === 'site-frame-exit' ||
+      message.type === 'site-frame-exit' ||
       message.type === 'site-close') return handleSite(message, saved, sender, submitted);
-  if (message.type === 'hint-view' || message.type === 'hint-unlock' || message.type === 'hint-fill' ||
+  if (message.type === 'hint-view' || message.type === 'hint-manage' || message.type === 'hint-unlock' || message.type === 'hint-fill' ||
+      message.type === 'hint-generate' ||
       message.type === 'hint-save' || message.type === 'hint-edit' || message.type === 'hint-dismiss') {
     if (uiPath(sender) !== 'hint') throw new Error('无权处理站点提示');
     return handleHint(message, saved, sender).catch((error: unknown) => {
@@ -798,7 +1379,8 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
       if (message.captureTarget && tab) {
         const origin = secureOrigin(tab?.url);
         if (tab?.id !== undefined && origin) {
-          toolbarTarget = (await siteAccess(saved, { tabId: tab.id, origin }))?.document;
+          const root = (await siteAccess(saved, { tabId: tab.id, origin }))?.document;
+          if (root) toolbarTarget = await focusedToolbarDocument(saved, root);
         }
       }
       const state = binding && await hasOrigin(binding.appOrigin)
@@ -806,9 +1388,17 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
           .catch(() => ({ expiresAt: 0, pendingTab: undefined }))
         : { expiresAt: 0, pendingTab: undefined };
       const tracked = state.pendingTab && await trackedLogin(state.pendingTab.tabId);
-      const pendingSite = state.pendingTab && manualPendingInSource(tracked) &&
-        await siteAccess(saved, tracked.source) ? state.pendingTab.origin : undefined;
-      return { binding, toolbarTarget, expiresAt: state.expiresAt, pendingSite } satisfies PopupState;
+      const pendingTarget = manualPendingTarget(tracked);
+      const pendingSite = state.pendingTab && pendingTarget && await siteAccess(saved, pendingTarget) ?
+        state.pendingTab.origin : undefined;
+      let toolbarAccounts: string[] | undefined;
+      const toolbarEpoch = toolbarTarget && siteEpoch(saved, toolbarTarget.origin);
+      if (toolbarTarget && toolbarEpoch) {
+        toolbarAccounts = await vault<string[]>({ type: 'toolbar-accounts', origin: toolbarTarget.origin,
+          epoch: toolbarEpoch }, binding, { ...toolbarTarget, epoch: toolbarEpoch })
+          .catch(() => undefined);
+      }
+      return { binding, toolbarTarget, toolbarAccounts, expiresAt: state.expiresAt, pendingSite } satisfies PopupState;
     }
     case 'bind': {
       const appOrigin = appOriginOf(message.appOrigin);
@@ -859,7 +1449,7 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
           await rememberLogin(login);
           const tab = await chrome.tabs.get(login.source.tabId);
           await chrome.windows.update(tab.windowId, { focused: true });
-          await presentBrowserHint(saved, login);
+          await presentBrowserHint(saved, login, login.autoPresented === false);
         } else {
           if (!await notify<boolean>(resume.target, { type: 'hint-refresh', hintId: message.hintId })) {
             throw new Error('原提示已关闭，请重新操作');
@@ -878,20 +1468,29 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
       if (expected !== authorizationRev) throw new Error('密匣授权状态已变化');
       return value;
     }
+    case 'toolbar-field':
     case 'toolbar-fill': {
+      const manual = message.type === 'toolbar-fill' ? message.manual : undefined;
+      const field = message.type === 'toolbar-field' ? message.field : manual?.field;
+      if ((field !== undefined && field !== 'account' && field !== 'password') ||
+          (manual && (!manual.formId || !manual.recordVersion || !secureOrigin(manual.sourceOrigin)))) {
+        throw new Error('请确认要填充的字段和密码条目来源');
+      }
       const tab = await activeTab();
-      const { tabId, documentId, origin } = message.target;
-      const access = tab?.id === tabId && secureOrigin(tab.url) === origin ? await siteAccess(saved, message.target) : null;
+      const { tabId, documentId, origin, topOrigin } = message.target;
+      const access = tab?.id === tabId && secureOrigin(tab.url) === (topOrigin ?? origin) ? await siteAccess(saved, message.target) : null;
       if (!access) {
         throw new Error('原登录页面已变化，请重新打开扩展');
       }
+      if (field) await verifyToolbarFocus(saved, access.document);
       await chrome.scripting.executeScript({ target: { tabId, documentIds: [documentId] }, files: ['content.js'] }).catch(() => {
         throw new Error('原登录页面已变化，请重新打开扩展');
       });
-      const target = { tabId, documentId, origin, formId: '' };
-      const formId = await notify<string | null>(target, { type: 'form-target' });
+      const target = { ...access.document, formId: '' };
+      const formId = manual?.formId ?? await notify<string | null>(target, { type: 'form-target', field });
       if (!formId) throw new Error('无法确认登录表单，请先聚焦用户名或密码框');
-      return fill(saved, { ...target, formId }, message.itemId, access.epoch);
+      if (message.type === 'toolbar-field') return { ...target, formId };
+      return fill(saved, { ...target, formId }, message.itemId, access.epoch, undefined, false, undefined, manual);
     }
     case 'open-pending': {
       const active = await activeTab();
@@ -899,17 +1498,26 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
       const state = await vault<{ pendingTab?: { tabId: number; origin: string } }>({ type: 'state', tabId: active.id }, binding);
       const next = state.pendingTab;
       const login = next && await trackedLogin(next.tabId);
-      if (!next || !manualPendingInSource(login) || !await siteAccess(saved, login.source)) {
+      const target = manualPendingTarget(login);
+      if (!next || !login || !target || !await siteAccess(saved, target)) {
         throw new Error('没有可保存的登录信息');
       }
       const tab = await chrome.tabs.get(next.tabId);
-      if (secureOrigin(tab.url) !== (login.source.topOrigin ?? next.origin)) throw new Error('登录页面已变化');
+      if (secureOrigin(tab.url) !== (target.frameId ? target.topOrigin : target.origin)) throw new Error('登录页面已变化');
       await chrome.tabs.update(next.tabId, { active: true });
       await chrome.windows.update(tab.windowId, { focused: true });
-      await notify(login.source, { type: 'pending-open', manual: true });
+      if (login.result && login.hintId) await presentBrowserHint(saved, login, true);
+      else if (target === login.destination) await confirmLogin(saved, login, target, true);
+      else await notify(login.source, { type: 'pending-open', manual: true });
       return null;
     }
   }
+}
+
+function manualPendingTarget(login: TrackedLogin | undefined): Omit<Target, 'formId'> | undefined {
+  if (login?.hintId && login.result) return login.result;
+  if (login?.staged && login.onlyForFallback && login.completed && !login.result && login.destination) return login.destination;
+  return manualPendingInSource(login) ? login.source : undefined;
 }
 
 async function manualSaveAvailable(target: Target, submissionId?: string) {
@@ -924,7 +1532,8 @@ async function writePermission(message: WritePermission) {
     const login = await trackedLogin(message.target.tabId);
     if (!login || login.id !== message.submissionId || login.source.documentId !== message.target.documentId ||
         !sameSiteEpoch(message.epoch, login.epoch)) throw new Error('待保存登录已失效');
-    await checkBrowserResult(current, login);
+    if (message.automatic && (await savePromptPreference(login.epoch)).blocked) throw new Error('此站点已停用密码保存');
+    await checkBrowserResult(current, login, !message.automatic);
   } else {
     await verifyTarget(message.target, false);
     await verifySite(current, message.target, message.epoch);
@@ -942,16 +1551,36 @@ function updateProfile<T>(action: () => Promise<T>) {
   return next;
 }
 
-chrome.runtime.onMessage.addListener((message: ExtensionRequest | WritePermission, sender, respond) => {
+function orderSubmission(tabId: number, action: () => Promise<unknown>) {
+  const previous = submissionQueue.get(tabId) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(action);
+  submissionQueue.set(tabId, next);
+  const release = () => {
+    if (submissionQueue.get(tabId) === next) submissionQueue.delete(tabId);
+  };
+  void next.then(release, release);
+  return next;
+}
+
+chrome.runtime.onMessage.addListener((message: ExtensionRequest | WritePermission | AccountUseTimes, sender, respond) => {
   if (!message || sender.id !== chrome.runtime.id) return false;
   let action: Promise<unknown>;
   if ('channel' in message) {
-    if (message.channel !== 'write-permission' || sender.url !== offscreenUrl || sender.tab) return false;
-    action = writePermission(message);
+    if (sender.url !== offscreenUrl || sender.tab) return false;
+    if (message.channel === 'write-permission') action = writePermission(message);
+    else if (message.channel === 'account-use-times' && Array.isArray(message.keys)) {
+      action = chrome.storage.local.get(message.keys.filter((key) => typeof key === 'string' && key.startsWith('account-used:')));
+    } else return false;
   } else {
     if (typeof message.type !== 'string') return false;
-    action = message.type === 'unbind' ?
-      updateProfile(() => handle(message, sender)) : handle(message, sender);
+    const tabId = sender.tab?.id;
+    if (tabId !== undefined && (message.type === 'site-input' || message.type === 'site-submit' ||
+        message.type === 'site-native-top' || message.type === 'site-native-action' || message.type === 'site-failed' ||
+        message.type === 'site-username')) {
+      action = orderSubmission(tabId, () => handle(message, sender));
+    } else {
+      action = message.type === 'unbind' ? updateProfile(() => handle(message, sender)) : handle(message, sender);
+    }
   }
   void action.then(
     (value) => respond({ value } satisfies Result<unknown>),
@@ -961,36 +1590,212 @@ chrome.runtime.onMessage.addListener((message: ExtensionRequest | WritePermissio
 });
 
 const navigationQueue = new Map<number, Promise<void>>();
-const navigationStarts = new Map<string, NavigationStart>();
+const navigationStarts = new Map<string, NavigationStart[]>();
+const failedTopStarts = new Map<number, NavigationStart>();
+const topRequests = new Map<number, { requestId: string; fingerprint: string; observedAt: number; origin: string;
+  documentId?: string; redirectFingerprint?: string | null; redirectSucceeded?: boolean }[]>();
+const pendingParentPosts = new Map<string, { documentId: string; tabId: number; origin: string; startedAt: number } | null>();
+const ajaxSuccesses = new Map<string, { tabId: number; frameId: number; origin: string; completedAt: number;
+  parentPosts?: { startedAt: number; completedAt: number }[];
+  timer: ReturnType<typeof setTimeout> }>();
+const documentResponses = new Map<string, number>();
 
 function navigationKey(event: { tabId: number; frameId: number }) {
   return `${event.tabId}:${event.frameId}`;
 }
 
+function rememberNavigationStarts(key: string, starts: NavigationStart[]) {
+  if (starts.length) navigationStarts.set(key, starts);
+  else navigationStarts.delete(key);
+}
+
+function matchesTopSubmission(login: TrackedLogin, start?: NavigationStart) {
+  if (!login.source.frameId || login.destination || login.topSubmissionAt === undefined ||
+      !start?.address || !start.fingerprint || login.topSubmissionAction !== start.address ||
+      start.observedAt < login.topSubmissionAt || start.observedAt - login.topSubmissionAt > 2500) return false;
+  const requests = (topRequests.get(login.source.tabId) ?? []).filter((request) =>
+    request.fingerprint === start.fingerprint && Math.abs(request.observedAt - start.observedAt) <= 1000);
+  return requests.length > 0 && requests.every((request) => request.origin === login.source.origin &&
+    (request.documentId === login.source.documentId || (login.uniqueSourceOrigin && login.source.origin !== login.source.topOrigin)));
+}
+
 function orderNavigation(tabId: number, handleNavigation: (login: TrackedLogin | undefined) => Promise<void>) {
   const previous = navigationQueue.get(tabId) ?? Promise.resolve();
-  const next = previous.then(async () => handleNavigation(await trackedLogin(tabId))).catch(() => undefined);
+  const next = previous.then(async () => {
+    await submissionQueue.get(tabId)?.catch(() => undefined);
+    await handleNavigation(await trackedLogin(tabId));
+  }).catch(() => undefined);
   navigationQueue.set(tabId, next);
   void next.then(() => {
     if (navigationQueue.get(tabId) === next) navigationQueue.delete(tabId);
   });
 }
 
+const requestFilter: chrome.webRequest.RequestFilter = { urls: ['https://*/*'], types: ['xmlhttprequest', 'main_frame', 'sub_frame'] };
+const ajaxFilter: chrome.webRequest.RequestFilter = { urls: requestFilter.urls, types: ['xmlhttprequest'] };
+const topRequestFilter: chrome.webRequest.RequestFilter = { urls: requestFilter.urls, types: ['main_frame'] };
+
+chrome.webRequest.onBeforeRequest.addListener((event) => {
+  const origin = secureOrigin(event.initiator);
+  if (event.tabId < 0 || event.frameId !== 0 || event.method !== 'POST' || !event.documentId ||
+      (event.documentLifecycle && event.documentLifecycle !== 'active') || pendingParentPosts.has(event.requestId)) return;
+  if (pendingParentPosts.size >= 1024) {
+    const oldest = pendingParentPosts.keys().next().value;
+    if (oldest !== undefined) pendingParentPosts.delete(oldest);
+  }
+  // Chrome keeps the request ID across redirects. Keep an ineligible first hop ineligible.
+  const post = origin && secureOrigin(event.url) === origin
+    ? { documentId: event.documentId, tabId: event.tabId, origin, startedAt: Date.now() }
+    : null;
+  pendingParentPosts.set(event.requestId, post);
+}, ajaxFilter);
+
+chrome.webRequest.onBeforeRedirect.addListener((event) => {
+  const post = pendingParentPosts.get(event.requestId);
+  if (post && secureOrigin(event.redirectUrl) !== post.origin) pendingParentPosts.set(event.requestId, null);
+}, ajaxFilter);
+
+chrome.webRequest.onErrorOccurred.addListener((event) => {
+  pendingParentPosts.delete(event.requestId);
+  if (event.type === 'main_frame') {
+    const request = topRequests.get(event.tabId)?.find((entry) => entry.requestId === event.requestId);
+    if (request) request.redirectSucceeded = false;
+  }
+}, requestFilter);
+
+chrome.webRequest.onBeforeRequest.addListener((event) => {
+  const origin = secureOrigin(event.initiator);
+  const fingerprint = navigationFingerprint(event.url);
+  if (event.tabId < 0 || !origin || !fingerprint) return;
+  const observedAt = Date.now();
+  const recent = (topRequests.get(event.tabId) ?? []).filter((request) => observedAt - request.observedAt < 10_000);
+  if (recent.some((request) => request.requestId === event.requestId)) return;
+  const requests = [...recent, { requestId: event.requestId, fingerprint, observedAt, origin, documentId: event.documentId }].slice(-12);
+  topRequests.set(event.tabId, requests);
+  setTimeout(() => {
+    if (topRequests.get(event.tabId) === requests) topRequests.delete(event.tabId);
+  }, 10_000);
+}, topRequestFilter);
+
+chrome.webRequest.onBeforeRedirect.addListener((event) => {
+  const request = topRequests.get(event.tabId)?.find((entry) => entry.requestId === event.requestId);
+  if (!request || request.redirectFingerprint === null) return;
+  const from = request.redirectFingerprint ?? request.fingerprint;
+  request.redirectSucceeded = false;
+  request.redirectFingerprint = navigationFingerprint(event.url) === from &&
+    secureOrigin(event.url) === request.origin && secureOrigin(event.redirectUrl) === request.origin
+    ? navigationFingerprint(event.redirectUrl) ?? null : null;
+}, topRequestFilter);
+
+chrome.webRequest.onHeadersReceived.addListener((event) => {
+  const request = topRequests.get(event.tabId)?.find((entry) => entry.requestId === event.requestId);
+  if (request?.redirectFingerprint && request.redirectFingerprint === navigationFingerprint(event.url)) {
+    request.redirectSucceeded = event.statusCode >= 200 && event.statusCode < 300;
+  }
+}, topRequestFilter);
+
+async function applyAjaxSuccess(login?: TrackedLogin) {
+  if (!login || login.onlyForFallback || login.navigationOnly || login.requestSucceeded || login.result || login.destination) return;
+  const { documentId, tabId, frameId = 0, origin } = login.source;
+  const completed = ajaxSuccesses.get(documentId);
+  if (!completed || completed.tabId !== tabId || completed.frameId !== frameId || completed.origin !== origin ||
+      completed.completedAt < Math.floor(login.submittedAt)) return;
+  const saved = await profile();
+  if (!await validSubmitter(saved, login) || await trackedLogin(tabId) !== login ||
+      login.requestSucceeded || login.result || login.destination) return;
+  login.requestSucceeded = true;
+  await rememberLogin(login).catch(() => undefined);
+  void notify(login.source, { type: 'site-request-completed', submissionId: login.id }).catch(() => undefined);
+  void inspectFrameExit(saved, login).catch(() => undefined);
+}
+
+chrome.webRequest.onCompleted.addListener((event) => {
+  const post = pendingParentPosts.get(event.requestId);
+  pendingParentPosts.delete(event.requestId);
+  if (!event.documentId || event.tabId < 0) return;
+  const documentId = event.documentId;
+  if (event.type !== 'xmlhttprequest') {
+    if (documentResponses.size >= 1024) return;
+    documentResponses.set(documentId, event.statusCode);
+    setTimeout(() => documentResponses.delete(documentId), 10_000);
+    orderNavigation(event.tabId, async (login) => {
+      if (login?.destination?.documentId !== documentId) return;
+      login.destinationHttpStatus = event.statusCode;
+      if (event.statusCode >= 400) await discardLogin(login);
+      else if (login.completed) await inspectNavigation(login);
+    });
+    return;
+  }
+  const origin = secureOrigin(event.initiator);
+  if (!origin || event.statusCode < 200 || event.statusCode >= 300 ||
+      (event.documentLifecycle && event.documentLifecycle !== 'active')) return;
+  const previous = ajaxSuccesses.get(documentId);
+  if (!previous && ajaxSuccesses.size >= 1024) {
+    const oldest = ajaxSuccesses.keys().next().value;
+    if (oldest !== undefined) {
+      clearTimeout(ajaxSuccesses.get(oldest)?.timer);
+      ajaxSuccesses.delete(oldest);
+    }
+  }
+  clearTimeout(previous?.timer);
+  const timer = setTimeout(() => ajaxSuccesses.delete(documentId), 120_000);
+  ajaxSuccesses.delete(documentId);
+  let parentPosts = previous?.parentPosts;
+  if (post && event.frameId === 0 && event.method === 'POST' &&
+      post.documentId === documentId && post.tabId === event.tabId && post.origin === origin && secureOrigin(event.url) === origin) {
+    const completedAt = Date.now();
+    const recent = parentPosts?.filter((request) => completedAt - request.completedAt <= reloadEvidenceLifetime) ?? [];
+    parentPosts = [...recent.slice(-31), { startedAt: post.startedAt, completedAt }];
+  }
+  ajaxSuccesses.set(documentId, {
+    tabId: event.tabId, frameId: event.frameId, origin, completedAt: event.timeStamp, parentPosts, timer,
+  });
+  orderNavigation(event.tabId, applyAjaxSuccess);
+}, requestFilter);
+
+function matchingParentPost(login: TrackedLogin, reloadObservedAt: number) {
+  const documentId = login.source.topDocumentId;
+  const completed = documentId ? ajaxSuccesses.get(documentId) : undefined;
+  return completed?.tabId === login.source.tabId && completed.frameId === 0 && completed.origin === login.source.topOrigin &&
+    !!completed.parentPosts?.some((post) => post.startedAt >= Math.ceil(login.submittedAt) &&
+      post.completedAt >= reloadObservedAt - 1500 && post.completedAt <= reloadObservedAt + rendererMessageGrace);
+}
+
+function deferSourceFrameCleanup(login: TrackedLogin, event: chrome.webNavigation.WebNavigationTransitionCallbackDetails,
+  topStarts: NavigationStart[]) {
+  const { source } = login;
+  if (event.url !== 'about:blank' || !source.frameId || event.frameId !== source.frameId ||
+      !source.parentDocumentId || event.parentDocumentId !== source.parentDocumentId ||
+      event.transitionQualifiers.some((qualifier) => qualifier === 'forward_back' || qualifier === 'from_address_bar')) return false;
+  if (login.parentReload && login.destination?.frameId === 0) return true;
+  if (login.destination || login.result || login.input || login.onlyForFallback ||
+      (!login.scriptSubmit && !login.requestSucceeded) || !source.topDocumentId) return false;
+  const reload = reloadReports.get(source.topDocumentId);
+  if (!reload || reload.source.tabId !== event.tabId || reload.source.frameId !== 0 || reload.source.origin !== source.topOrigin ||
+      reload.activationAt >= Math.floor(login.submittedAt) || reload.observedAt < Math.floor(login.submittedAt)) return false;
+  const expiresAt = reload.observedAt + reloadEvidenceLifetime;
+  if (Date.now() >= expiresAt || !topStarts.some((start) => start.browserTime <= event.timeStamp &&
+      start.observedAt >= Math.floor(login.submittedAt) && start.fingerprint === reload.fingerprint &&
+      Math.abs(start.observedAt - reload.observedAt) <= 1500)) return false;
+  recordLoginTrace(event.tabId, 'navigation-source-cleanup-deferred');
+  setTimeout(() => orderNavigation(event.tabId, async (current) => {
+    if (current === login && !login.destination && !login.result) await discardLogin(login);
+  }), Math.max(0, expiresAt - Date.now()));
+  return true;
+}
+
 chrome.webNavigation.onBeforeNavigate.addListener((event) => {
   const observedAt = Date.now();
   const key = navigationKey(event);
-  const earlier = navigationStarts.get(key);
-  const start = earlier && observedAt - earlier.observedAt < 10_000 ? earlier : {
+  const start = {
     address: navigationAddress(event.url), fingerprint: navigationFingerprint(event.url), browserTime: event.timeStamp, observedAt,
   };
-  if (start !== earlier) {
-    navigationStarts.set(key, start);
-    setTimeout(() => {
-      if (navigationStarts.get(key) === start) navigationStarts.delete(key);
-    }, 10_000);
-  }
+  const recent = (navigationStarts.get(key) ?? []).filter((entry) => observedAt - entry.observedAt < 10_000);
+  rememberNavigationStarts(key, [...recent.slice(-7), start]);
+  setTimeout(() => rememberNavigationStarts(key, (navigationStarts.get(key) ?? []).filter((entry) => entry !== start)), 10_000);
   orderNavigation(event.tabId, async (login) => {
-    if (!login || event.frameId !== (login.source.frameId ?? 0)) return;
+    if (!login || event.frameId !== (login.source.frameId ?? 0) ||
+        start.observedAt < Math.floor(login.submittedAt)) return;
     if (login.result && (login.declaredPhase !== 'authorized' || login.declaredReturned)) return discardLogin(login);
     login.result = undefined;
     const from = login.destination ?? login.source;
@@ -1003,50 +1808,163 @@ chrome.webNavigation.onBeforeNavigate.addListener((event) => {
 chrome.webNavigation.onCommitted.addListener((event) => {
   const committedAt = Date.now();
   const key = navigationKey(event);
-  const start = navigationStarts.get(key);
-  navigationStarts.delete(key);
-  const step = usernameSteps.get(event.tabId);
-  if (step && (step.source.frameId ?? 0) === event.frameId && step.source.documentId !== event.documentId) {
-    if (!step.next && Date.now() < step.expiresAt && event.transitionType === 'form_submit' &&
-        !event.transitionQualifiers.includes('forward_back') && navigationAddress(event.url) === step.address) {
-      step.next = event.documentId;
-    } else {
-      usernameSteps.delete(event.tabId);
+  const starts = navigationStarts.get(key) ?? [];
+  const topStarts = event.frameId > 0 ? navigationStarts.get(navigationKey({ tabId: event.tabId, frameId: 0 })) ?? [] : [];
+  const committedFingerprint = navigationFingerprint(event.url);
+  const committedStart = starts.filter((entry) => entry.browserTime <= event.timeStamp &&
+    entry.fingerprint === committedFingerprint).at(-1);
+  if (committedStart) rememberNavigationStarts(key, starts.filter((entry) => entry !== committedStart));
+  const previous = usernameDocuments.get(key);
+  if (previous && previous.id !== event.documentId) {
+    const prohibited = event.transitionQualifiers.some((value) => value === 'forward_back' || value === 'from_address_bar');
+    const isForm = event.transitionType === 'form_submit';
+    const manualSubframe = event.frameId !== 0 && event.transitionType === 'manual_subframe';
+    const clientRedirect = event.transitionQualifiers.includes('client_redirect');
+    const navigation = prohibited || (!isForm && !manualSubframe && !clientRedirect) ? undefined : {
+      from: previous.id, to: event.documentId, origin: secureOrigin(event.url), address: navigationAddress(event.url),
+      observedAt: committedAt, isForm, manualSubframe, clientRedirect,
+    };
+    rememberUsernameDocument(key, event.documentId);
+    if (navigation?.origin) rememberUsernameArrival(event.tabId, navigation);
+    else usernameArrivals.get(event.tabId)?.delete(event.documentId);
+    const steps = usernameSteps.get(event.tabId);
+    if (steps) {
+      for (const [fieldKey, step] of steps) {
+        if ((step.source.frameId ?? 0) !== event.frameId) continue;
+        if (step.next) {
+          if (step.next === event.documentId && !navigation) steps.delete(fieldKey);
+          continue;
+        }
+        const next = usernameDestination(step, navigation);
+        if (next) step.next = next;
+        else steps.delete(fieldKey);
+      }
+      if (!steps.size) usernameSteps.delete(event.tabId);
     }
   }
   orderNavigation(event.tabId, async (initialLogin) => {
     let login = initialLogin;
     const origin = secureOrigin(event.url);
+    const serverRedirect = event.transitionQualifiers.includes('server_redirect');
+    const browserInitiated = event.transitionQualifiers.some((qualifier) =>
+      qualifier === 'from_address_bar' || qualifier === 'forward_back');
+    let reloadStart: NavigationStart | undefined;
+    let reloadRejection: string | undefined;
+    function canMoveParentResult(candidate: TrackedLogin) {
+      const { source, result } = candidate;
+      return event.frameId === 0 && !!source.frameId && origin === source.topOrigin && !!result &&
+        !candidate.destination && !candidate.declaredPhase && !candidate.presented && result.tabId === source.tabId &&
+        ((result.frameId === 0 && result.documentId === source.topDocumentId && result.origin === source.topOrigin) ||
+          (result.frameId === source.frameId && result.documentId === source.documentId && result.origin === source.origin));
+    }
+    function traceRejection(candidate: TrackedLogin, code: string) {
+      let reason = reloadRejection;
+      if (!reason && (!origin || !event.documentId)) reason = 'navigation-commit-unavailable';
+      if (!reason && event.frameId === 0 && candidate.source.frameId && origin !== candidate.source.topOrigin) {
+        reason = 'navigation-top-origin-changed';
+      }
+      if (!reason && (candidate.destination || candidate.declaredPhase || candidate.result)) reason = 'navigation-with-prior-result';
+      if (reason) recordLoginTrace(event.tabId, reason);
+      recordLoginTrace(event.tabId, code);
+    }
     function declaredKey(candidate: TrackedLogin) {
       const from = candidate.destination ?? candidate.source;
-      const fingerprint = (candidate.attempt ?? start)?.fingerprint;
+      const fingerprint = (startFor(candidate) ?? candidate.attempt)?.fingerprint;
       return fingerprint && declaredNavigationKey(from.documentId, candidate.destination ? undefined : candidate.id, fingerprint);
     }
     function reportFor(candidate: TrackedLogin) {
       const from = candidate.destination ?? candidate.source;
-      const observed = navigationReports.get(from.documentId);
+      const parent = !candidate.destination && event.frameId === 0 && from.frameId !== 0;
+      const documentId = parent ? candidate.source.topDocumentId : from.documentId;
+      const observed = documentId && navigationReports.get(documentId);
       return observed && Date.now() - observed.observedAt < 10_000 &&
         observed.source.tabId === event.tabId && observed.source.frameId === event.frameId &&
-        observed.source.origin === from.origin && observed.submissionId === (candidate.destination ? undefined : candidate.id)
+        observed.source.origin === (parent ? candidate.source.topOrigin : from.origin) &&
+        observed.submissionId === (parent || candidate.destination ? undefined : candidate.id)
         ? observed : undefined;
     }
+    function startFor(candidate: TrackedLogin) {
+      const current = starts.filter((entry) => entry.browserTime <= event.timeStamp &&
+        entry.observedAt >= Math.floor(candidate.submittedAt) && committedAt - entry.observedAt < 10_000);
+      if (event.transitionQualifiers.includes('server_redirect')) {
+        const report = reportFor(candidate);
+        const matching = current.filter((entry) => report
+          ? entry.fingerprint === report.fingerprint && Math.abs(report.observedAt - entry.observedAt) <= 1000
+          : !hasOlderStart(candidate) && !!entry.address && candidate.actions.includes(entry.address));
+        if (matching.length) return matching.at(-1);
+      }
+      return current.filter((entry) => entry.fingerprint === committedFingerprint).at(-1);
+    }
+    function hasOlderStart(candidate: TrackedLogin) {
+      return starts.some((entry) => entry.browserTime <= event.timeStamp &&
+        entry.observedAt < Math.floor(candidate.submittedAt) && committedAt - entry.observedAt < 10_000);
+    }
+    function identifyReload(candidate: TrackedLogin, timelyStart: NavigationStart | undefined, sourceFrame: boolean, parentFrame: boolean) {
+      if (candidate.destination || candidate.declaredPhase || (!sourceFrame && !parentFrame)) return;
+      const reloadDocument = parentFrame ? candidate.source.topDocumentId : candidate.source.documentId;
+      const reload = reloadDocument ? reloadReports.get(reloadDocument) : undefined;
+      if (!reload) return 'renderer-reload-report-unavailable';
+      if (reload.source.tabId !== event.tabId || (!parentFrame && reload.submissionId !== candidate.id) ||
+          reload.observedAt < Math.floor(candidate.submittedAt)) return 'renderer-reload-submission-mismatch';
+      if (parentFrame && reload.activationAt >= Math.floor(candidate.submittedAt)) return 'renderer-reload-parent-interacted';
+      if (parentFrame && !candidate.requestSucceeded &&
+          (candidate.input || (!candidate.scriptSubmit && event.transitionType !== 'reload') ||
+            (reload.observedAt - candidate.submittedAt > 10_000 && !(candidate.scriptSubmit && matchingParentPost(candidate, reload.observedAt))))) {
+        return 'renderer-reload-submission-unconfirmed';
+      }
+      // A renderer reload initiated by the callback can commit as a link/client redirect.
+      const rendererReload = event.transitionType === 'reload' ||
+        (event.transitionType === 'link' && event.transitionQualifiers.includes('client_redirect'));
+      if (!rendererReload || browserInitiated) return 'renderer-reload-transition-unmatched';
+      const matchesReloadStart = (start: NavigationStart) => start.fingerprint === reload.fingerprint &&
+        Math.abs(reload.observedAt - start.observedAt) <= 1500;
+      if (parentFrame && serverRedirect) {
+        const matching = starts.filter((start) => start.browserTime <= event.timeStamp &&
+          start.observedAt >= Math.floor(candidate.submittedAt) && matchesReloadStart(start));
+        if (matching.length !== 1) return 'renderer-reload-start-unmatched';
+        const start = matching[0];
+        const redirects = topRequests.get(event.tabId)?.filter((request) => request.origin === reload.source.origin &&
+          request.fingerprint === start.fingerprint && Math.abs(request.observedAt - start.observedAt) <= 1000);
+        if (redirects?.length !== 1 || !redirects[0].redirectSucceeded ||
+            redirects[0].redirectFingerprint !== committedFingerprint) return 'renderer-reload-redirect-unmatched';
+        reloadStart = start;
+        return;
+      }
+      if (!timelyStart || !matchesReloadStart(timelyStart)) return 'renderer-reload-start-unmatched';
+      if (reload.fingerprint !== committedFingerprint) return 'renderer-reload-address-unmatched';
+      reloadStart = timelyStart;
+    }
     function transitionFor(candidate?: TrackedLogin) {
-      if (!candidate || candidate.result || candidate.source.documentId === event.documentId ||
-          event.frameId !== (candidate.source.frameId ?? 0)) return;
-      const timelyStart = start && committedAt - start.observedAt < 10_000 ? start : undefined;
+      reloadStart = undefined;
+      reloadRejection = undefined;
+      if (!candidate || (candidate.result && !canMoveParentResult(candidate)) || candidate.source.documentId === event.documentId) return;
+      const timelyStart = startFor(candidate);
+      const sourceFrame = event.frameId === (candidate.source.frameId ?? 0);
+      const parentFrame = event.frameId === 0 && !sourceFrame && origin === candidate.source.topOrigin;
+      reloadRejection = identifyReload(candidate, timelyStart, sourceFrame, parentFrame);
+      if (reloadStart) return 'renderer-reload';
+      if (candidate.result || (starts.length && !timelyStart)) return;
+      if (!sourceFrame) {
+        if (event.frameId === 0 && matchesTopSubmission(candidate, timelyStart) &&
+            linkedTransition(candidate, event, committedAt, undefined, timelyStart) === 'form') return 'form';
+        if (parentFrame && !candidate.destination &&
+            linkedTransition(candidate, event, committedAt, reportFor(candidate), timelyStart) === 'script') return 'script';
+        return;
+      }
       const declared = linkedDeclaredTransition(candidate, event, committedAt, timelyStart);
       const key = declared && declaredKey(candidate);
       if (declared || candidate.declaredPhase) return key && !abortedDeclaredNavigations.has(key) ? declared : undefined;
       return linkedTransition(candidate, event, committedAt, reportFor(candidate), timelyStart);
     }
     let transition = transitionFor(login);
-    if ((transition !== 'form' || login?.destination) && origin && event.documentId &&
-        ['link', 'form_submit', 'manual_subframe'].includes(event.transitionType) &&
-        (!login || (event.frameId === (login.source.frameId ?? 0) && !login.result)) &&
-        !event.transitionQualifiers.some((qualifier) => qualifier === 'from_address_bar' || qualifier === 'forward_back')) {
+    if ((!transition || login?.input || login?.destination) && origin && event.documentId &&
+        (!login || ((event.frameId === (login.source.frameId ?? 0) || event.frameId === 0) &&
+          (!login.result || canMoveParentResult(login)))) &&
+        !browserInitiated) {
       // Browser events and renderer messages can reach the worker in either order.
-      const wait = committedAt + 250 - Date.now();
+      const wait = committedAt + rendererMessageGrace - Date.now();
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      await submissionQueue.get(event.tabId)?.catch(() => undefined);
       login = await trackedLogin(event.tabId);
       transition = transitionFor(login);
     }
@@ -1055,20 +1973,33 @@ chrome.webNavigation.onCommitted.addListener((event) => {
       return;
     }
     if (login.source.documentId === event.documentId) return;
-    if (event.frameId !== (login.source.frameId ?? 0)) {
-      if (event.frameId === 0 && login.source.topDocumentId !== event.documentId) await discardLogin(login);
+    if (!transition && deferSourceFrameCleanup(login, event, topStarts)) return;
+    const olderNavigation = committedStart ? committedStart.observedAt < Math.floor(login.submittedAt) :
+      event.transitionQualifiers.includes('server_redirect') && hasOlderStart(login);
+    if (!transition && olderNavigation &&
+        starts.some((entry) => entry !== committedStart && entry.observedAt >= Math.floor(login.submittedAt))) return;
+    if (event.frameId !== (login.source.frameId ?? 0) && !(transition && event.frameId === 0)) {
+      if (event.frameId === 0 && login.source.topDocumentId !== event.documentId) {
+        traceRejection(login, 'navigation-association-rejected');
+        await discardLogin(login);
+      }
       return;
     }
-    if (!origin || !event.documentId || !transition || login.result) {
-      recordLoginTrace(event.tabId, 'navigation-association-rejected');
+    if (!origin || !event.documentId || !transition || (login.result && !canMoveParentResult(login))) {
+      traceRejection(login, 'navigation-association-rejected');
       return discardLogin(login);
     }
     const location = await resultLocation(event.url);
-    if (await trackedLogin(event.tabId) !== login || login.result) return;
+    if (await trackedLogin(event.tabId) !== login) return;
+    if (login.result && !canMoveParentResult(login)) return;
     transition = transitionFor(login);
     if (!transition) {
-      recordLoginTrace(event.tabId, 'navigation-association-lost');
+      traceRejection(login, 'navigation-association-lost');
       return discardLogin(login);
+    }
+    const acceptedStart = transition === 'renderer-reload' ? reloadStart : startFor(login);
+    if (acceptedStart && acceptedStart !== committedStart) {
+      rememberNavigationStarts(key, (navigationStarts.get(key) ?? []).filter((entry) => entry !== acceptedStart));
     }
     const report = transition === 'script' || (transition === 'form' && login.destination) ? reportFor(login) : undefined;
     if (report) {
@@ -1082,14 +2013,22 @@ chrome.webNavigation.onCommitted.addListener((event) => {
       login.declaredReturned = true;
       login.declaredReturnFromDocumentId = login.destination?.documentId;
     }
-    if (transition !== 'form' && transition !== 'script') {
+    if (transition.startsWith('declared-')) {
       const key = declaredKey(login);
       if (key) (login.declaredNavigationKeys ??= []).push(key);
     }
-    login.requireAuthentication ||= transition !== 'form' || origin !== login.source.origin;
+    login.requireAuthentication ||= transition.startsWith('declared-');
+    login.parentReload = transition === 'renderer-reload' && event.frameId === 0 && !!login.source.frameId;
+    if (login.parentReload) {
+      if (login.result) recordLoginTrace(event.tabId, 'parent-reload-result-transferred');
+      login.result = undefined;
+      login.frameExit = false;
+    }
     login.destination = { tabId: event.tabId, documentId: event.documentId, origin, frameId: event.frameId,
       topOrigin: login.source.topOrigin, topDocumentId: login.source.topDocumentId };
+    login.destinationStartedAt = acceptedStart?.observedAt ?? committedAt;
     login.destinationLocation = location;
+    login.destinationHttpStatus = documentResponses.get(event.documentId);
     recordLoginTrace(event.tabId, transition === 'form' ? 'navigation-form-associated' :
       transition === 'script' ? 'navigation-script-associated' : transition);
     login.completed = false;
@@ -1100,15 +2039,24 @@ chrome.webNavigation.onCommitted.addListener((event) => {
 
 chrome.webNavigation.onCompleted.addListener((event) => {
   orderNavigation(event.tabId, async (login) => {
-    if (!login || login.destination?.documentId !== event.documentId || (login.declaredPhase && login.attempt)) return;
+    if (!login || (login.declaredPhase && login.attempt)) return;
+    if (login.destination?.documentId !== event.documentId) {
+      if (login.parentReload && login.completed && event.frameId > 0 && navigationAddress(event.url) === login.sourceAddress) {
+        void inspectNavigation(login).catch(() => undefined);
+      }
+      return;
+    }
     login.completed = true;
+    login.destinationHttpStatus ??= documentResponses.get(event.documentId);
     await rememberLogin(login);
     void inspectNavigation(login).catch(() => undefined);
   });
 });
 
 function sameDocumentNavigation(event: chrome.webNavigation.WebNavigationTransitionCallbackDetails, history = false) {
+  const observedAt = Date.now();
   orderNavigation(event.tabId, async (login) => {
+    if (login && observedAt < Math.floor(login.submittedAt)) return;
     if (login && (login.result?.documentId === event.documentId ||
         (login.declaredPhase && login.destination?.documentId === event.documentId))) {
       const location = history && !event.transitionQualifiers.includes('forward_back') &&
@@ -1128,7 +2076,7 @@ function sameDocumentNavigation(event: chrome.webNavigation.WebNavigationTransit
     }
     if (login?.source.documentId === event.documentId &&
         !event.transitionQualifiers.includes('forward_back') && !event.transitionQualifiers.includes('from_address_bar')) {
-      void notify(login.source, { type: 'site-route', submissionId: login.id, url: event.url }).catch(() => undefined);
+      void notify(login.source, { type: 'site-route', submissionId: login.id, url: event.url, history }).catch(() => undefined);
     }
     if (login?.destination?.documentId === event.documentId) {
       login.destinationLocation = await resultLocation(event.url);
@@ -1141,9 +2089,21 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((event) => sameDocumentNa
 chrome.webNavigation.onReferenceFragmentUpdated.addListener((event) => sameDocumentNavigation(event));
 
 chrome.webNavigation.onErrorOccurred.addListener((event) => {
-  navigationStarts.delete(navigationKey(event));
+  const key = navigationKey(event);
+  const starts = navigationStarts.get(key) ?? [];
+  const fingerprint = navigationFingerprint(event.url);
+  const start = starts.find((entry) => entry.browserTime <= event.timeStamp && entry.fingerprint === fingerprint);
+  if (!start) return;
+  rememberNavigationStarts(key, starts.filter((entry) => entry !== start));
+  if (event.frameId === 0) {
+    failedTopStarts.set(event.tabId, start);
+    setTimeout(() => {
+      if (failedTopStarts.get(event.tabId) === start) failedTopStarts.delete(event.tabId);
+    }, 2500);
+  }
   orderNavigation(event.tabId, async (login) => {
-    if (login && event.frameId === (login.source.frameId ?? 0)) {
+    if (login && ((login.attempt?.browserTime === start.browserTime && event.frameId === (login.source.frameId ?? 0)) ||
+        (event.frameId === 0 && matchesTopSubmission(login, start)))) {
       recordLoginTrace(event.tabId, 'navigation-failed');
       await discardLogin(login);
     }
@@ -1152,7 +2112,7 @@ chrome.webNavigation.onErrorOccurred.addListener((event) => {
 
 function showActiveLogin(tabId: number) {
   void trackedLogin(tabId).then(async (login) => {
-    if (login?.hintId && !login.presented) await presentBrowserHint(await profile(), login);
+    if (login?.hintId && !login.presented) await presentBrowserHint(await profile(), login, login.autoPresented === false);
     if (!login) {
       await restoreToolbar(tabId);
       await forgetExpiredLogin(tabId);
@@ -1183,7 +2143,14 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   stopLoginTrace(tabId);
   usernameSteps.delete(tabId);
-  void profile().then(async ({ binding }) => {
+  usernameArrivals.delete(tabId);
+  for (const key of usernameDocuments.keys()) {
+    if (key.startsWith(`${tabId}:`)) usernameDocuments.delete(key);
+  }
+  failedTopStarts.delete(tabId);
+  topRequests.delete(tabId);
+  void orderSubmission(tabId, async () => {
+    const { binding } = await profile();
     await forgetLogin(tabId);
     if (binding) await vault({ type: 'pending-dismiss', tabId }, binding);
   }).catch(() => undefined);

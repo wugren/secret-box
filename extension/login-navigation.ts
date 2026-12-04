@@ -15,10 +15,19 @@ export interface TrackedLogin {
   staged: boolean;
   input?: boolean;
   navigationOnly?: boolean;
-  parentFrames?: number[];
-  parentAuthenticatedBefore?: boolean;
+  topSubmissionAt?: number;
+  topSubmissionAction?: string;
+  onlyForFallback?: boolean;
   frameExit?: boolean;
+  frameExitReported?: boolean;
+  siblingFrameIds?: number[];
+  uniqueSourceOrigin?: boolean;
   signature?: LoginSignature;
+  usernameStep?: 'marked';
+  scriptSubmit?: boolean;
+  sourceAddress?: string;
+  parentReload?: boolean;
+  accountHashBeforeStep?: string;
   actions: string[];
   sourceRouteChanged?: boolean;
   declaredAuth?: DeclaredAuth;
@@ -29,11 +38,16 @@ export interface TrackedLogin {
   attempt?: NavigationStart & { from: string };
   requireAuthentication?: boolean;
   destination?: DocumentTarget;
+  destinationStartedAt?: number;
   destinationLocation?: ResultLocation;
   completed?: boolean;
+  destinationHttpStatus?: number;
+  requestSucceeded?: boolean;
   result?: DocumentTarget;
   hintId?: string;
   presented?: boolean;
+  autoPresented?: boolean;
+  autoNewPresented?: boolean;
 }
 
 const prefix = 'login-navigation:';
@@ -43,7 +57,7 @@ const restored = chrome.storage.session.get(null).then((entries) => {
   for (const [name, value] of Object.entries(entries)) {
     if (!name.startsWith(prefix)) continue;
     const login = value as TrackedLogin;
-    if (login?.source && name === key(login.source.tabId)) {
+    if (login?.source && login.signature?.formId && name === key(login.source.tabId)) {
       tracked.set(login.source.tabId, login);
     } else {
       void chrome.storage.session.remove(name).catch(() => undefined);
@@ -64,19 +78,24 @@ export function loginExpiresAt(login: TrackedLogin) {
 export async function trackLogin(login: TrackedLogin) {
   await restored;
   const previous = tracked.get(login.source.tabId);
-  if (Date.now() >= loginExpiresAt(login) ||
+  if (!login.staged || Date.now() >= loginExpiresAt(login) ||
       (previous?.submittedAt ?? 0) > login.submittedAt) return false;
   if (!login.input && previous?.input && !previous.result &&
-      previous.source.documentId === login.source.documentId && previous.source.formId === login.source.formId &&
+      previous.source.documentId === login.source.documentId && previous.signature?.formId === login.signature?.formId &&
       previous.epoch.revision === login.epoch.revision && login.actions.some((action) => previous.actions.includes(action))) {
-    login.attempt = previous.attempt;
-    login.destination = previous.destination;
-    login.completed = previous.completed;
-    login.destinationLocation = previous.destinationLocation;
-    login.requireAuthentication = previous.requireAuthentication;
+    const submittedAt = Math.floor(login.submittedAt);
+    if (previous.attempt && previous.attempt.observedAt >= submittedAt) login.attempt = previous.attempt;
+    if (previous.destination && previous.destinationStartedAt !== undefined && previous.destinationStartedAt >= submittedAt) {
+      login.destination = previous.destination;
+      login.destinationStartedAt = previous.destinationStartedAt;
+      login.completed = previous.completed;
+      login.destinationLocation = previous.destinationLocation;
+      login.destinationHttpStatus = previous.destinationHttpStatus;
+      login.requireAuthentication = previous.requireAuthentication;
+    }
   }
   tracked.set(login.source.tabId, login);
-  await rememberLogin(login);
+  await rememberLogin(login).catch(() => undefined);
   return true;
 }
 
@@ -141,14 +160,14 @@ export function linkedDeclaredTransition(login: TrackedLogin, details: chrome.we
   committedAt: number, start?: NavigationStart) {
   const declaration = login.declaredAuth;
   const from = login.destination ?? login.source;
-  const attempt = login.attempt ?? start;
+  const attempt = start ?? login.attempt;
   if (!declaration || login.input || login.sourceRouteChanged || from.frameId !== 0 || details.frameId !== 0 ||
       details.transitionQualifiers.some((qualifier) => qualifier === 'from_address_bar' || qualifier === 'forward_back') ||
       !['link', 'form_submit'].includes(details.transitionType) ||
       !attempt?.fingerprint || attempt.observedAt < login.submittedAt || attempt.browserTime > details.timeStamp ||
       committedAt - attempt.observedAt >= 10_000 ||
       attempt.fingerprint !== navigationFingerprint(details.url) ||
-      (login.attempt && login.attempt.from !== from.documentId)) return;
+      (!start && login.attempt && login.attempt.from !== from.documentId)) return;
   if (!login.declaredPhase && !login.destination && isDeclaredService(declaration, details.url)) return 'declared-service';
   if (login.declaredPhase === 'service' && isDeclaredAuthorization(declaration, details.url)) return 'declared-authorized';
   if (login.declaredPhase === 'authorized' && !login.declaredReturned && details.transitionType === 'link' &&
@@ -163,19 +182,21 @@ export function linkedTransition(login: TrackedLogin, details: chrome.webNavigat
   const qualifiers = details.transitionQualifiers;
   if (qualifiers.includes('from_address_bar') || qualifiers.includes('forward_back')) return;
   const from = login.destination ?? login.source;
-  if (login.attempt && login.attempt.from !== from.documentId) return;
-  const attempt = login.attempt ?? start;
-  if (attempt && attempt.browserTime > details.timeStamp) return;
+  if (!start && login.attempt && login.attempt.from !== from.documentId) return;
+  const attempt = start ?? login.attempt;
+  if (attempt && (attempt.browserTime > details.timeStamp || attempt.observedAt < Math.floor(login.submittedAt))) return;
+  const committedFingerprint = navigationFingerprint(details.url);
+  if (attempt && !qualifiers.includes('server_redirect') && attempt.fingerprint !== committedFingerprint) return;
   const committedAddress = navigationAddress(details.url);
   const address = attempt?.address ?? committedAddress;
   if (!address) return;
-  const committedFingerprint = report && navigationFingerprint(details.url);
   const reported = report?.address === address &&
     report.fingerprint === (attempt ? attempt.fingerprint : committedFingerprint) &&
     (attempt ? Math.abs(report.observedAt - attempt.observedAt) <= 1000
       : report.observedAt >= committedAt - 10_000 && report.observedAt <= committedAt + 1000) &&
     (report.fingerprint === committedFingerprint || qualifiers.includes('server_redirect'));
   if (details.transitionType === 'form_submit') {
+    if (login.input && !login.navigationOnly) return;
     if (login.destination ? reported && report?.challenge : login.actions.includes(address)) return 'form';
     return;
   }
@@ -183,7 +204,9 @@ export function linkedTransition(login: TrackedLogin, details: chrome.webNavigat
   if (details.transitionType === 'manual_subframe' && login.source.frameId &&
       details.frameId === login.source.frameId && attempt && !login.input) {
     if (login.destination ? reported && report?.challenge : login.actions.includes(address)) return 'form';
-    return;
   }
-  if (!login.input && details.transitionType === 'link' && reported && !report?.nativeQuery) return 'script';
+  if (reported && !report?.nativeQuery && details.transitionType !== 'reload') return 'script';
+  if (!login.destination && !login.input && details.frameId === from.frameId && login.attempt?.from === from.documentId &&
+      attempt?.browserTime === login.attempt.browserTime && qualifiers.includes('client_redirect') &&
+      details.transitionType !== 'link' && details.transitionType !== 'reload') return 'script';
 }

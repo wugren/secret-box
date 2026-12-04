@@ -75,10 +75,18 @@ elif len(sys.argv) == 3 and sys.argv[1] == "package":
 elif sys.argv[1:] == ["browser"]:
     run_npm("ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=test_dir)
     run_npm("test", "--", "launch.spec.mjs", cwd=test_dir)
-elif sys.argv[1:] in (["extension"], ["extension-navigation"]):
+elif sys.argv[1:2] in (["extension"], ["extension-navigation"], ["extension-all"]):
     run_npm("run", "build:extension")
     run_npm("ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=test_dir)
-    spec = "extension-navigation.spec.mjs" if sys.argv[1] == "extension-navigation" else "extension.spec.mjs"
-    run_npm("exec", "--", "playwright", "test", spec, "--workers", "3", cwd=test_dir)
+    specs = {
+        "extension": ["extension.spec.mjs"],
+        "extension-navigation": ["extension-navigation.spec.mjs"],
+        "extension-all": ["extension.spec.mjs", "extension-navigation.spec.mjs"],
+    }[sys.argv[1]]
+    node = shutil.which("node")
+    if not node:
+        raise SystemExit("node is required.")
+    cli = test_dir / "node_modules" / "playwright" / "cli.js"
+    subprocess.run([node, str(cli), "test", *specs, "--workers", "3", *sys.argv[2:]], cwd=test_dir, check=True)
 else:
-    raise SystemExit("Usage: run.py build | web | package [--built | PIKG] | browser | extension | extension-navigation")
+    raise SystemExit("Usage: run.py build | web | package [--built | PIKG] | browser | (extension | extension-navigation | extension-all) [Playwright options]")
