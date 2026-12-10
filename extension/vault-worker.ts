@@ -29,6 +29,7 @@ interface Pending {
   onlyForFallback?: boolean;
   succeeded?: boolean;
   usernameEdited?: boolean;
+  promptEdited?: boolean;
   accountBeforeStep?: string;
   generatedId?: string;
   epoch: SiteEpoch;
@@ -51,6 +52,7 @@ interface Hint {
   versions?: Map<string, string>;
   browser?: boolean;
   generate?: boolean;
+  saveOfferId?: string;
 }
 
 let binding: Binding | null = null;
@@ -336,16 +338,18 @@ function getHint(id: string): Hint {
   return hint;
 }
 
-function hintFor(target: Target, epoch: SiteEpoch, pending?: Pending, focusId?: string, browser?: boolean, generate?: boolean): string {
+function hintFor(target: Target, epoch: SiteEpoch, pending?: Pending, focusId?: string, browser?: boolean, generate?: boolean,
+  saveOffer = false): string {
   for (const [id, hint] of hints) {
     if (hint.target.tabId === target.tabId && hint.target.documentId === target.documentId &&
         hint.target.origin === target.origin && hint.target.formId === target.formId && hint.pending === pending && hint.focusId === focusId && hint.browser === browser &&
-        hint.generate === generate && hint.expiresAt > Date.now() && sameSiteEpoch(hint.epoch, epoch)) return id;
+        hint.generate === generate && !!hint.saveOfferId === saveOffer && hint.expiresAt > Date.now() && sameSiteEpoch(hint.epoch, epoch)) return id;
   }
   const id = newUuid();
   const createdAt = Date.now();
   const expires = pending?.expiresAt ?? createdAt + HINT_TTL;
-  hints.set(id, { target, epoch, pending, focusId, createdAt, expiresAt: expires, browser, generate });
+  hints.set(id, { target, epoch, pending, focusId, createdAt, expiresAt: expires, browser, generate,
+    saveOfferId: saveOffer ? id : undefined });
   setTimeout(() => hints.delete(id), Math.max(0, expires - Date.now()));
   return id;
 }
@@ -402,14 +406,14 @@ async function hintView(hint: Hint): Promise<HintView> {
   }
   if (pending.result?.state === 'unknown' || pending.result?.state === 'saved') {
     return { kind: 'save', action: pending.mode ?? 'new', updates: [], account: pending.credentials.account,
-      origin: target.origin, result: pending.result };
+      origin: target.origin, result: pending.result, saveOffer: hint.saveOfferId ? true : undefined };
   }
   const { action, updates } = await classify(pending);
   checkPending(hint, revision);
   hint.versions = new Map(updates.map(({ id, recordVersion }) => [id, recordVersion]));
   return { kind: 'save', action, updates: updates.map(accountChoice),
     canEditPassword: !!session && !session.isLocked && Date.now() < expiresAt,
-    account: pending.credentials.account, origin: target.origin, result: pending.result };
+    account: pending.credentials.account, origin: target.origin, result: pending.result, saveOffer: hint.saveOfferId ? true : undefined };
 }
 
 function clearPending(id: number) {
@@ -444,7 +448,7 @@ async function authorizeWrite(hint: Hint, expected: number, automatic: boolean) 
     const timer = setTimeout(() => { permits.delete(permit); resolve(false); }, 5000);
     permits.set(permit, (value) => { clearTimeout(timer); resolve(value); });
     self.postMessage({ permit, binding, target: hint.target, epoch: hint.epoch,
-      submissionId: pending.id, browser: !!hint.browser, automatic });
+      submissionId: pending.id, browser: !!hint.browser, automatic, saveOfferHintId: hint.saveOfferId });
   });
   checkPending(hint, expected);
   if (!allowed) throw new Error('站点授权或原登录页面已变化');
@@ -750,6 +754,7 @@ async function handle(command: VaultCommand): Promise<unknown> {
       if (pending.target.origin !== command.target.origin ||
           !sameSiteEpoch(command.epoch, pending.epoch) || !sameSiteEpoch(command.epoch, siteEpoch(policy, command.target.origin))) return null;
       const sameDocument = pending.target.documentId === command.target.documentId;
+      if (command.manual && !sameDocument && command.submissionId !== pending.id) return null;
       if (!sameDocument && command.outcome === 'login-form') {
         clearTab(command.target.tabId);
         return null;
@@ -770,18 +775,29 @@ async function handle(command: VaultCommand): Promise<unknown> {
       return hintFor({ ...command.target, formId: '' }, command.epoch, pending);
     }
     case 'submission-confirm': {
-      const { target, epoch, submissionId } = command;
+      const { target, epoch, submissionId, saveOffer } = command;
       const pending = pendingByTab.get(target.tabId);
       if (!pending || (pending.onlyForFallback && !command.manual) || pending.id !== submissionId || pending.expiresAt <= Date.now() ||
           pending.target.documentId !== target.documentId || pending.target.origin !== target.origin ||
           !sameSiteEpoch(epoch, pending.epoch) || !sameSiteEpoch(epoch, siteEpoch(policy, target.origin))) return { kind: 'unavailable' };
+      function manualPending() {
+        return !!pending && (!!pending.result || pending.promptEdited ||
+          (saveOffer && Array.from(hints.values()).some((hint) =>
+            hint.pending === pending && !hint.browser && hint.expiresAt > Date.now())));
+      }
+      if ((command.paypalVerifiedReturn || command.saveOffer) && !command.manual) {
+        if (pending.result?.state === 'saved') return { kind: 'duplicate' };
+        if (manualPending()) return { kind: 'manual-pending' };
+      }
       const { action, matchedId, weakMatch } = await classify(pending);
+      if (pendingByTab.get(target.tabId) !== pending || Date.now() >= pending.expiresAt) return { kind: 'unavailable' };
+      if (command.saveOffer && manualPending()) return { kind: 'manual-pending' };
       if (action === 'unavailable') return { kind: 'unavailable' };
       if (action === 'none') {
         if (pendingByTab.get(target.tabId) === pending) clearTab(target.tabId);
         return { kind: 'duplicate', itemId: matchedId };
       }
-      if (pendingByTab.get(target.tabId) !== pending || Date.now() >= pending.expiresAt) return { kind: 'unavailable' };
+      if (command.saveOffer) return { kind: 'hint', id: hintFor(target, epoch, pending, undefined, true, undefined, true) };
       pending.succeeded = true;
       const id = hintFor(target, epoch, pending, undefined, true);
       const generated = generatedFor(pending);
@@ -811,6 +827,8 @@ async function handle(command: VaultCommand): Promise<unknown> {
         pending.accountBeforeStep = undefined;
         pending.usernameEdited = true;
       }
+      if ((account !== undefined && account.trim() !== pending.credentials.account) ||
+          (password !== undefined && password !== pending.credentials.password)) pending.promptEdited = true;
       pending.credentials = { account: account?.trim() ?? pending.credentials.account,
         password: password ?? pending.credentials.password };
       pending.result = undefined;

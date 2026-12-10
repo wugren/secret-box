@@ -3,14 +3,17 @@ import { activeInput, authenticationVisible, focusedElement, formExited, hasAuto
   shadowRootOf, standaloneUsernameInput, unownedControls, unownedFields, unownedRegion, visible, visibleControl, visibleCredentialRegions,
   visibleLoginPasswords, visibleLoginUsernames, visibleText, visibleVerificationInputs } from './login-fields';
 import type { CredentialFields, ParseMode } from './login-fields';
-import { ask, HINT_TTL, INPUT_TTL, MINIMUM_GENERATED_PASSWORD_LENGTH, navigationAddress, navigationFingerprint, sameSiteEpoch, textFingerprint, USERNAME_TTL,
+import { isPayPalAccountDashboard, isPayPalAccountLogin, isPayPalAuthenticationPage, readDeclaredAuth } from './declared-auth';
+import { ask, HINT_TTL, INPUT_TTL, isPayPalDeveloperDashboard, MINIMUM_GENERATED_PASSWORD_LENGTH, navigationAddress, navigationFingerprint,
+  paypalAccountFingerprint, sameSiteEpoch, textFingerprint, USERNAME_TTL,
   validLoginCredentials, validPreviousUsername } from './protocol';
-import type { Credentials, HintQuery, HintState, LoginPageTraceCode, LoginSignature, ManualFillField, NavigationEvidence, PageCommand, SiteEpoch } from './protocol';
+import type { Credentials, HintQuery, HintState, LoginPageTraceCode, LoginSignature, ManualFillField, NavigationEvidence, PageCommand, ResultInterruption, SaveOfferState, SiteEpoch } from './protocol';
 
 type LoginRegion = 'native' | 'flutter' | 'unowned';
 type SuggestionTrigger = 'click' | 'edit' | 'arrow' | 'autofocus';
 type InputChange = 'edit' | 'autofill' | 'script' | 'clear';
 const maximumSuggestionLength = 1000;
+const saveOfferExitWindow = 2500;
 const navigation = (window as Window & { navigation?: EventTarget & { currentEntry: { id: string } | null } }).navigation;
 const nodeIdentities = new WeakMap<Node, string>();
 
@@ -26,7 +29,6 @@ interface LoginTarget extends CredentialFields {
 
 interface Hint {
   id: string;
-  kind: 'accounts' | 'save';
   host: HTMLDivElement;
   shadow: ShadowRoot;
   iframe: HTMLIFrameElement;
@@ -36,7 +38,6 @@ interface Hint {
   anchor?: HTMLInputElement;
   query?: HintQuery;
   hasSuggestions?: boolean;
-  saved?: boolean;
   expiresAt?: number;
 }
 
@@ -47,6 +48,8 @@ interface Submission {
   staged: Promise<boolean>;
   root: Document | ShadowRoot;
   previousFailures: Map<Element, string>;
+  previousOfferFailures?: Map<Element, string>;
+  previousPayPalCompletion?: ReadonlySet<string>;
   previousVerification: ReadonlySet<HTMLInputElement>;
   input: boolean;
   expiresAt: number;
@@ -60,6 +63,13 @@ interface Submission {
   disappeared: boolean;
   succeeded: boolean;
   confirmationRequested?: boolean;
+  generatedPassword?: boolean;
+  saveOfferRequested?: boolean;
+  saveOfferRequestSucceeded?: boolean;
+  pendingSaveOfferRoute?: boolean;
+  saveOfferRouteAt?: number;
+  saveOfferInterrupted?: boolean;
+  previouslyAuthenticated?: boolean;
 }
 
 type UsernameCandidate = { account: string; expiresAt: number; marked?: boolean };
@@ -155,6 +165,9 @@ const signedInStatus = /^(?:signed in|logged in|you are (?:signed|logged) in|已
 const successfulAuthentication = /^(?:login successful|sign[ -]in successful|authentication successful|you (?:are|have) (?:now |successfully )(?:signed|logged) in|you have (?:signed|logged) in successfully|登录成功|已成功登录)[.!。！]?$/iu;
 const signedOutStatus = /^(?:(?:you are )?(?:signed out|logged out|not signed in|not logged in)|未登录|您尚未登录|您未登录|已退出登录)[.!。！]?$/iu;
 const loginFailureStatus = /^(?:login failed|sign[ -]in failed|authentication failed|invalid credentials|incorrect password|登录失败|认证失败|密码错误)(?:$|[.!。！])/iu;
+const reportedFailureText = /\b(?:access denied|login failed|sign-in failed|authentication failed|invalid credentials|incorrect password)\b|登录失败|认证失败|访问被拒绝|密码错误/iu;
+const issueVerificationCode = /^(?:resend(?: code)?|send(?: (?:a new|another))? code|重新发送(?:验证码)?|发送验证码)$/iu;
+const verificationFailureStatus = /^(?:(?:incorrect|invalid|expired) (?:verification |security )?code|(?:the )?code (?:you entered )?(?:is (?:incorrect|invalid)|has expired)|verification failed|验证码(?:不正确|无效|错误|已过期))(?:$|[.!。！])/iu;
 const oauthErrors = new Set(['invalid_request', 'unauthorized_client', 'access_denied', 'unsupported_response_type',
   'invalid_scope', 'server_error', 'temporarily_unavailable']);
 
@@ -164,44 +177,73 @@ function authenticationStatus(pattern: RegExp) {
     pattern.test(visibleText(element)));
 }
 
-function visibleLoginFailures(root: Document | ShadowRoot) {
+function paypalCompletionLabels() {
+  return Array.from(visibleFailures(document, successfulAuthentication).values(), (text) =>
+    text.toLowerCase().replace(/[.!。！]$/u, ''));
+}
+
+function visibleFailures(root: Document | ShadowRoot, pattern = loginFailureStatus) {
   const statuses = Array.from(document.querySelectorAll(statusSelector));
   if (root !== document) statuses.push(...root.querySelectorAll(statusSelector));
   const failures = new Map<Element, string>();
   for (const status of statuses) {
     const text = visibleText(status);
-    if (loginFailureStatus.test(text)) failures.set(status, text);
+    if (pattern.test(text)) failures.set(status, text);
   }
   return failures;
 }
 
-function reportsLoginFailure(submission: Submission) {
-  const visibleFailures = visibleLoginFailures(submission.root);
-  for (const [status, text] of submission.previousFailures) {
-    if (visibleFailures.get(status) !== text) submission.previousFailures.delete(status);
+function reportsNewFailure(previous: Map<Element, string>, current: Map<Element, string>) {
+  for (const [status, text] of previous) {
+    if (current.get(status) !== text) previous.delete(status);
   }
-  return Array.from(visibleFailures).some(([status, text]) =>
-    submission.previousFailures.get(status) !== text);
+  return Array.from(current).some(([status, text]) => previous.get(status) !== text);
+}
+
+function reportsLoginFailure(submission: Submission) {
+  return reportsNewFailure(submission.previousFailures, visibleFailures(submission.root));
 }
 
 function verificationPending(previous?: ReadonlySet<HTMLInputElement>) {
   return visibleVerificationInputs().some((field) => !previous?.has(field));
 }
 
+function navigationHttpStatus(httpStatus?: number) {
+  const entry = performance.getEntriesByType('navigation')[0];
+  return httpStatus ?? (entry && 'responseStatus' in entry ? Number(entry.responseStatus) : 0);
+}
+
+function reportedAuthenticationFailure() {
+  return Array.from(document.querySelectorAll('title, h1, [role="alert"]')).some((element) =>
+    reportedFailureText.test(element instanceof HTMLTitleElement ? element.textContent ?? '' : visibleText(element)));
+}
+
+function saveOfferFailures(root: Document | ShadowRoot) {
+  const selector = `title, ${statusSelector}`;
+  const statuses = Array.from(document.querySelectorAll(selector));
+  if (root !== document) statuses.push(...root.querySelectorAll(selector));
+  const failures = new Map<Element, string>();
+  for (const status of statuses) {
+    const value = status instanceof HTMLTitleElement ? status.textContent?.trim() ?? '' : visibleText(status);
+    if (signedOutStatus.test(value) || loginFailureStatus.test(value) || reportedFailureText.test(value)) failures.set(status, value);
+  }
+  return failures;
+}
+
+function paypalManualExplicitFailure(httpStatus?: number) {
+  return navigationHttpStatus(httpStatus) >= 400 || authenticationStatus(signedOutStatus) ||
+    authenticationStatus(loginFailureStatus) || reportedAuthenticationFailure();
+}
+
 function navigationResult(sameDocumentSuccess = false, signature?: LoginSignature, authenticatedResult?: boolean,
   httpStatus?: number, previousVerification?: ReadonlySet<HTMLInputElement>): NavigationEvidence {
   const url = new URL(location.href);
-  const entry = performance.getEntriesByType('navigation')[0];
-  const status = httpStatus ?? (entry && 'responseStatus' in entry ? Number(entry.responseStatus) : 0);
-  if (status >= 400) return { state: 'failure' };
+  if (navigationHttpStatus(httpStatus) >= 400) return { state: 'failure' };
   const declaredFlow = authenticatedResult !== undefined;
   const fragment = new URLSearchParams(url.hash.slice(1));
   const oauthError = url.searchParams.get('error') ?? fragment.get('error');
   if (signature && oauthError && oauthErrors.has(oauthError)) return { state: 'failure' };
-  const failed = /\b(?:access denied|login failed|sign-in failed|authentication failed|invalid credentials|incorrect password)\b|登录失败|认证失败|访问被拒绝|密码错误/iu;
-  if (declaredFlow && (url.searchParams.has('error') || fragment.has('error') ||
-      Array.from(document.querySelectorAll('title, h1, [role="alert"]')).some((element) =>
-        failed.test(element instanceof HTMLTitleElement ? element.textContent ?? '' : visibleText(element))))) {
+  if (declaredFlow && (url.searchParams.has('error') || fragment.has('error') || reportedAuthenticationFailure())) {
     return { state: 'failure' };
   }
   const oauthCallback = declaredFlow && url.searchParams.has('state') &&
@@ -251,6 +293,34 @@ function controlForm(element: Element) {
 }
 
 function attach() {
+  const authenticationAddress = window.top === window ? navigationAddress(location.href) : undefined;
+  const paypalAuthenticationPage = isPayPalAuthenticationPage(authenticationAddress);
+  let paypalDashboard: { accountHash?: string; stepUpNeeded: boolean } | undefined;
+  if (isPayPalDeveloperDashboard(authenticationAddress)) {
+    // The dashboard removes its server data when the client hydrates.
+    const observer = new MutationObserver(readDashboardAccount);
+    function readDashboardAccount() {
+      const data = document.getElementById('server-data');
+      const text = data instanceof HTMLScriptElement ? data.textContent : undefined;
+      if (!text || text.length > 1_048_576) return;
+      try {
+        const { user, stepUpNeeded } = JSON.parse(text) as { user?: { email?: unknown }; stepUpNeeded?: unknown };
+        paypalDashboard = { accountHash: typeof user?.email === 'string' ? paypalAccountFingerprint(user.email) : undefined,
+          stepUpNeeded: stepUpNeeded === true };
+        observer.disconnect();
+      } catch {
+        // The parser can still be adding text to the script element.
+      }
+    }
+    if (document.readyState === 'loading') {
+      observer.observe(document, { childList: true, subtree: true, characterData: true });
+      document.addEventListener('DOMContentLoaded', () => {
+        readDashboardAccount();
+        observer.disconnect();
+      }, { once: true });
+    }
+    readDashboardAccount();
+  }
   let traceUntil = 0;
   const reportedTraceCodes = new Set<LoginPageTraceCode>();
   function tracePage(code: LoginPageTraceCode) {
@@ -307,20 +377,33 @@ function attach() {
   let automaticallyFilled = new WeakSet<HTMLInputElement>();
   let automaticFill: { id: string; target: LoginTarget; epoch: SiteEpoch; started: boolean; account?: string } | undefined;
   let activation: Event | undefined;
+  let activationTrigger: EventTarget | undefined;
   let lastActivationAt = 0;
   let documentInteracted = false;
   let competingResultAction = false;
+  let observedResultSubmissionId: string | undefined;
+  let paypalManualInteraction = false;
   let rejectedSubmissionId: string | undefined;
-  let challengeNavigation: { form: HTMLFormElement; action: string; nativeGet: boolean; until: number } | undefined;
+  let challengeNavigation: { form: HTMLFormElement; action: string; nativeGet: boolean;
+    submitted: boolean; paypalCodeSubmit?: true; previousFailures?: Map<Element, string>; until: number } | undefined;
+  let sentPayPalCodeNavigation: { observationId: string; form: HTMLFormElement; previousFailures: Map<Element, string> } | undefined;
+  let paypalVerificationSeen = false;
+  let paypalAccountAwaiting = false;
   let signedOutResultSeen = false;
   let resultCompletionSeen = false;
   let stopResultObservation: (() => void) | undefined;
+  let stopSaveOfferObservation: (() => void) | undefined;
+  let updateSaveOffer: (() => void) | undefined;
+  let lastSaveOffer: { id: string; state: SaveOfferState } | undefined;
+  let saveOfferCancelled = false;
 
   function savingValue(input: HTMLInputElement) {
+    if (paypalCodeInput(input)) return '';
     return editValues.get(input) ?? (input.value ? filledValues.get(input) ?? input.value : '');
   }
 
   function regionFields(region: Element | ShadowRoot, kind: LoginRegion, mode: ParseMode): CredentialFields | null {
+    if (region instanceof HTMLFormElement && paypalCodeForm(region)) return null;
     const value = mode === 'saving' ? savingValue : undefined;
     const interaction = (field: HTMLInputElement) =>
       userEdited.has(field) ? 'typed' : isAutofilled(field) ? 'filled' : undefined;
@@ -378,7 +461,7 @@ function attach() {
     const closing = hint;
     hint = undefined;
     closing.host.remove();
-    if (release && closing.kind === 'accounts') {
+    if (release) {
       void ask({ type: 'site-close', hintId: closing.id, epoch: closing.epoch }).catch(() => undefined);
     }
   }
@@ -392,18 +475,13 @@ function attach() {
 
   function hintTarget(formId: string, hintId: string): LoginTarget | undefined {
     const current = hint;
-    if (current?.kind !== 'accounts' || current.id !== hintId || current.target?.id !== formId ||
+    if (!current || current.id !== hintId || current.target?.id !== formId ||
         (current.expiresAt ?? 0) <= Date.now() || !sameSiteEpoch(current.epoch, monitoring) ||
         !ownsFocus(current) || !unchanged(current.target)) return undefined;
     return current.target;
   }
 
   function position(current: Hint) {
-    if (current.kind === 'save') {
-      current.host.style.setProperty('right', '14px', 'important');
-      current.host.style.setProperty('top', '14px', 'important');
-      return;
-    }
     if (!current.anchor || !current.target || !unchanged(current.target)) {
       close();
       return;
@@ -432,8 +510,8 @@ function attach() {
     sendQuery(current);
   }
 
-  function display(id: string, kind: Hint['kind'], epoch: SiteEpoch, target?: LoginTarget, anchor?: HTMLInputElement,
-    prefix = '', expiresAt?: number) {
+  function display(id: string, epoch: SiteEpoch, target: LoginTarget, anchor: HTMLInputElement,
+    prefix: string, expiresAt: number) {
     if (!document.documentElement) return;
     if (hint?.id === id) return;
     close();
@@ -441,18 +519,18 @@ function attach() {
     host.style.cssText = 'all:initial!important;position:fixed!important;z-index:2147483647!important;display:block!important;';
     const shadow = host.attachShadow({ mode: 'closed' });
     const iframe = document.createElement('iframe');
-    iframe.title = kind === 'save' ? '密匣保存提示' : '密匣账号列表';
+    iframe.title = '密匣账号列表';
     iframe.src = `${chrome.runtime.getURL('hint.html')}#${id}`;
-    iframe.style.cssText = `display:block;width:${kind === 'save' ? 340 : 318}px;max-width:calc(100vw - 24px);
+    iframe.style.cssText = `display:block;width:318px;max-width:calc(100vw - 24px);
       height:92px;border:0;border-radius:14px;background:white;box-shadow:0 12px 36px #1f243034;
       color-scheme:light;`;
-    if (kind === 'accounts') host.style.setProperty('visibility', 'hidden', 'important');
-    const current: Hint = { id, kind, host, shadow, iframe, epoch, target, anchor, expiresAt };
+    host.style.setProperty('visibility', 'hidden', 'important');
+    const current: Hint = { id, host, shadow, iframe, epoch, target, anchor, expiresAt };
     iframe.addEventListener('load', () => { if (hint === current) sendQuery(current); });
     shadow.appendChild(iframe);
     document.documentElement.appendChild(host);
     hint = current;
-    if (kind === 'accounts') queryHint(current, prefix);
+    queryHint(current, prefix);
     position(current);
   }
 
@@ -460,26 +538,25 @@ function attach() {
     const epoch = monitoring;
     if (accountPreparation) await accountPreparation;
     if (!sameSiteEpoch(epoch, monitoring)) return;
-    if (!epoch || filling ||
-        (hint?.kind === 'save' && (!hint.saved || trigger !== 'click')) || activeInput(document) !== input ||
+    if (!epoch || filling || activeInput(document) !== input ||
         document.visibilityState !== 'visible') return;
     const target = locateInput(input);
     const generate = target?.newPassword === input && !!generationFields(target);
     const acceptedPassword = target && acceptedPasswordFields.get(target.region);
     if (input.type === 'password' && acceptedPassword && input !== acceptedPassword) {
-      if (hint?.kind !== 'save') close();
+      close();
       return;
     }
     if (!target || !visible(input) || (!generate && input !== target.account && input !== target.password) || input.value.length > maximumSuggestionLength ||
         ((trigger === 'edit' || trigger === 'arrow') && !caretAtEnd(input)) ||
         (trigger === 'edit' && (!input.value || input.matches(':autofill')))) {
-      if (hint?.kind !== 'save') close();
+      close();
       return;
     }
 
     const showAll = (trigger === 'click' || trigger === 'autofocus') && (!userEdited.has(input) || isAutofilled(input));
     const prefix = input === target.account && !showAll ? input.value : '';
-    if (trigger !== 'click' && hint?.kind === 'accounts' && hint.target === target && hint.anchor === input &&
+    if (trigger !== 'click' && hint && hint.target === target && hint.anchor === input &&
         (hint.expiresAt ?? 0) > Date.now()) {
       queryHint(hint, prefix);
       return;
@@ -497,7 +574,7 @@ function attach() {
       if (!id) return;
       if (focusing === current && activeInput(document) === input && unchanged(target) &&
           sameSiteEpoch(epoch, monitoring) && document.visibilityState === 'visible' && Date.now() < expiresAt) {
-        display(id, 'accounts', epoch, target, input, current.prefix, expiresAt);
+        display(id, epoch, target, input, current.prefix, expiresAt);
       } else {
         await ask({ type: 'site-close', hintId: id, epoch });
       }
@@ -543,7 +620,6 @@ function attach() {
           resumeStagedSubmission();
         }
       });
-      if (hint?.kind === 'save') close(false);
     } else if (stagedSubmission === current) stagedSubmission = undefined;
     else return;
     void ask({ type: 'site-failed', formId: current.target.id, submissionId: current.id,
@@ -559,6 +635,7 @@ function attach() {
     const trigger = activation?.composedPath()[0] ?? activation?.target;
     const unrelatedActivation = current && trigger instanceof Element && !submissionForm(current).contains(trigger);
     if (destination.sameDocument) {
+      if (challengeNavigation?.paypalCodeSubmit) challengeNavigation = undefined;
       if (sourceElement instanceof HTMLAnchorElement || unrelatedActivation) {
         if (stagedSubmission && stagedSubmission !== current) abandonSubmission(stagedSubmission);
         if (current) abandonSubmission(current);
@@ -567,9 +644,17 @@ function attach() {
       if (!sourceElement && ['push', 'replace'].includes(navigationType) && destination.url !== location.href) {
         for (const attempt of new Set([submission, stagedSubmission])) {
           if (!attempt) continue;
+          const form = submissionForm(attempt);
+          const native = form instanceof HTMLFormElement ? nativeSubmissions.get(form) : undefined;
+          // An arbitrary SPA route update later in the candidate lifetime is not form evidence.
+          attempt.pendingSaveOfferRoute = attempt === current && localSaveOffer(attempt) &&
+            ((!!activation && trigger instanceof Node && form.contains(trigger)) ||
+              (native?.attempt === attempt && native.event.eventPhase !== Event.NONE));
           attempt.pendingRoute = destination.url;
           signal.addEventListener('abort', () => {
-            if (attempt.pendingRoute === destination.url) attempt.pendingRoute = undefined;
+            if (attempt.pendingRoute !== destination.url) return;
+            attempt.pendingRoute = undefined;
+            attempt.pendingSaveOfferRoute = undefined;
           }, { once: true });
         }
       }
@@ -594,7 +679,29 @@ function attach() {
     const nativeForm = sourceForm ?? (formData ? recentFormData?.form : undefined);
     const epoch = monitoring;
     const trackedForm = activation || (current?.input && submissionForm(current) === nativeForm);
-    if (epoch && nativeForm && (formData || sourceElement === nativeForm ||
+    const inlinePayPalVerification = paypalAuthenticationPage && !!current?.previousPayPalCompletion;
+    if (paypalAuthenticationPage && (!current || inlinePayPalVerification)) checkPayPalVerification();
+    const nativeGet = challengeNavigation?.nativeGet &&
+      (!sourceElement || sourceForm === challengeNavigation.form) &&
+      address === navigationAddress(challengeNavigation.action) && new URL(challengeNavigation.action).hash === actual.hash;
+    if (paypalAccountAwaiting && nativeGet && challengeNavigation && paypalCodeForm(challengeNavigation.form)) return;
+    const declaredChallenge = challengeNavigation && matchesNavigationDeclaration(challengeNavigation.action, actual);
+    const paypalVerification = paypalAuthenticationPage && (!current || inlinePayPalVerification) && paypalVerificationSeen;
+    const codeSubmit = challengeNavigation?.paypalCodeSubmit;
+    const paypalScriptReturn = paypalVerification && challengeNavigation?.submitted &&
+      new URL(challengeNavigation.action).origin === location.origin && !sourceElement && !userInitiated && !formData &&
+      (isPayPalDeveloperDashboard(address) || isPayPalAccountDashboard(address));
+    const verificationSubmitted = challengeNavigation?.submitted ||
+      (nativeForm && nativeForm === challengeNavigation?.form && (formData || sourceForm === nativeForm));
+    const challenge = (!current || inlinePayPalVerification) && (!competingResultAction || (!!codeSubmit && paypalManualInteraction)) && challengeNavigation &&
+      (!paypalVerification || verificationSubmitted) &&
+      challengeNavigation.until >= performance.now() && (nativeGet || declaredChallenge || paypalScriptReturn)
+      ? challengeNavigation : undefined;
+    if (paypalVerification && !challenge) return;
+    const inlineChallenge = inlinePayPalVerification && !!challenge && paypalVerification &&
+      (isPayPalAuthenticationPage(address) || isPayPalAccountDashboard(address));
+    if (inlinePayPalVerification && challenge && !inlineChallenge) return;
+    if (!challenge && epoch && nativeForm && (formData || sourceElement === nativeForm ||
         trackedForm && recentFormData?.form === nativeForm)) {
       const submitter = sourceElement instanceof HTMLElement && sourceElement !== nativeForm ? sourceElement : undefined;
       const action = formAction(nativeForm, submitter);
@@ -612,15 +719,8 @@ function attach() {
         return;
       }
     }
-    const nativeGet = challengeNavigation?.nativeGet &&
-      (!sourceElement || sourceForm === challengeNavigation.form) &&
-      address === navigationAddress(challengeNavigation.action) && new URL(challengeNavigation.action).hash === actual.hash;
-    const declaredChallenge = challengeNavigation && matchesNavigationDeclaration(challengeNavigation.action, actual);
-    const challenge = !current && !competingResultAction && challengeNavigation &&
-      challengeNavigation.until >= performance.now() && (nativeGet || declaredChallenge)
-      ? challengeNavigation : undefined;
     if (sourceElement) {
-      if (current && sourceForm !== submissionForm(current)) abandonSubmission(current);
+      if (current && !inlineChallenge && sourceForm !== submissionForm(current)) abandonSubmission(current);
       if (!challenge || sourceForm !== challenge.form) {
         if (current && !current.input) tracePage('navigation-observation-unsupported');
         return;
@@ -641,17 +741,100 @@ function attach() {
     if (!fingerprint) return;
     challengeNavigation = undefined;
     const observationId = crypto.randomUUID();
+    if (challenge?.paypalCodeSubmit) {
+      sentPayPalCodeNavigation = { observationId, form: challenge.form, previousFailures: challenge.previousFailures ?? new Map() };
+    }
     signal.addEventListener('abort', () => {
-      void ask({ type: 'site-script-navigation-aborted', observationId, fingerprint, submissionId: current?.id }).catch(() => undefined);
+      void ask({ type: 'site-script-navigation-aborted', observationId, fingerprint, submissionId: current?.id,
+        paypalCodeInvalidated: challenge?.paypalCodeSubmit }).catch(() => undefined);
     }, { once: true });
     void ask({ type: 'site-script-navigation', observationId, address, fingerprint, submissionId: current?.id,
-      challenge: challenge ? true : undefined, nativeQuery: challenge && !declaredChallenge ? true : undefined }).catch(() => undefined);
+      challenge: challenge ? true : undefined, nativeQuery: challenge && nativeGet && !declaredChallenge ? true : undefined,
+      paypalVerificationReturn: paypalScriptReturn || inlineChallenge ? true : undefined,
+      paypalCodeSubmit: challenge?.paypalCodeSubmit }).catch(() => undefined);
   });
+
+  function localSaveOffer(current: Submission) {
+    return window.top === window && !current.input && !current.navigationOnly && !current.target.onlyForFallback &&
+      !!current.target.password && !current.target.newPassword && !current.generatedPassword && !readDeclaredAuth(current.target.url);
+  }
+
+  function saveOfferFormExited(current: Submission) {
+    const { region } = current.target;
+    if (formExited(region, current.activeField)) return true;
+    // A site may reuse the same form element for the next verification step.
+    return !visibleLoginPasswords(current.root).some((field) => relatedPassword(current.target, field)) &&
+      visibleVerificationInputs(current.root).some((field) => !current.previousVerification.has(field) &&
+        (field.form === region || region.contains(field)));
+  }
+
+  function saveOfferEvidence(message: Extract<PageCommand, { type: 'save-offer-evidence' }>): SaveOfferState {
+    if (window.top !== window || saveOfferCancelled || message.submissionId === rejectedSubmissionId) return 'failed';
+    const status = navigationHttpStatus(message.httpStatus);
+    // A same-document retry can still show the preceding failure. Its captured baseline is checked below.
+    if (!message.inSource && (status >= 400 || authenticationStatus(signedOutStatus) ||
+        authenticationStatus(loginFailureStatus) || reportedAuthenticationFailure())) return 'failed';
+    const url = new URL(location.href);
+    const fragment = new URLSearchParams(url.hash.slice(1));
+    if (oauthErrors.has(url.searchParams.get('error') ?? '') || oauthErrors.has(fragment.get('error') ?? '')) return 'failed';
+    if (authenticationStatus(verificationFailureStatus)) return 'retry';
+    if (lastSaveOffer?.id === message.submissionId &&
+        (lastSaveOffer.state === 'failed' || lastSaveOffer.state === 'retry')) return lastSaveOffer.state;
+    if (message.inSource) {
+      const current = submission;
+      if (current?.id !== message.submissionId || !localSaveOffer(current) || Date.now() >= current.expiresAt) return 'waiting';
+      if (current.saveOfferInterrupted) return 'retry';
+      if (reportsLoginFailure(current) || (current.previousOfferFailures &&
+          reportsNewFailure(current.previousOfferFailures, saveOfferFailures(current.root)))) return 'failed';
+      const linkedRoute = current.saveOfferRouteAt !== undefined &&
+        (current.saveOfferRequested || Date.now() - current.saveOfferRouteAt <= saveOfferExitWindow);
+      if ((!current.saveOfferRequestSucceeded && !linkedRoute) || !saveOfferFormExited(current)) return 'waiting';
+    }
+    if ((message.requireResponseStatus && !(status >= 200 && status < 300)) ||
+        document.readyState === 'loading' || !document.body || visibleLoginPasswords().length) return 'waiting';
+    return 'ready';
+  }
+
+  function observeSaveOffer(message: Extract<PageCommand, { type: 'save-offer-evidence' }>): SaveOfferState {
+    const until = message.observeUntil!;
+    stopSaveOfferObservation?.();
+    function evaluate(): SaveOfferState {
+      const state = saveOfferEvidence(message);
+      return state === 'waiting' && lastSaveOffer?.id === message.submissionId && lastSaveOffer.state === 'ready' ? 'retry' : state;
+    }
+    const initial = evaluate();
+    lastSaveOffer = { id: message.submissionId, state: initial };
+    if (initial === 'failed' || initial === 'retry' || Date.now() >= until) return initial;
+    const check = () => {
+      const state = evaluate();
+      if (lastSaveOffer?.id !== message.submissionId || state === lastSaveOffer.state) return;
+      lastSaveOffer.state = state;
+      if (state === 'failed' || state === 'retry') stopSaveOfferObservation?.();
+      void ask({ type: 'site-save-offer-state', submissionId: message.submissionId, state }).catch(() => undefined);
+    };
+    const observer = new MutationObserver(check);
+    const options: MutationObserverInit = { subtree: true, attributes: true, childList: true, characterData: true,
+      attributeFilter: ['aria-hidden', 'aria-label', 'aria-live', 'role', 'class', 'style', 'hidden',
+        'type', 'disabled', 'inert', 'tabindex', 'autocomplete', 'name', 'id'] };
+    observer.observe(document.documentElement, options);
+    if (message.inSource && submission?.root instanceof ShadowRoot) observer.observe(submission.root, options);
+    const expiry = setTimeout(() => stopSaveOfferObservation?.(), until - Date.now());
+    document.addEventListener('readystatechange', check);
+    updateSaveOffer = check;
+    stopSaveOfferObservation = () => {
+      observer.disconnect();
+      document.removeEventListener('readystatechange', check);
+      clearTimeout(expiry);
+      stopSaveOfferObservation = undefined;
+      updateSaveOffer = undefined;
+    };
+    return initial;
+  }
 
   function resultEvidence(message: Extract<PageCommand, { type: 'navigation-result' }>): NavigationEvidence {
     if (message.submissionId && message.submissionId === rejectedSubmissionId) return { state: 'failure' };
     if (message.providerAuthenticated) {
-      if (competingResultAction) return { state: 'failure' };
+      if (competingResultAction) return { state: 'failure', interruption: saveOfferCancelled ? 'cancelled' : 'interaction' };
       const query = new URL(location.href).searchParams;
       const body = document.body;
       const ready = !query.has('code') && !query.has('authorization_code') &&
@@ -665,11 +848,50 @@ function attach() {
       return navigationResult(localSuccess, message.signature, undefined, message.httpStatus,
         current?.id === message.submissionId ? current?.previousVerification : undefined);
     }
-    if (competingResultAction) return { state: 'failure' };
+    const paypalPending = message.paypalAccountResult === 'pending' && paypalAuthenticationPage;
+    if (message.paypalAccountResult !== undefined) paypalAccountAwaiting = paypalPending;
+    if (message.paypalAccountResult !== undefined && paypalManualExplicitFailure(message.httpStatus)) return { state: 'failure' };
+    if (paypalPending) checkPayPalVerification();
+    const paypalRetry = paypalPending && authenticationStatus(verificationFailureStatus);
+    if (competingResultAction) {
+      const paypalDestination = paypalPending || (message.paypalAccountResult !== undefined &&
+        isPayPalAccountDashboard(navigationAddress(location.href)));
+      const preserve = paypalManualInteraction && paypalDestination &&
+        (paypalRetry || navigationResult(false, message.signature, false, message.httpStatus).state !== 'failure');
+      return { state: 'failure', paypalManualInteraction: preserve ? true : undefined,
+        interruption: saveOfferCancelled ? 'cancelled' : 'interaction' };
+    }
     const signedOut = authenticationStatus(signedOutStatus);
     const authenticated = authenticationStatus(signedInStatus) || authenticationVisible();
     const completed = authenticationStatus(successfulAuthentication);
     const loginForm = visibleLoginPasswords().length > 0;
+    if (message.paypalAccountResult !== undefined) {
+      const mode = message.paypalAccountResult;
+      if (mode !== 'pending' && authenticationStatus(verificationFailureStatus)) {
+        return { state: 'failure' };
+      }
+      const local = submission?.id === message.submissionId ? submission : stagedSubmission;
+      const baseline = local?.previousPayPalCompletion;
+      const localCompletion = !!local && local.id === message.submissionId && !!local.sameDocumentNavigation &&
+        !!baseline && paypalCompletionLabels().some((text) => !baseline.has(text));
+      const proof = mode === 'redirect' ? authenticated || completed :
+        mode === 'destination' ? completed : mode === 'same-document' && localCompletion;
+      const challengePage = authenticationStatus(/^(?:security challenge|confirm your identity|verify your identity|安全验证|确认您的身份|验证您的身份)[.!。！]?$/iu);
+      const ready = proof && isPayPalAccountDashboard(navigationAddress(location.href)) &&
+        !signedOut && !loginForm && !challengePage;
+      const outcome = navigationResult(false, message.signature, ready, message.httpStatus);
+      return paypalRetry && outcome.state === 'failure' ? { state: 'failure', paypalManualInteraction: true } : outcome;
+    }
+    if (message.paypalDeveloperResult) {
+      const account = document.querySelector('.top-nav-header__left strong');
+      const accountLabel = account ? visibleText(account) : '';
+      const accountHash = paypalDashboard?.accountHash;
+      const ready = isPayPalDeveloperDashboard(navigationAddress(location.href)) && !signedOut && !loginForm &&
+        !paypalDashboard?.stepUpNeeded && !!accountHash && accountHash === message.paypalAccountHash &&
+        (authenticated || completed || !!accountLabel);
+      return navigationResult(false, message.signature, ready, message.httpStatus);
+    }
+    if (message.paypalDeveloperResult === false && paypalAuthenticationPage) checkPayPalVerification();
     if (document.readyState === 'complete' && signedOut && !authenticated && !completed) signedOutResultSeen = true;
     if (signedOut || loginForm) resultCompletionSeen = false;
     else if (completed || (signedOutResultSeen && authenticated)) {
@@ -687,22 +909,36 @@ function attach() {
 
   function observeResult(message: Extract<PageCommand, { type: 'navigation-result' }>) {
     stopResultObservation?.();
+    const { resultSubmissionId } = message;
+    observedResultSubmissionId = resultSubmissionId;
     const result = resultEvidence(message);
     const until = message.observeUntil;
-    if (!until || Date.now() >= until || result.state === 'failure' ||
+    if (!until || Date.now() >= until || (result.state === 'failure' && !result.paypalManualInteraction) ||
         (result.state === 'success' && !message.requireAuthentication)) return result;
 
-    let state: NavigationEvidence['state'] = result.state;
+    let state: NavigationEvidence['state'] = result.paypalManualInteraction ? 'continue' : result.state;
+    let reportedManual = !!result.paypalManualInteraction;
     const checkResult = () => {
-      const next = resultEvidence(message).state;
+      const evidence = resultEvidence(message);
+      if (evidence.paypalManualInteraction) {
+        if (!reportedManual) {
+          reportedManual = true;
+          void ask({ type: 'site-result-interrupted', paypalManualInteraction: true,
+            resultSubmissionId, reason: evidence.interruption ?? 'evidence' }).catch(() => undefined);
+        }
+        return;
+      }
+      const next = evidence.state;
       if (next === state) return;
       const invalidated = state === 'success' && next !== 'success';
       state = next;
       if (invalidated || next === 'failure' || (next === 'success' && !message.requireAuthentication)) {
         stopResultObservation?.();
       }
-      void ask({ type: invalidated || next === 'failure' ? 'site-result-interrupted' : 'site-result-changed',
-        submissionId: message.frameExit ? message.submissionId : undefined })
+      const submissionId = message.frameExit ? message.submissionId : undefined;
+      void ask(invalidated || next === 'failure'
+        ? { type: 'site-result-interrupted', submissionId, resultSubmissionId, reason: evidence.interruption ?? 'evidence' }
+        : { type: 'site-result-changed', submissionId, resultSubmissionId })
         .catch(() => undefined);
     };
     const resultObserver = new MutationObserver(checkResult);
@@ -720,52 +956,180 @@ function attach() {
     return result;
   }
 
-  function recordVerificationNavigation(form: HTMLFormElement, submitter?: Element | null, native = false) {
+  function checkPayPalVerification() {
+    const failures = visibleFailures(document, verificationFailureStatus);
+    paypalVerificationSeen ||= failures.size > 0 || verificationPending();
+    const challenge = challengeNavigation;
+    if (challenge?.previousFailures && reportsNewFailure(challenge.previousFailures, failures)) {
+      challengeNavigation = undefined;
+    }
+    if (sentPayPalCodeNavigation && reportsNewFailure(sentPayPalCodeNavigation.previousFailures, failures)) invalidatePayPalCodeNavigation();
+  }
+
+  function invalidatePayPalCodeNavigation() {
+    const sent = sentPayPalCodeNavigation;
+    if (!sent) return;
+    sentPayPalCodeNavigation = undefined;
+    void ask({ type: 'site-script-navigation-aborted', observationId: sent.observationId, paypalCodeInvalidated: true }).catch(() => undefined);
+  }
+
+  function paypalCodeInput(input: HTMLInputElement) {
+    if (!paypalAuthenticationPage || !isPayPalAuthenticationPage(navigationAddress(location.href))) return false;
+    const description = `${input.name} ${input.id} ${input.placeholder} ${input.getAttribute('aria-label') ?? ''}`;
+    if (/captcha|turnstile|人机验证/iu.test(description)) return false;
+    if (oneTimeCode(input)) return true;
+    return ['text', 'tel', 'number'].includes(input.type) && !hasAutocomplete(input, 'username') &&
+      !hasAutocomplete(input, 'current-password') && !hasAutocomplete(input, 'new-password') &&
+      /security.?code|e-?mail.?code|(?:six|6).?digit.?code|安全码|邮件验证码/iu.test(description);
+  }
+
+  function paypalCodeForm(form: HTMLFormElement) {
+    if (!paypalAuthenticationPage || form.elements.length > 10_000) return false;
+    let code = false;
+    for (const field of form.elements) {
+      if (!(field instanceof HTMLInputElement) || !visibleControl(field) || field.matches(':disabled')) continue;
+      if (paypalCodeInput(field)) code = true;
+      else if (field.type === 'password' || hasAutocomplete(field, 'current-password') || hasAutocomplete(field, 'new-password')) return false;
+    }
+    return code;
+  }
+
+  function recordVerificationNavigation(form: HTMLFormElement, submitter?: Element | null, native = false, paypalCodeSubmit?: true) {
     const action = formAction(form, submitter);
     const method = (submitter instanceof HTMLButtonElement || submitter instanceof HTMLInputElement) &&
       submitter.hasAttribute('formmethod') ? submitter.formMethod : form.method;
     challengeNavigation = action && navigationAddress(action)
-      ? { form, action, nativeGet: native && method === 'get', until: performance.now() + 10_000 } : undefined;
+      ? { form, action, nativeGet: native && method === 'get', submitted: native, paypalCodeSubmit,
+        previousFailures: (native || paypalCodeSubmit) && paypalAuthenticationPage ? visibleFailures(document, verificationFailureStatus) : undefined,
+        until: performance.now() + 10_000 } : undefined;
+  }
+
+  function verificationLabel(control: Element) {
+    return control instanceof HTMLInputElement ? control.value.trim() :
+      control.hasAttribute('aria-label') ? label(control) : visibleText(control);
+  }
+
+  function paypalCodeControl(control: Element) {
+    return visibleControl(control) && !control.matches(':disabled, [aria-disabled="true"]') &&
+      /^(?:continue|next|verify(?: (?:code|identity))?|submit(?: code)?|confirm(?: (?:code|identity))?|继续|下一步|验证|验证验证码|确认验证码|提交验证码)$/iu.test(verificationLabel(control));
   }
 
   function verificationControl(control: Element) {
     if (!visibleControl(control)) return false;
-    const value = control instanceof HTMLInputElement ? control.value.trim() :
-      control.hasAttribute('aria-label') ? label(control) : visibleText(control);
+    const value = verificationLabel(control);
     const competing = /^(?:cancel|(?:go )?back|resend|send code|skip)\b|^(?:取消|返回|重新发送|发送验证码|跳过)/iu;
     if (competing.test(value)) return false;
     return !!submitControl(control) ||
       /^(?:verify(?: (?:code|identity))?|submit code|confirm code|验证|验证身份|验证验证码|提交验证码|确认验证码)$/iu.test(value);
   }
 
-  function interruptResult() {
+  function interruptResult(keepManual = false, reason: ResultInterruption = 'interaction') {
     challengeNavigation = undefined;
-    if (competingResultAction) return;
+    if (reason !== 'cancelled' && competingResultAction && (keepManual || !paypalManualInteraction)) return;
     competingResultAction = true;
-    void ask({ type: 'site-result-interrupted' }).catch(() => undefined);
+    paypalManualInteraction = keepManual;
+    const resultSubmissionId = submission?.id ?? lastSaveOffer?.id ?? observedResultSubmissionId;
+    void ask({ type: 'site-result-interrupted', resultSubmissionId, paypalManualInteraction: keepManual ? true : undefined, reason })
+      .catch(() => undefined);
+  }
+
+  function paypalManualPageAllows(epoch: SiteEpoch | undefined, fingerprint: string | undefined) {
+    return !!epoch && sameSiteEpoch(epoch, monitoring) && document.visibilityState === 'visible' &&
+      window.top === window && !!fingerprint && navigationFingerprint(location.href) === fingerprint &&
+      (!competingResultAction || paypalManualInteraction) && !paypalManualExplicitFailure();
   }
 
   function recordResultInteraction(event: MouseEvent | KeyboardEvent) {
     const subject = event.composedPath()[0];
     if (!(subject instanceof Element)) return;
+    const current = submission;
+    if (current && localSaveOffer(current) && !event.composedPath().includes(current.target.region) &&
+        !saveOfferFormExited(current)) {
+      current.saveOfferInterrupted = true;
+      updateSaveOffer?.();
+    }
     const control = subject.closest('button, input:is([type="button"], [type="submit"], [type="image"]), [role="button"]');
+    const paypalPage = window.top === window && (paypalAuthenticationPage || isPayPalAccountDashboard(navigationAddress(location.href)));
+    const action = control ?? subject.closest('a[href], [role="link"]');
     const form = control && controlForm(control);
+    const actionLabel = action ? verificationLabel(action) : '';
+    const explicitCancellation = /^(?:cancel (?:log[ -]?in|sign[ -]?in|authentication|verification)|log\s*out|sign\s*out|back to (?:log|sign)[ -]?in|取消(?:登录|认证|验证)|退出(?:登录|账号)|返回登录(?:页)?)[.!。！]?$/iu.test(actionLabel);
+    const dialogSelector = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover]';
+    const dialog = action?.closest(dialogSelector) ?? null;
+    const cancellationForm = action && controlForm(action);
+    const cancelInLoginForm = !!cancellationForm && /^(?:cancel|exit|取消|退出)[.!。！]?$/iu.test(actionLabel) &&
+      ((!!current && submissionForm(current) === cancellationForm && current.activeField.closest(dialogSelector) === dialog &&
+        visibleControl(current.activeField)) ||
+       visibleVerificationInputs().some((input) => input.form === cancellationForm && input.closest(dialogSelector) === dialog));
+    if (explicitCancellation || cancelInLoginForm) {
+      saveOfferCancelled = true;
+      updateSaveOffer?.();
+      interruptResult(false, 'cancelled');
+      return;
+    }
+    if (paypalPage && /^(?:cancel|exit|log\s*out|sign\s*out|back to (?:log|sign)[ -]?in)\b|^(?:取消|退出|返回登录)/iu.test(actionLabel)) {
+      interruptResult();
+      return;
+    }
+    if (paypalAccountAwaiting && action && visibleControl(action) &&
+        (issueVerificationCode.test(verificationLabel(action)) ||
+          /^(?:receive an email|email me(?: a code)?|send (?:me )?(?:an? )?e-?mail|接收邮件|发送邮件)$/iu.test(verificationLabel(action)))) {
+      paypalVerificationSeen = true;
+      challengeNavigation = undefined;
+      invalidatePayPalCodeNavigation();
+      return;
+    }
     const labelledInput = !control && event instanceof MouseEvent ? subject.closest('label')?.control : undefined;
+    const codeInput = subject instanceof HTMLInputElement ? subject : labelledInput;
+    if (codeInput instanceof HTMLInputElement && paypalCodeInput(codeInput) && event instanceof MouseEvent) return;
+    if (paypalAccountAwaiting && form && control && paypalCodeForm(form) && paypalCodeControl(control) &&
+        (!competingResultAction || paypalManualInteraction)) {
+      paypalVerificationSeen = true;
+      invalidatePayPalCodeNavigation();
+      recordVerificationNavigation(form, control);
+      return;
+    }
     const field = visibleVerificationInputs().find((input) => subject === input || labelledInput === input || (!!form && input.form === form));
+    const ordinaryChallenge = paypalAuthenticationPage && (paypalAccountAwaiting || !!submission?.previousPayPalCompletion);
+    const choice = subject instanceof HTMLInputElement ? subject : labelledInput;
+    // A method may be selectable before the background sees this document finish loading.
+    if (paypalAuthenticationPage && /^\/authflow(?:\/|$)/u.test(location.pathname) &&
+        ((choice instanceof HTMLInputElement && choice.type === 'radio' && visibleControl(choice)) ||
+          (control && visibleControl(control) &&
+            /^(?:text me|call me|send (?:me )?(?:a )?(?:text|code)|use (?:the )?(?:paypal|authenticator) app|发送短信|拨打电话|发送验证码|使用(?: PayPal|验证器)应用)$/iu.test(verificationLabel(control))))) {
+      paypalVerificationSeen = true;
+      challengeNavigation = undefined;
+      invalidatePayPalCodeNavigation();
+      return;
+    }
     if (field) {
       if ((subject === field || labelledInput === field) && event instanceof MouseEvent) return;
+      if (paypalAuthenticationPage && (!submission || ordinaryChallenge) && control && visibleControl(control) &&
+          issueVerificationCode.test(verificationLabel(control))) {
+        challengeNavigation = undefined;
+        invalidatePayPalCodeNavigation();
+        return;
+      }
       if (field.form && (subject === field || (control && verificationControl(control)))) {
         recordVerificationNavigation(field.form, control);
         return;
       }
     }
-    interruptResult();
+    if (ordinaryChallenge && form && control && verificationControl(control) &&
+        /^(?:verify(?: (?:code|identity))?|confirm(?: (?:code|identity))?|approve(?: login)?|验证|验证身份|确认身份|批准登录)$/iu.test(verificationLabel(control))) {
+      paypalVerificationSeen = true;
+      recordVerificationNavigation(form, control);
+      return;
+    }
+    interruptResult(paypalPage);
   }
 
   function updateSubmissionRoute(current: Submission, url: string, history = false) {
     if (history || current.pendingRoute === url) {
       current.sameDocumentNavigation = true;
+      if (current.pendingRoute === url && current.pendingSaveOfferRoute) current.saveOfferRouteAt = Date.now();
       current.pendingRoute = undefined;
+      current.pendingSaveOfferRoute = undefined;
     }
   }
 
@@ -804,13 +1168,11 @@ function attach() {
     if (!manual && !current?.succeeded) return;
     const outcome = current?.succeeded ? 'authenticated' : visibleLoginPasswords().length ? 'login-form' : undefined;
     if (current) current.confirmationRequested = true;
-    const id = await ask<string | null>({ type: 'site-pending', epoch, manual, outcome, submissionId: current?.id })
+    await ask({ type: 'site-pending', epoch, manual, outcome, submissionId: current?.id })
       .catch((error: unknown) => {
         if (current) current.confirmationRequested = false;
         throw error;
       });
-    if (id && (!current || submission === current) && document.visibilityState === 'visible' &&
-        sameSiteEpoch(epoch, monitoring) && hint?.id !== id) display(id, 'save', epoch, current?.target);
   }
 
   function checkPending(manual = false) {
@@ -825,8 +1187,24 @@ function attach() {
       abandonSubmission(current);
       return;
     }
+    if (localSaveOffer(current)) {
+      const evidence = saveOfferEvidence({ type: 'save-offer-evidence', submissionId: current.id, inSource: true });
+      if (evidence === 'failed') return abandonSubmission(current);
+      if (evidence === 'retry' || current.saveOfferRequested) return;
+      if (evidence === 'ready') {
+        current.saveOfferRequested = true;
+        void current.staged.then((staged) => {
+          if (staged && submission === current) return ask({ type: 'site-pending', epoch: current.epoch,
+            submissionId: current.id, outcome: 'submitted' });
+        }).catch(() => { current.saveOfferRequested = false; });
+        return;
+      }
+      if (!authenticationStatus(successfulAuthentication) && !authenticationStatus(signedInStatus) &&
+          (current.previouslyAuthenticated || !authenticationVisible())) return;
+    }
     if (current.navigationOnly || current.target.onlyForFallback ||
-        location.hostname === 'accounts.google.com') return;
+        location.hostname === 'accounts.google.com' ||
+        (window.top === window && !passwordChange(current.target) && isPayPalAccountLogin(current.target.url))) return;
     const outcome = navigationResult(true);
     if (outcome.state === 'failure') {
       abandonSubmission(current);
@@ -953,7 +1331,7 @@ function attach() {
   function requestAutomaticFill(event: Event, input?: HTMLInputElement | null): Promise<boolean> | undefined {
     const epoch = monitoring;
     if (!event.isTrusted || !epoch || automaticFill || document.visibilityState !== 'visible' ||
-        !document.hasFocus() || hint?.kind === 'save') return;
+        !document.hasFocus()) return;
     const selected = input && locateInput(input);
     let target = selected && canAutomaticallyFill(selected) ? selected : undefined;
     if (!input) {
@@ -976,7 +1354,10 @@ function attach() {
 
   function setMonitoring(epoch: SiteEpoch | null, revision: number) {
     if (revision < monitorRevision) return;
-    if (!epoch || (monitoring && !sameSiteEpoch(epoch, monitoring))) stopResultObservation?.();
+    if (!epoch || (monitoring && !sameSiteEpoch(epoch, monitoring))) {
+      stopResultObservation?.();
+      stopSaveOfferObservation?.();
+    }
     monitorRevision = revision;
     if (!sameSiteEpoch(epoch, monitoring)) {
       stopPageObservation();
@@ -1047,7 +1428,7 @@ function attach() {
   function recheckFields(records?: MutationRecord[]) {
     revokeInvalidUsernames();
     if (tracked && (!visible(tracked.input) || (tracked.target && !unchanged(tracked.target)))) tracked = undefined;
-    if (hint?.kind === 'accounts' && hint.target && !unchanged(hint.target)) close();
+    if (hint?.target && !unchanged(hint.target)) close();
     if (focusing && !unchanged(focusing.target)) focusing = undefined;
     if (!records || !monitoring || !initialFocusChecked) return;
     prepareAccounts();
@@ -1060,6 +1441,7 @@ function attach() {
   }
 
   function track(input: HTMLInputElement, source?: InputChange) {
+    if (paypalCodeInput(input)) return;
     if (!visible(input) || hasAutocomplete(input, 'one-time-code') || (input.type !== 'password' && oneTimeCode(input))) return;
     const target = locateInput(input, 'saving');
     if (!target && input.type !== 'password' && !possibleUsername(input) &&
@@ -1090,10 +1472,14 @@ function attach() {
     cancelAutomaticFillOnFrameFocus(event);
     if (!monitoring || !event.isTrusted || event.target === hint?.host) return;
     const input = eventInput(event);
+    if (input && paypalCodeInput(input)) {
+      if (hint) close();
+      return;
+    }
     if (input) prepareAccounts(input);
     if (input) track(input);
     if (filling?.input === input) return;
-    if (hint?.kind === 'accounts' && hint.anchor !== input) close();
+    if (hint && hint.anchor !== input) close();
     if (focusing?.input !== input) focusing = undefined;
     if (input !== initialAutofocus) initialAutofocus = null;
     if (input?.autofocus && !documentInteracted) checkInitialFocus();
@@ -1102,6 +1488,11 @@ function attach() {
     if (!monitoring || !event.isTrusted) return;
     const input = eventInput(event);
     if (!input) return;
+    if (paypalCodeInput(input)) {
+      if (input.form === challengeNavigation?.form) challengeNavigation = undefined;
+      if (input.form === sentPayPalCodeNavigation?.form) invalidatePayPalCodeNavigation();
+      return;
+    }
     if (filling) close();
     const autofilled = input.matches(':autofill');
     if (!autofilled && activeInput(document) !== input) return;
@@ -1128,7 +1519,7 @@ function attach() {
   document.addEventListener('secret-box-script-value', (event) => {
     if (!monitoring) return;
     const input = eventInput(event);
-    if (!input) return;
+    if (!input || paypalCodeInput(input)) return;
     const current = submission;
     const hadEnteredValue = !!(editValues.get(input) || filledValues.get(input));
     if (!input.value) {
@@ -1249,6 +1640,7 @@ function attach() {
       }
       if (event.target === hint?.host) return;
       const input = eventInput(event);
+      if (input && paypalCodeInput(input)) return;
       if (automaticFill && input !== automaticFill.target.account && input !== automaticFill.target.password) {
         automaticFill = undefined;
       }
@@ -1261,13 +1653,13 @@ function attach() {
         void (async () => {
           if (!await automatic && revision === clickRevision) await suggest(input, 'click');
         })().catch(() => undefined);
-      } else if (hint?.kind === 'accounts' || focusing) close();
+      } else if (hint || focusing) close();
       else if (!control) void requestAutomaticFill(event);
     }
   }, true);
   document.addEventListener('focusout', () => {
     const current = hint;
-    if (current?.kind !== 'accounts') return;
+    if (!current) return;
     setTimeout(() => {
       if (hint === current && !ownsFocus(current)) close();
     }, 0);
@@ -1283,6 +1675,7 @@ function attach() {
     }
     const epoch = monitoring;
     const input = eventInput(event);
+    if (input && paypalCodeInput(input)) return;
     if (epoch && enter) {
       if (input?.form) {
         const target = locateInput(input);
@@ -1301,10 +1694,10 @@ function attach() {
     }
     if (event.key === 'Escape') {
       clickRevision++;
-      if (hint?.kind === 'accounts' || focusing) close();
+      if (hint || focusing) close();
     }
     if (input && !event.isComposing && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-      if (hint?.kind === 'accounts' && hint.anchor === input && hint.hasSuggestions && hint.target &&
+      if (hint && hint.anchor === input && hint.hasSuggestions && hint.target &&
           input.value.length <= maximumSuggestionLength && caretAtEnd(input) && unchanged(hint.target)) {
         event.preventDefault();
         hint.iframe.focus();
@@ -1318,10 +1711,12 @@ function attach() {
 
   function markActivation(event: Event) {
     activation = event;
+    activationTrigger = event.composedPath()[0] ?? event.target ?? undefined;
     lastActivationAt = Date.now();
     setTimeout(() => {
       if (activation !== event) return;
       activation = undefined;
+      activationTrigger = undefined;
       gestureForm = undefined;
     }, 0);
   }
@@ -1330,10 +1725,24 @@ function attach() {
     if (!event.isTrusted || !(event instanceof SubmitEvent) || !(event.target instanceof HTMLFormElement)) return;
     flushFormResets();
     revokeInvalidUsernames();
+    if (paypalAccountAwaiting && paypalCodeForm(event.target)) {
+      const trigger = activationTrigger;
+      const enter = activation instanceof KeyboardEvent && trigger instanceof HTMLInputElement &&
+        !activation.altKey && !activation.ctrlKey && !activation.metaKey && !activation.shiftKey &&
+        trigger.form === event.target && paypalCodeInput(trigger);
+      const click = !!event.submitter && trigger instanceof Element && event.submitter.contains(trigger);
+      if ((enter || click) && (!event.submitter || paypalCodeControl(event.submitter)) && (!competingResultAction || paypalManualInteraction)) {
+        paypalVerificationSeen = true;
+        invalidatePayPalCodeNavigation();
+        recordVerificationNavigation(event.target, event.submitter, true, true);
+      }
+      return;
+    }
     if (submission?.navigationOnly && submissionForm(submission) !== event.target) abandonSubmission(submission);
     if (activation && challengeNavigation?.form === event.target && challengeNavigation.until >= performance.now()) {
       if (!event.submitter || verificationControl(event.submitter)) recordVerificationNavigation(event.target, event.submitter, true);
       else interruptResult();
+      if (paypalAuthenticationPage && submission?.previousPayPalCompletion) return;
     }
     const epoch = monitoring;
     if (!epoch) return;
@@ -1375,7 +1784,7 @@ function attach() {
           submissionId: native.attempt.id, action, observedAt }).catch(() => undefined);
       }, 0);
     }
-    if (!navigation && monitoring && activation && (gestureForm ?? tracked?.input.form) === observed.form) {
+    if (!navigation && monitoring && activation && (gestureForm ?? tracked?.input.form) === observed.form && !paypalCodeForm(observed.form)) {
       registerNativeNavigation(observed.form, monitoring);
     }
   }
@@ -1408,13 +1817,19 @@ function attach() {
       observedAt: Date.now(), epoch: monitoring }).catch(() => undefined);
   }
 
+  function paypalEmailField(input: unknown): input is HTMLInputElement {
+    return input instanceof HTMLInputElement && ['login_email', 'email'].includes(input.name) &&
+      ['email', 'tel', 'text', 'hidden'].includes(input.type) && !input.matches(':disabled');
+  }
+
   function recordUsername(input: HTMLInputElement, action?: string) {
     const account = savingValue(input).trim();
     if (!validPreviousUsername(account) || !standaloneUsernameInput(input)) {
       forgetUsername(input);
       return;
     }
-    const marked = hasAutocomplete(input, 'username');
+    const marked = hasAutocomplete(input, 'username') || (window.top === window && !!input.form &&
+      paypalEmailField(input) && isPayPalAccountLogin(location.href) && !!paypalAccountFingerprint(account));
     const observedAt = Date.now();
     usernameFields.delete(input);
     const oldest = usernameFields.keys().next().value;
@@ -1450,8 +1865,14 @@ function attach() {
       return true;
     }
     const flow = usernameFor(target.region);
-    const accountValue = target.account ? savingValue(target.account) : '';
-    const account = accountValue.trim();
+    const paypalLogin = window.top === window && !target.newPassword && isPayPalAccountLogin(location.href);
+    // Split login can hide the already submitted email while collecting the password.
+    const paypalEmail = paypalLogin && form
+      ? Array.from(new Set(['login_email', 'email'].map((name) => form.elements.namedItem(name)))).filter(paypalEmailField)
+      : [];
+    const paypalValue = paypalEmail.length === 1 && paypalAccountFingerprint(paypalEmail[0].value) ? paypalEmail[0].value : '';
+    const accountValue = paypalValue || (target.account ? savingValue(target.account) : '');
+    const account = paypalLogin && !paypalAccountFingerprint(accountValue) ? '' : accountValue.trim();
     const passwordField = (target.newPassword ?? target.password)!;
     const credentials = { account: account || flow?.account || '',
       password: savingValue(passwordField) };
@@ -1462,8 +1883,11 @@ function attach() {
       if (!input) tracePage('login-fields-rejected');
       return false;
     }
-    if (!input || hint?.kind === 'save') close();
+    if (!input) close();
     const id = crypto.randomUUID();
+    stopSaveOfferObservation?.();
+    lastSaveOffer = undefined;
+    saveOfferCancelled = false;
     const submittedAt = lastSubmittedAt = Math.max(Date.now(), lastSubmittedAt + 0.01);
     const fromInput = !!input && !navigationOnly;
     const usernameStep = credentials.account ? undefined : 'marked';
@@ -1488,9 +1912,18 @@ function attach() {
     const node = target.region.getRootNode();
     const root = node instanceof ShadowRoot ? node : document;
     const expiresAt = submittedAt + (fromInput ? INPUT_TTL : HINT_TTL);
-    const current: Submission = { target, epoch, id, staged, root, input: fromInput, navigationOnly, expiresAt,
+    const previousPayPalCompletion = paypalLogin && !fromInput ? new Set(paypalCompletionLabels()) : undefined;
+    if (previousPayPalCompletion) {
+      competingResultAction = false;
+      paypalManualInteraction = false;
+      paypalVerificationSeen = false;
+      challengeNavigation = undefined;
+    }
+    const current: Submission = { target, epoch, id, staged, root, input: fromInput, navigationOnly, expiresAt, generatedPassword: !!generatedId,
+      previouslyAuthenticated: !fromInput && !navigationOnly && window.top === window && authenticationVisible(),
       activeField: input ?? passwordField, autofill: !!input && isAutofilled(input),
-      previousFailures: visibleLoginFailures(root),
+      previousFailures: visibleFailures(root), previousPayPalCompletion,
+      previousOfferFailures: !fromInput && !navigationOnly && window.top === window ? saveOfferFailures(root) : undefined,
       previousVerification: new Set(visibleVerificationInputs()),
       succeeded: false, disappeared: false };
     const revision = submissionRevision;
@@ -1515,13 +1948,13 @@ function attach() {
     if (!current || event.source !== current.iframe.contentWindow || event.origin !== extensionOrigin) return;
     if (event.data?.type === 'secret-box-ready') {
       sendQuery(current);
-    } else if (event.data?.type === 'secret-box-unavailable' && current.kind === 'accounts') {
+    } else if (event.data?.type === 'secret-box-unavailable') {
       close();
     } else if (event.data?.type === 'secret-box-size' && Number.isFinite(event.data.height)) {
       current.iframe.style.height = `${Math.max(42, Math.min(event.data.height, innerHeight - 28))}px`;
       position(current);
     } else if ((event.data as Partial<HintState> | undefined)?.type === 'secret-box-state' &&
-        current.kind === 'accounts' && event.data.revision === current.query?.revision &&
+        event.data.revision === current.query?.revision &&
         typeof event.data.hasSuggestions === 'boolean') {
       if (document.visibilityState !== 'visible' || !ownsFocus(current) || !current.target || !unchanged(current.target)) {
         close();
@@ -1537,14 +1970,14 @@ function attach() {
         anchor.focus();
         focusing = undefined;
       }
-    } else if (event.data?.type === 'secret-box-leave' && current.kind === 'accounts') {
+    } else if (event.data?.type === 'secret-box-leave') {
       setTimeout(() => {
         if (hint === current && !ownsFocus(current)) close();
       }, 0);
     }
   });
   window.addEventListener('scroll', () => {
-    if (hint?.kind === 'accounts' || focusing) close();
+    if (hint || focusing) close();
   }, true);
   window.addEventListener('resize', () => { if (hint) position(hint); }, true);
   function routeChanged() {
@@ -1566,7 +1999,11 @@ function attach() {
     flushFormResets();
     revokeInvalidUsernames();
     stopResultObservation?.();
+    stopSaveOfferObservation?.();
     challengeNavigation = undefined;
+    sentPayPalCodeNavigation = undefined;
+    paypalVerificationSeen = false;
+    paypalAccountAwaiting = false;
     signedOutResultSeen = false;
     resultCompletionSeen = false;
     stopPageObservation();
@@ -1596,10 +2033,10 @@ function attach() {
         suggestInitialFocus();
       }
       if (submission) checkSubmission();
-      else if (hint?.kind !== 'save') checkPending();
+      else checkPending();
     } else {
       automaticFill = undefined;
-      if ((hint?.kind === 'accounts' && !ownsFocus(hint)) || focusing) close();
+      if ((hint && !ownsFocus(hint)) || focusing) close();
     }
   });
 
@@ -1646,7 +2083,7 @@ function attach() {
       filledValues.set(field, value);
       editValues.delete(field);
     }
-    if (hint?.kind === 'accounts' && hint.target === target) close();
+    if (hint?.target === target) close();
     for (const [field] of fields) {
       if (field?.isConnected && target.url === location.href) notifyFieldEdited(field);
     }
@@ -1884,7 +2321,7 @@ function attach() {
         break;
       case 'hint-refresh':
         if (hint?.id === message.hintId) {
-          if (hint.kind === 'accounts' && hint.anchor?.isConnected && !hint.shadow.activeElement) hint.anchor.focus();
+          if (hint.anchor?.isConnected && !hint.shadow.activeElement) hint.anchor.focus();
           hint.heldUntil = undefined;
           hint.iframe.contentWindow?.postMessage({ type: 'secret-box-refresh', hintId: hint.id }, extensionOrigin);
         }
@@ -1892,8 +2329,10 @@ function attach() {
         break;
       case 'mark-saved':
         if (submission?.id === message.submissionId) clearSubmission();
-        if (hint?.kind === 'save' && hint.id === message.hintId) hint.saved = true;
         respond(true);
+        break;
+      case 'paypal-manual-check':
+        respond(paypalManualPageAllows(message.epoch, message.fingerprint));
         break;
       case 'pending-open':
         checkPending(message.manual);
@@ -1901,6 +2340,9 @@ function attach() {
         break;
       case 'navigation-result':
         respond(message.observeUntil ? observeResult(message) : resultEvidence(message));
+        break;
+      case 'save-offer-evidence':
+        respond(message.observeUntil ? observeSaveOffer(message) : saveOfferEvidence(message));
         break;
       case 'login-trace-enable':
         enableTrace(message.until);
@@ -1917,7 +2359,8 @@ function attach() {
         if (current?.id === message.submissionId) {
           const next = new URL(message.url);
           const original = new URL(current.target.url);
-          if (next.origin === original.origin && next.href === location.href) {
+          if (next.origin === original.origin && next.href === location.href &&
+              (!current.previousPayPalCompletion || current.pendingRoute === next.href)) {
             updateSubmissionRoute(current, next.href, message.history);
             if (current === submission) checkSubmission();
           }
@@ -1929,6 +2372,7 @@ function attach() {
         const current = submission?.id === message.submissionId ? submission : stagedSubmission;
         if (current?.id === message.submissionId) {
           current.requestSucceeded = true;
+          current.saveOfferRequestSucceeded ||= message.saveOffer === true;
           if (current === submission) checkSubmission();
         }
         respond(true);

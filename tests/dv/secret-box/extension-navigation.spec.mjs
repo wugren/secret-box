@@ -9,6 +9,10 @@ const login = 'https://id1.cloud.huawei.com';
 const callback = 'https://oauth-login1.cloud.huawei.com';
 const developer = 'https://developer.huawei.com';
 const loginPath = '/CAS/portal/loginAuth.html';
+const paypal = 'https://www.paypal.com';
+const paypalDeveloper = 'https://developer.paypal.com';
+const paypalDashboard = paypalDeveloper + '/dashboard/';
+const paypalVerification = paypal + '/authflow/verify';
 const site = 'https://vault.example.test';
 const master = 'fixture-master-password';
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -43,8 +47,88 @@ const inputs = '<input id="username" name="username" ht="input_pwdlogin_account"
   ' onkeydown="if(event.key===\'Enter\' && !document.querySelector(\'#native\')){event.preventDefault();login()}">';
 const success = '<h1>Welcome to the test account</h1>';
 
+async function paypalResponse(route, url, releaseResource) {
+  const mode = url.searchParams.get('fixture');
+  const post = route.request().method() === 'POST';
+  const html = (body) => route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+  const returnPage = (destination, wait = false) => {
+    const ready = wait ? 'fetch("/signin/fixture-return-ready")' : 'Promise.resolve()';
+    return html('<h1>Returning to the dashboard</h1><script>addEventListener("load", () => ' +
+      ready + '.then(() => location.replace(' + JSON.stringify(destination) + ')));</script>');
+  };
+  if (url.origin === paypalDeveloper) {
+    if (url.pathname === '/') {
+      const query = new URLSearchParams({ intent: 'developer', returnUri: paypalDashboard, fixture: mode });
+      const entry = (paypal + '/signin?' + query).replaceAll('&', '&amp;');
+      return html('<a href="' + entry + '">Log in to Dashboard</a>');
+    }
+    if (url.pathname === '/dashboard/') {
+      const account = mode === 'await-user' ? '' :
+        mode === 'verify-failed' ? 'paypal-verification@example.test' : 'Fixture Account';
+      const email = mode === 'await-user' ? 'paypal-attribution@example.test' :
+        mode === 'retry' ? 'paypal-retry@example.test' :
+        mode === 'unrelated' ? 'paypal-unrelated@example.test' :
+        mode === 'verify-failed' ? 'previous-session@example.test' : 'paypal-verification@example.test';
+      const bootstrap = JSON.stringify({ user: { email }, stepUpNeeded: false });
+      return html('<script type="application/json" id="server-data">' + bootstrap + '</script>' +
+        '<h1>Developer Dashboard</h1><div class="top-nav-header__left"><strong>' + account + '</strong></div>' +
+        '<script>document.querySelector("#server-data").remove();</script>' +
+        '<script>document.addEventListener("fixture-dashboard-ready", () => {' +
+        'document.querySelector("strong").textContent = "Fixture Account";});</script>');
+    }
+    return html('<h1>Signed in</h1>');
+  }
+  if (url.pathname === '/signin') {
+    const fields = new URLSearchParams(route.request().postData() ?? '');
+    const failed = post && fields.get('password') === 'wrong-fixture-password';
+    if (post && !failed) {
+      if (mode === 'intermediate') return returnPage(paypalDashboard + '?fixture=await-user', true);
+      return returnPage(mode === 'unrelated' ? paypalDeveloper + '/unrelated' : paypalDashboard + '?fixture=retry');
+    }
+    const action = mode?.startsWith('verify-') ? ' action="' + paypalVerification + '?fixture=' + mode + '"' : '';
+    return html((failed ? '<p role="alert">Incorrect password</p>' : '') + '<form method="post"' + action + '>' +
+      '<input id="username" name="email" type="email" autocomplete="username" required>' +
+      '<input id="password" name="password" type="password" autocomplete="current-password" required>' +
+      '<button id="native">Log in</button></form>');
+  }
+  if (url.pathname === '/signin/fixture-return-ready') {
+    await releaseResource;
+    return route.fulfill({ status: 204 });
+  }
+  if (url.pathname === '/authflow/fixture-image') {
+    await releaseResource;
+    return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" />' });
+  }
+  if (url.pathname === '/authflow/verify') {
+    const fields = new URLSearchParams(route.request().postData() ?? '');
+    const destination = paypalDashboard + '?fixture=' + mode;
+    const rejected = mode === 'verify-code-rejected';
+    const scripted = mode === 'verify-script' || mode === 'verify-early-script' || rejected;
+    if (post && fields.has('code')) {
+      if (scripted) return route.fulfill({ status: rejected ? 422 : 204 });
+      return returnPage(destination);
+    }
+    return html('<form method="post"><input name="code" autocomplete="one-time-code" required><button>Verify code</button>' +
+      '<button type="button" id="resend">Resend code</button><button type="button" id="cancel">Cancel</button></form>' +
+      '<div role="status"></div><div role="alert">' + (rejected ? 'Incorrect code' : '') + '</div>' +
+      '<script>const form = document.querySelector("form");' +
+      'const go = () => location.replace(' + JSON.stringify(destination) + ');' +
+      'document.querySelector("#cancel").addEventListener("click", go);' +
+      'document.addEventListener("fixture-verification-expired", go);' +
+      'document.querySelector("#resend").addEventListener("click", () => {' +
+      'document.querySelector("[role=status]").textContent = "New code sent";});' +
+      (scripted ? 'form.addEventListener("submit", async (event) => { event.preventDefault();' +
+        'const reply = await fetch(form.action, { method: "POST", body: new URLSearchParams(new FormData(form)) });' +
+        'if (!reply.ok) { const alert = document.querySelector("[role=alert]"); alert.replaceWith(alert.cloneNode(true)); }' +
+        'requestAnimationFrame(go); });' : '') + '</script>' +
+      (mode?.startsWith('verify-early-') ? '<img src="/authflow/fixture-image">' : ''));
+  }
+  return route.abort();
+}
+
 async function response(route, releaseResource) {
   const url = new URL(route.request().url());
+  if (url.origin === paypal || url.origin === paypalDeveloper) return paypalResponse(route, url, releaseResource);
   const mode = url.searchParams.get('mode') ?? 'cross';
   if (url.origin === login && url.pathname === loginPath) {
     const delay = Number(url.searchParams.get('delay') ?? '0');
@@ -102,7 +186,7 @@ const dv = test.extend({
       context = await chromium.launchPersistentContext(folder, { headless: true, channel: 'chromium',
         executablePath: process.env.SECRET_BOX_CHROMIUM_EXECUTABLE ?? undefined,
         args: ['--disable-extensions-except=' + extensionDirectory, '--load-extension=' + extensionDirectory,
-          '--host-resolver-rules=MAP id1.cloud.huawei.com ~NOTFOUND, MAP oauth-login1.cloud.huawei.com ~NOTFOUND, MAP developer.huawei.com ~NOTFOUND, MAP other.example.test ~NOTFOUND'],
+          '--host-resolver-rules=MAP id1.cloud.huawei.com ~NOTFOUND, MAP oauth-login1.cloud.huawei.com ~NOTFOUND, MAP developer.huawei.com ~NOTFOUND, MAP other.example.test ~NOTFOUND, MAP www.paypal.com ~NOTFOUND, MAP developer.paypal.com ~NOTFOUND'],
       });
       await context.route('https://**/*', (route) => response(route, held.promise));
       const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
@@ -150,11 +234,7 @@ const dv = test.extend({
       await internals.goto('chrome://password-manager-internals/');
       const page = await context.newPage();
       let tabId;
-      async function load(mode = 'cross', delay = 0) {
-        await internals.reload();
-        await page.bringToFront();
-        await page.goto(login + loginPath + '?mode=' + mode + '&delay=' + delay,
-          { waitUntil: mode === 'late-load' ? 'domcontentloaded' : 'load' });
+      async function monitorLogin(origin) {
         tabId = await worker.evaluate(async (url) => {
           const tab = (await chrome.tabs.query({})).find((item) => item.url === url);
           await chrome.tabs.update(tab.id, { active: true });
@@ -162,7 +242,22 @@ const dv = test.extend({
           await chrome.tabs.sendMessage(tab.id, { type: 'site-monitor' });
           return tab.id;
         }, page.url());
-        await expect.poll(async () => (await ask({ type: 'state', captureTarget: true })).toolbarTarget?.origin).toBe(login);
+        await expect.poll(async () => (await ask({ type: 'state', captureTarget: true })).toolbarTarget?.origin).toBe(origin);
+      }
+      async function load(mode = 'cross', delay = 0) {
+        await internals.reload();
+        await page.bringToFront();
+        await page.goto(login + loginPath + '?mode=' + mode + '&delay=' + delay,
+          { waitUntil: mode === 'late-load' ? 'domcontentloaded' : 'load' });
+        await monitorLogin(login);
+      }
+      async function loadPayPal(mode) {
+        await page.bringToFront();
+        await page.goto(paypalDeveloper + '/?fixture=' + mode);
+        await page.getByRole('link', { name: 'Log in to Dashboard' }).click();
+        await expect(page).toHaveURL(new RegExp('^https://www\\.paypal\\.com/signin\\?', 'u'));
+        await monitorLogin(paypal);
+        await worker.evaluate(() => globalThis.secretBoxLoginTrace.start());
       }
       async function fill(account, password) {
         await page.locator('#username').fill(account);
@@ -185,6 +280,7 @@ const dv = test.extend({
           const visible = opened && await opened.locator('body').innerText({ timeout: 1000 }).catch(() => '');
           console.log(JSON.stringify({ calls: await calls(), pending: !!await pending(), popup: await promptUrl(), contexts, visible,
             pages: context.pages().map((candidate) => candidate.url().split('#')[0]),
+            loginTrace: await worker.evaluate(() => globalThis.secretBoxLoginTrace.read()),
             navigation: await worker.evaluate(() => globalThis.navigationEvents) }));
           throw error;
         });
@@ -200,7 +296,7 @@ const dv = test.extend({
       }
       const pending = () => worker.evaluate(async (id) => (await chrome.storage.session.get('login-navigation:' + id))['login-navigation:' + id], tabId);
       try {
-        await use({ context, worker, extension, page, tabId: () => tabId, ask, load, fill, submit, promptUrl, prompt,
+        await use({ context, worker, extension, page, tabId: () => tabId, ask, load, loadPayPal, fill, submit, promptUrl, prompt,
           chromePrompt, noPrompt, pending, calls, releaseResource: held.resolve });
       } finally {
         const events = await worker.evaluate(() => globalThis.navigationEvents).catch(() => []);
@@ -212,6 +308,108 @@ const dv = test.extend({
       await rm(folder, { recursive: true, force: true, maxRetries: 4 });
     }
   },
+});
+
+dv('PayPal TC-001 prompts once after authentication and saves to the login origin', async ({ run }) => {
+  const account = 'paypal-attribution@example.test';
+  const password = 'valid-fixture-password';
+  const before = (await run.ask({ type: 'items' })).items;
+  const related = before.find((item) => item.account === account);
+  expect(related).toBeDefined();
+  expect((await run.ask({ type: 'detail', itemId: related.id })).secret).toMatchObject({ url: paypalDeveloper, password });
+  await run.loadPayPal('intermediate');
+  await run.fill(account, password);
+  await run.submit();
+  await expect(run.page.getByRole('heading', { name: 'Returning to the dashboard' })).toBeVisible();
+  await run.noPrompt();
+  run.releaseResource();
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=await-user');
+  await run.noPrompt();
+  await run.page.evaluate(() => document.dispatchEvent(new Event('fixture-dashboard-ready')));
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await prompt.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(prompt.getByText('已加密保存')).toBeVisible();
+  const { items } = await run.ask({ type: 'items' });
+  const added = items.filter((item) => !before.some((existing) => existing.id === item.id));
+  expect(added).toHaveLength(1);
+  expect(added[0].account).toBe(account);
+  const { secret } = await run.ask({ type: 'detail', itemId: added[0].id });
+  expect(secret).toMatchObject({ url: paypal, password });
+});
+
+dv('PayPal TC-002 waits for a successful retry', async ({ run }) => {
+  const account = 'paypal-retry@example.test';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPal('retry');
+  await run.fill(account, 'wrong-fixture-password');
+  await run.submit();
+  await expect(run.page.getByRole('alert')).toHaveText('Incorrect password');
+  await run.noPrompt();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await run.fill(account, 'valid-fixture-password');
+  await run.submit();
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=retry');
+  await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+});
+
+dv('PayPal TC-003 waits through verification and discards cancellation', async ({ run }) => {
+  test.setTimeout(75_000);
+  const account = 'paypal-verification@example.test';
+  const before = (await run.ask({ type: 'items' })).items;
+  for (const mode of ['cancel', 'timeout', 'early-timeout', 'failed', 'code-rejected', 'native', 'script', 'early-script']) {
+    const fixture = 'verify-' + mode;
+    await run.loadPayPal(fixture);
+    await run.fill(account, 'valid-fixture-password');
+    await run.submit();
+    await expect(run.page).toHaveURL(paypalVerification + '?fixture=' + fixture);
+    await expect(run.page.locator('[autocomplete="one-time-code"]')).toBeVisible();
+    await expect.poll(() => run.pending()).toMatchObject({
+      destination: { origin: paypal }, completed: !mode.startsWith('early-'),
+    });
+    await run.noPrompt();
+    if (mode === 'cancel') {
+      await run.page.getByRole('button', { name: 'Cancel' }).click();
+    } else if (mode === 'timeout' || mode === 'early-timeout') {
+      await run.page.evaluate(() => document.dispatchEvent(new Event('fixture-verification-expired')));
+    } else {
+      if (mode === 'script') {
+        await run.page.getByRole('button', { name: 'Resend code' }).click();
+        await expect(run.page.getByRole('status')).toHaveText('New code sent');
+        await run.noPrompt();
+      }
+      await run.page.locator('[autocomplete="one-time-code"]').fill('123456');
+      await run.page.getByRole('button', { name: 'Verify code' }).click();
+    }
+    await expect(run.page).toHaveURL(paypalDashboard + '?fixture=' + fixture);
+    if (mode === 'native' || mode.endsWith('script')) {
+      const prompt = await run.prompt(account);
+      await prompt.getByRole('button', { name: '忽略' }).click();
+      await expect.poll(() => prompt.isClosed()).toBe(true);
+    } else {
+      await run.noPrompt();
+      expect((await run.ask({ type: 'items' })).items).toEqual(before);
+    }
+  }
+  expect(await run.calls()).toEqual({ open: 0, fallback: 3 });
+});
+
+dv('PayPal TC-004 rejects manual navigation and unrelated results', async ({ run }) => {
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPal('unrelated');
+  await run.fill('paypal-unrelated@example.test', 'valid-fixture-password');
+  await run.page.goto(paypalDashboard + '?fixture=unrelated');
+  await run.noPrompt();
+  await run.loadPayPal('unrelated');
+  await run.fill('paypal-unrelated@example.test', 'valid-fixture-password');
+  await run.submit();
+  await expect(run.page).toHaveURL(paypalDeveloper + '/unrelated');
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
 });
 
 dv('DV-001 matches Chrome for immediate and delayed Huawei-style OAuth', async ({ run }) => {

@@ -30,6 +30,13 @@ export interface TrackedLogin {
   accountHashBeforeStep?: string;
   actions: string[];
   sourceRouteChanged?: boolean;
+  paypalDeveloper?: boolean;
+  paypalAccount?: boolean;
+  paypalAccountRedirect?: boolean;
+  paypalManualOnly?: boolean;
+  paypalManualHintId?: string;
+  paypalVerifiedReturn?: { documentId: string; location: ResultLocation; sourceDocumentId: string; observationId: string };
+  paypalAccountHash?: string;
   declaredAuth?: DeclaredAuth;
   declaredPhase?: 'service' | 'authorized';
   declaredNavigationKeys?: string[];
@@ -44,6 +51,17 @@ export interface TrackedLogin {
   destinationHttpStatus?: number;
   requestSucceeded?: boolean;
   result?: DocumentTarget;
+  generatedPassword?: boolean;
+  saveOfferRequestSucceeded?: boolean;
+  saveOfferDocumentId?: string;
+  saveOfferReviewDocumentId?: string;
+  saveOfferDomReady?: boolean;
+  saveOfferRetainedAfterInterruption?: boolean;
+  saveOfferLocation?: ResultLocation;
+  saveOfferUsed?: boolean;
+  saveOfferWindowRequested?: boolean;
+  savePromptWindow?: { id: number; hintId: string };
+  manualSaveHintId?: string;
   hintId?: string;
   presented?: boolean;
   autoPresented?: boolean;
@@ -119,7 +137,7 @@ export async function loginTabs() {
 export async function forgetExpiredLogin(tabId: number) {
   await restored;
   const login = tracked.get(tabId);
-  return !!login && Date.now() >= loginExpiresAt(login) && forgetLogin(tabId, login);
+  if (login && Date.now() >= loginExpiresAt(login) && await forgetLogin(tabId, login)) return login;
 }
 
 export function manualPendingInSource(login: TrackedLogin | undefined): login is TrackedLogin {
@@ -177,7 +195,8 @@ export function linkedDeclaredTransition(login: TrackedLogin, details: chrome.we
 }
 
 export function linkedTransition(login: TrackedLogin, details: chrome.webNavigation.WebNavigationTransitionCallbackDetails,
-  committedAt: number, report?: { address: string; fingerprint: string; observedAt: number; challenge?: boolean; nativeQuery?: boolean },
+  committedAt: number, report?: { address: string; fingerprint: string; observedAt: number; challenge?: boolean; nativeQuery?: boolean;
+    paypalVerificationReturn?: boolean },
   start?: NavigationStart) {
   const qualifiers = details.transitionQualifiers;
   if (qualifiers.includes('from_address_bar') || qualifiers.includes('forward_back')) return;
@@ -197,7 +216,9 @@ export function linkedTransition(login: TrackedLogin, details: chrome.webNavigat
     (report.fingerprint === committedFingerprint || qualifiers.includes('server_redirect'));
   if (details.transitionType === 'form_submit') {
     if (login.input && !login.navigationOnly) return;
-    if (login.destination ? reported && report?.challenge : login.actions.includes(address)) return 'form';
+    const linkedChallenge = reported && report?.challenge;
+    if (login.destination ? linkedChallenge : (login.actions.includes(address) ||
+      (login.paypalAccount && linkedChallenge && report.paypalVerificationReturn))) return 'form';
     return;
   }
   // In a child frame Chromium can report a native user submission as manual_subframe.

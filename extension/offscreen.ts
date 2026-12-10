@@ -46,7 +46,7 @@ function getWorker() {
       };
       void chrome.runtime.sendMessage({
         channel: 'write-permission', binding: message.binding, target: message.target, epoch: message.epoch,
-        submissionId: message.submissionId, browser: message.browser, automatic: message.automatic,
+        submissionId: message.submissionId, browser: message.browser, automatic: message.automatic, saveOfferHintId: message.saveOfferHintId,
       } satisfies WritePermission).then(
         (result: Result<boolean> | undefined) => reply(result?.value === true),
         () => reply(false),

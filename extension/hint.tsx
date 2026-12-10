@@ -6,6 +6,7 @@ import type { HintQuery, HintState, HintView, SaveMode, SavePromptDismissal, Sav
 import './styles.css';
 
 const hintId = location.hash.slice(1);
+const standalone = window.parent === window && location.search === '?surface=save';
 
 export function Hint() {
   const [view, setView] = useState<HintView & { tracePresentation?: boolean }>();
@@ -17,9 +18,11 @@ export function Hint() {
   const [accountEdit, setAccountEdit] = useState<string>();
   const [passwordEdit, setPasswordEdit] = useState<string>();
   const [query, setQuery] = useState<{ prefix: string; revision: number }>();
+  const [presentationExpiresAt, setPresentationExpiresAt] = useState<number>();
   const root = useRef<HTMLElement>(null);
   const refreshing = useRef<Promise<void> | null>(null);
   const refreshFailed = useRef(false);
+  const receivedWindowDeadline = useRef(false);
   const lastRefreshMessage = useRef(0);
   const reportedPresentation = useRef(false);
   const promptConnection = useRef<chrome.runtime.Port>(null);
@@ -27,6 +30,14 @@ export function Hint() {
   function refresh() {
     refreshing.current ??= ask<HintView & { tracePresentation?: boolean }>({ type: 'hint-view', hintId }).then((next) => {
       refreshFailed.current = false;
+      if (standalone) {
+        if (next.kind !== 'save' || !next.presentationExpiresAt) {
+          window.close();
+          return;
+        }
+        receivedWindowDeadline.current = true;
+        setPresentationExpiresAt(next.presentationExpiresAt);
+      }
       setView(next);
       setSelection(next.kind === 'save' && next.account && next.updates.length === 1 ? next.updates[0].id : '');
       setResult(next.kind === 'save' ? next.result : undefined);
@@ -35,8 +46,13 @@ export function Hint() {
     }, (reason: unknown) => {
       refreshFailed.current = true;
       const message = reason instanceof Error ? reason.message : '提示已失效';
+      if (standalone && !receivedWindowDeadline.current) {
+        window.close();
+        return;
+      }
       if (window.parent === window && /(?:提示|待保存登录)已失效|待保存登录页面已变化/u.test(message)) {
-        location.replace(chrome.runtime.getURL('popup.html'));
+        if (standalone) window.close();
+        else location.replace(chrome.runtime.getURL('popup.html'));
         return;
       }
       setError(message);
@@ -51,6 +67,7 @@ export function Hint() {
 
   useEffect(() => {
     if (!hintId) return;
+    if (window.parent === window) void ask({ type: 'login-hint-started', hintId }).catch(() => undefined);
     void refresh();
     if (window.parent === window) {
       function withdraw(message: { type?: string; hintId?: string }, sender: chrome.runtime.MessageSender) {
@@ -104,6 +121,22 @@ export function Hint() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!presentationExpiresAt) return;
+    const deadline = presentationExpiresAt;
+    function closeIfExpired() {
+      if (Date.now() >= deadline) window.close();
+    }
+    const timer = setTimeout(closeIfExpired, Math.max(0, deadline - Date.now()));
+    window.addEventListener('focus', closeIfExpired);
+    document.addEventListener('visibilitychange', closeIfExpired);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('focus', closeIfExpired);
+      document.removeEventListener('visibilitychange', closeIfExpired);
+    };
+  }, [presentationExpiresAt]);
+
   const prefix = query?.prefix.toLowerCase() ?? '';
   const accounts = view?.kind === 'accounts' ? view.accounts.filter(({ account }) =>
     account.toLowerCase().startsWith(prefix)) : [];
@@ -111,8 +144,22 @@ export function Hint() {
   const hasSuggestions = accounts.length > 0 || !!canGenerate;
   useEffect(() => {
     if (!view?.tracePresentation || view.kind !== 'save' || view.action === 'none' || reportedPresentation.current) return;
-    reportedPresentation.current = true;
-    void ask({ type: 'login-hint-rendered', hintId }).catch(() => undefined);
+    let frame: number | undefined;
+    function reportVisibleView() {
+      if (reportedPresentation.current || document.visibilityState !== 'visible' || frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (!root.current?.getClientRects().length || document.visibilityState !== 'visible') return;
+        reportedPresentation.current = true;
+        void ask({ type: 'login-hint-rendered', hintId }).catch(() => undefined);
+      });
+    }
+    reportVisibleView();
+    document.addEventListener('visibilitychange', reportVisibleView);
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      document.removeEventListener('visibilitychange', reportVisibleView);
+    };
   }, [view]);
 
   useEffect(() => {
@@ -245,6 +292,7 @@ export function Hint() {
       </footer>
     </>}
     {saveView && <>
+      {saveView.saveOffer && !saved && <p>这是刚提交的登录信息，尚未确认登录成功。</p>}
       <dl className="credentials">
         <div><dt>站点</dt><dd>{saveView.origin}</dd></div>
         <div><dt>账号</dt><dd>{saveView.account || '未填写账号'}</dd></div>

@@ -1,9 +1,10 @@
 import type {
   AccountUseTimes, AutomaticFillChoice, Binding, ExtensionRequest, FillDecision, HintView, ManualFill, ManualFillField, NavigationEvidence, PageCommand, PopupState,
-  Result, SavePromptDismissal, SaveResult, SiteEpoch, SiteRequest, SubmissionConfirmation, Target,
-  VaultCommand, VaultPolicy, VaultRequest, WritePermission,
+  Result, SaveOfferState, SavePromptDismissal, SaveResult, SiteEpoch, SiteRequest, SubmissionConfirmation, Target,
+  VaultCommand, VaultPolicy, VaultRequest, VaultSessionReset, WritePermission,
 } from './protocol';
-import { accountUseKey, HINT_TTL, loginPageTraceCodes, navigationAddress, navigationFingerprint, sameBinding, sameSiteEpoch, siteEpoch, textFingerprint, USERNAME_TTL,
+import { accountUseKey, HINT_TTL, isPayPalDeveloperDashboard, loginPageTraceCodes, navigationAddress, navigationFingerprint,
+  paypalAccountFingerprint, sameBinding, sameSiteEpoch, siteEpoch, textFingerprint, USERNAME_TTL,
   validLoginCredentials, validPreviousUsername, within } from './protocol';
 import { forgetExpiredLogin, forgetLogin, linkedDeclaredTransition, linkedTransition, loginExpiresAt, loginTabs, manualPendingInSource, onlyRemovedQuery,
   rememberLogin, resultLocation, trackedLogin, trackLogin } from './login-navigation';
@@ -11,7 +12,7 @@ import type { NavigationStart, TrackedLogin } from './login-navigation';
 import { appOriginOf, sitePermission } from './origins';
 import { observeScriptValues } from './script-values';
 import { loginTraceUntil, readLoginTrace, recordLoginTrace, startLoginTrace, stopLoginTrace, tracedLoginTab } from './login-trace';
-import { readDeclaredAuth } from './declared-auth';
+import { isPayPalAccountDashboard, isPayPalAccountLogin, isPayPalAuthenticationPage, isPayPalDeveloperLogin, readDeclaredAuth } from './declared-auth';
 import { passwordOriginMatch } from './credential-origin';
 
 type HintTarget = { target: Target; epoch: SiteEpoch; submissionId?: string; selectedItemId?: string; save: boolean; browser?: boolean };
@@ -20,7 +21,8 @@ type SiteAccess = SiteTarget & { epoch: SiteEpoch };
 const trustedStorage = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
 const documentGrants = new Map<string, { epoch: SiteEpoch; source: Omit<Target, 'formId'> }>();
 type NavigationReport = { source: Omit<Target, 'formId'>; observationId: string; address: string; fingerprint: string;
-  submissionId?: string; challenge?: boolean; nativeQuery?: boolean; observedAt: number };
+  submissionId?: string; challenge?: boolean; nativeQuery?: boolean; paypalVerificationReturn?: boolean;
+  paypalCodeSubmit?: true; paypalCodeSubmissionId?: string; observedAt: number };
 const navigationReports = new Map<string, NavigationReport>();
 const reloadReports = new Map<string, Omit<NavigationReport, 'address'> & { activationAt: number }>();
 const abortedReloads = new Set<string>();
@@ -111,6 +113,7 @@ async function reconcileSubmissionUsername(saved: VaultPolicy, tabId: number) {
     submissionId: login.id, stepAccount }, saved.binding);
   if (updated && !login.result && await trackedLogin(tabId) === login) {
     login.signature.accountHash = accountHash;
+    if (login.paypalDeveloper || login.paypalAccount) login.paypalAccountHash = paypalAccountFingerprint(stepAccount);
     await rememberLogin(login).catch(() => undefined);
   }
 }
@@ -336,7 +339,7 @@ async function verifyToolbarFocus(saved: VaultPolicy, target: Omit<Target, 'form
   }
 }
 
-async function traceHint(hintId: string, code: 'popup-rendered' | 'popup-view-failed') {
+async function traceHint(hintId: string, code: 'popup-view-started' | 'popup-rendered' | 'popup-view-failed') {
   const tabId = tracedLoginTab();
   if (tabId !== undefined && typeof hintId === 'string' && hintId && (await trackedLogin(tabId))?.hintId === hintId) {
     recordLoginTrace(tabId, code);
@@ -417,136 +420,297 @@ async function restoreToolbar(tabId: number, hintId?: string) {
   }
 }
 
-async function discardLogin(login: TrackedLogin, saved?: VaultPolicy, withdrawPrompt = false) {
+function browserHintUrl(hintId: string) {
+  return chrome.runtime.getURL(`hint.html?surface=save#${hintId}`);
+}
+
+function topHintSender(sender: chrome.runtime.MessageSender, hintId: string) {
+  return sender.url === browserHintUrl(hintId) && sender.frameId === 0 &&
+    (sender.documentLifecycle === undefined || sender.documentLifecycle === 'active') && sender.tab?.url === sender.url;
+}
+
+async function ownedSavePromptWindow(windowId: number, hintId: string) {
+  const popup = await chrome.windows.get(windowId, { populate: true }).catch(() => undefined);
+  if (popup?.type === 'popup' && popup.tabs?.length === 1 &&
+      (popup.tabs[0].pendingUrl ?? popup.tabs[0].url) === browserHintUrl(hintId)) return popup;
+}
+
+async function closeSavePromptWindow(windowId: number, hintId: string) {
+  if (await ownedSavePromptWindow(windowId, hintId)) await chrome.windows.remove(windowId).catch(() => undefined);
+}
+
+function withdrawSavePrompt(login: TrackedLogin, hintId = login.savePromptWindow?.hintId) {
+  if (!hintId) return;
+  const window = login.savePromptWindow;
+  if (window?.hintId === hintId) login.savePromptWindow = undefined;
+  void chrome.runtime.sendMessage({ type: 'save-prompt-withdrawn', hintId }).catch(() => undefined);
+  if (window?.hintId === hintId) void closeSavePromptWindow(window.id, hintId).catch(() => undefined);
+}
+
+async function discardLogin(login: TrackedLogin, saved?: VaultPolicy, completedHintId?: string) {
   const { tabId } = login.source;
   if (!await forgetLogin(tabId, login)) return;
-  if (withdrawPrompt && login.hintId) {
-    void chrome.runtime.sendMessage({ type: 'save-prompt-withdrawn', hintId: login.hintId }).catch(() => undefined);
-  }
+  if (!completedHintId || login.savePromptWindow?.hintId !== completedHintId) withdrawSavePrompt(login);
   if (Date.now() >= loginExpiresAt(login)) recordLoginTrace(tabId, 'candidate-expired');
   await restoreToolbar(tabId, login.hintId).catch(() => undefined);
   const { binding } = saved ?? await profile();
   if (binding) await vault({ type: 'pending-dismiss', tabId, submissionId: login.id }, binding);
 }
 
+function ordinaryPasswordSubmission(login: TrackedLogin) {
+  const signature = login.signature;
+  return login.staged && !login.input && !login.onlyForFallback && !login.generatedPassword &&
+    login.source.frameId === 0 && !login.declaredAuth && !login.declaredPhase && !login.paypalDeveloper &&
+    !!(signature?.passwordId || signature?.passwordField) && !signature?.changePassword && !signature?.newPasswordField;
+}
+
+function saveOfferTarget(login: TrackedLogin) {
+  const target = login.destination ?? login.source;
+  if (ordinaryPasswordSubmission(login) && !login.attempt && target.frameId === 0 && target.origin === login.source.origin &&
+      target.documentId === login.saveOfferDocumentId &&
+      (target === login.source ? !login.navigationOnly : login.completed || login.saveOfferDomReady)) return target;
+}
+
+function saveOfferReviewTarget(login: TrackedLogin) {
+  const target = login.destination ?? login.source;
+  // This binding permits checking an interruption, not issuing a new offer.
+  if (ordinaryPasswordSubmission(login) && (!login.attempt || login.attempt.from === target.documentId) &&
+      (!login.result || login.saveOfferLocation) &&
+      target.frameId === 0 && target.origin === login.source.origin &&
+      (target.documentId === login.saveOfferReviewDocumentId || target.documentId === login.saveOfferDocumentId)) return target;
+}
+
+function sameOfferLocation(expected: TrackedLogin['saveOfferLocation'], current: TrackedLogin['saveOfferLocation']) {
+  return expected?.parameters.length === current?.parameters.length && onlyRemovedQuery(expected, current);
+}
+
+async function askSaveOffer(login: TrackedLogin, target: Omit<Target, 'formId'>, observe = false) {
+  const inSource = target.documentId === login.source.documentId;
+  return notify<SaveOfferState>({ ...target, formId: '' }, { type: 'save-offer-evidence', submissionId: login.id,
+    inSource, httpStatus: login.destinationHttpStatus,
+    requireResponseStatus: !inSource && !login.completed ? true : undefined,
+    observeUntil: observe ? loginExpiresAt(login) : undefined });
+}
+
+async function withdrawSaveOffer(login: TrackedLogin) {
+  if (!login.saveOfferLocation) return;
+  const { hintId } = login;
+  login.saveOfferLocation = undefined;
+  login.result = undefined;
+  login.hintId = undefined;
+  login.presented = false;
+  login.autoPresented = undefined;
+  login.autoNewPresented = undefined;
+  submissionConfirmations.delete(login);
+  if (hintId) {
+    withdrawSavePrompt(login, hintId);
+    await restoreToolbar(login.source.tabId, hintId).catch(() => undefined);
+  }
+  await rememberLogin(login);
+}
+
 async function checkBrowserResult(saved: VaultPolicy, login: TrackedLogin, active = true) {
   const result = login.result;
-  if (!result || (login.declaredPhase && (!login.completed || login.attempt)) || !await validSubmitter(saved, login)) {
+  const offerLocation = login.saveOfferLocation;
+  if (result && offerLocation) {
+    const { tabId } = result;
+    const tab = await chrome.tabs.get(tabId);
+    if ((active && !tab.active) || saveOfferTarget(login) !== result ||
+        !await validSubmitter(saved, login) || !await siteAccess(saved, result) ||
+        !sameOfferLocation(offerLocation, await resultLocation(tab.url ?? '')) ||
+        await askSaveOffer(login, result) !== 'ready') {
+      throw new Error('待保存登录页面已变化');
+    }
+    const latest = await chrome.tabs.get(tabId);
+    if ((active && !latest.active) || latest.url !== tab.url ||
+        await trackedLogin(tabId) !== login || login.result !== result || saveOfferTarget(login) !== result ||
+        login.saveOfferLocation !== offerLocation) {
+      throw new Error('待保存登录页面已变化');
+    }
+    return latest;
+  }
+  const verifiedReturn = currentPayPalVerifiedReturn(login);
+  if (!result || (login.paypalManualOnly && !verifiedReturn) || (login.declaredPhase && (!login.completed || login.attempt)) ||
+      !await validSubmitter(saved, login)) {
     throw new Error('待保存登录已失效');
   }
   const tab = await chrome.tabs.get(result.tabId);
   if (login.frameExit && !await sourceFrameRemoved(login)) throw new Error('登录框架已变化');
   if ((active && !tab.active) || !await siteAccess(saved, result) ||
       (login.declaredPhase && !onlyRemovedQuery(login.destinationLocation, await resultLocation(tab.url ?? ''))) ||
+      (verifiedReturn && !onlyRemovedQuery(verifiedReturn.location, await resultLocation(tab.url ?? ''))) ||
       (await notify<NavigationEvidence>({ ...result, formId: '' },
         { type: 'navigation-result', signature: login.signature,
           httpStatus: login.destinationHttpStatus,
           requireAuthentication: login.requireAuthentication,
            frameExit: login.frameExit,
           submissionId: login.id,
+          paypalDeveloperResult: login.paypalDeveloper,
+          paypalAccountResult: paypalResultMode(login),
+          paypalAccountHash: login.paypalDeveloper ? login.paypalAccountHash : undefined,
           providerAuthenticated: login.declaredPhase === 'authorized' }))?.state !== 'success' ||
       (login.parentReload && await reloadedChildResult(login) !== 'success') ||
       await trackedLogin(result.tabId) !== login || login.result !== result ||
+      (verifiedReturn && currentPayPalVerifiedReturn(login) !== verifiedReturn) ||
       (login.declaredPhase && (!login.completed || login.attempt))) {
     throw new Error('待保存登录页面已变化');
   }
   return tab;
 }
 
-const browserHintPreparations = new WeakMap<TrackedLogin, { result: Omit<Target, 'formId'>; manual: boolean }>();
+type SavePromptPreparation = { hintId: string; finished: Promise<void>; creation?: Promise<void> };
+const savePromptPreparations = new WeakMap<TrackedLogin, SavePromptPreparation>();
 
-async function presentBrowserHint(saved: VaultPolicy, login: TrackedLogin, manual = false) {
-  const result = login.result;
-  const { hintId } = login;
-  const previous = browserHintPreparations.get(login);
-  if (!hintId || login.presented || !result || (previous?.result === result && (!manual || previous.manual))) return;
-  const preparation = { result, manual };
-  const { tabId } = result;
-  browserHintPreparations.set(login, preparation);
-  const popup = `hint.html#${hintId}`;
+function savePromptBounds(source: chrome.windows.Window) {
+  const { left, top, width: sourceWidth } = source;
+  if (left === undefined || top === undefined || sourceWidth === undefined ||
+      !Number.isFinite(left) || !Number.isFinite(top) || !Number.isFinite(sourceWidth) || sourceWidth <= 0) {
+    throw new Error('无法确定原浏览器窗口的位置，请重新打开密匣');
+  }
+  const width = 385;
+  const height = 410;
+  const inset = 14;
+  return { width, height, left: Math.round(left + sourceWidth - width - inset), top: Math.round(top + inset) };
+}
+
+async function currentSavePromptBounds(tab: chrome.tabs.Tab, requireFocus: boolean) {
+  const source = await chrome.windows.get(tab.windowId, { populate: true });
+  if (tab.id === undefined || (requireFocus && !source.focused) || source.incognito !== tab.incognito ||
+      !source.tabs?.some((current) => current.id === tab.id && current.active && current.url === tab.url)) return;
+  return savePromptBounds(source);
+}
+
+async function presentBrowserHint(saved: VaultPolicy, login: TrackedLogin, manual = false, resume = false) {
+  const { hintId, result } = login;
+  if (!hintId || !result || (!manual && !resume && (login.presented || (login.saveOfferLocation && login.saveOfferWindowRequested)))) return;
+  await presentSavePrompt(saved, login, hintId, manual, result, resume);
+}
+
+async function presentSavePrompt(saved: VaultPolicy, login: TrackedLogin, hintId: string, manual: boolean,
+  result?: TrackedLogin['result'], resume = false): Promise<void> {
+  const { tabId } = login.source;
+  for (let previous = savePromptPreparations.get(login); previous; previous = savePromptPreparations.get(login)) {
+    if (!manual && !resume) return;
+    await previous.finished;
+    if (await trackedLogin(tabId) !== login || login.result !== result ||
+        (result ? login.hintId : login.manualSaveHintId) !== hintId) return;
+  }
+  let complete!: () => void;
+  const finished = new Promise<void>((resolve) => { complete = resolve; });
+  const preparation: SavePromptPreparation = { hintId, finished };
+  savePromptPreparations.set(login, preparation);
   async function isCurrent() {
-    return await trackedLogin(tabId) === login && browserHintPreparations.get(login) === preparation &&
-      login.result === result && login.hintId === hintId;
+    return await trackedLogin(tabId) === login && savePromptPreparations.get(login) === preparation &&
+      login.result === result && (result ? login.hintId : login.manualSaveHintId) === hintId;
   }
-  function resumeReturnedResult() {
-    if (browserHintPreparations.get(login) !== preparation || !login.declaredReturned ||
-        !login.result || login.result === result) return;
-    login.presented = false;
-    void profile().then((current) => presentBrowserHint(current, login)).catch(() => undefined);
+
+  async function alignWindow(id: number, tab: chrome.tabs.Tab, bounds: ReturnType<typeof savePromptBounds>) {
+    // A move or resize during the browser call can change the anchor without changing tabs.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = await currentSavePromptBounds(tab, false).catch(() => undefined);
+      if (!current || !await isCurrent()) return false;
+      if (current.left === bounds.left && current.top === bounds.top) return true;
+      if (attempt === 2 || !await chrome.windows.update(id, { left: current.left, top: current.top }).catch(() => undefined)) return false;
+      bounds = current;
+    }
+    return false;
   }
-  let autoNew = false;
-  function opening() {
-    login.presented = true;
-    login.autoPresented = !manual;
-    login.autoNewPresented = autoNew;
-  }
+
   try {
-    const tab = await checkBrowserResult(saved, login, false);
     if (!await isCurrent()) return;
-    if (!tab.active) {
-      recordLoginTrace(login.source.tabId, 'popup-tab-inactive');
+    const authorization = authorizationRev;
+    const existing = login.savePromptWindow;
+    const tab = await checkSavePromptCandidate(saved, login, hintId, undefined, false);
+    if (!await isCurrent()) return;
+    if (!resume && existing?.hintId === hintId && await ownedSavePromptWindow(existing.id, hintId)) {
+      if (manual || !result) {
+        const bounds = await currentSavePromptBounds(tab, true);
+        if (!await isCurrent() || login.savePromptWindow !== existing) return;
+        if (authorization !== authorizationRev) throw new Error('密匣授权状态已变化');
+        if (!bounds) return;
+        await chrome.windows.update(existing.id, { ...bounds, focused: true });
+        if (!await alignWindow(existing.id, tab, bounds) || authorization !== authorizationRev) {
+          await closeSavePromptWindow(existing.id, hintId);
+          if (await isCurrent() && login.savePromptWindow === existing) {
+            login.savePromptWindow = undefined;
+            await rememberLogin(login).catch(() => undefined);
+          }
+        }
+      }
       return;
     }
-    const sourceWindow = await chrome.windows.get(tab.windowId);
     if (!await isCurrent()) return;
-    if (!sourceWindow.focused) {
-      recordLoginTrace(login.source.tabId, 'popup-window-inactive');
-      return;
+    if (existing) {
+      await closeSavePromptWindow(existing.id, existing.hintId);
+      if (await ownedSavePromptWindow(existing.id, existing.hintId)) throw new Error('原保存提示尚未关闭，请重试');
     }
+    if (!await isCurrent()) return;
+    if (login.savePromptWindow === existing) login.savePromptWindow = undefined;
+
+    let autoNew = false;
     if (!manual) {
       const view = await vault<HintView>({ type: 'hint-view', hintId }, saved.binding);
       if (!await isCurrent()) return;
       if (view.kind !== 'save' || view.action === 'none') return await discardLogin(login, saved);
       autoNew = view.action === 'new';
-      if (autoNew) {
+      if (autoNew || login.paypalAccount || login.saveOfferLocation) {
         const preference = await savePromptPreference(login.epoch);
         if (preference.blocked ||
-            (preference.dismissals?.[textFingerprint(view.account)] ?? 0) >= savePromptDismissalThreshold) return;
+            (autoNew && (preference.dismissals?.[textFingerprint(view.account)] ?? 0) >= savePromptDismissalThreshold)) return;
       }
     }
-    await checkBrowserResult(await profile(), login);
+
+    const freshTab = await checkSavePromptCandidate(await profile(), login, hintId, undefined, false);
+    const bounds = await currentSavePromptBounds(freshTab, true);
     if (!await isCurrent()) return;
-    let toolbarOpened = false;
-    try {
-      await chrome.action.setPopup({ tabId: login.source.tabId, popup });
-      if (!await isCurrent()) {
-        if (await trackedLogin(result.tabId) !== login) await restoreToolbar(result.tabId, hintId).catch(() => undefined);
-        resumeReturnedResult();
-        return;
-      }
-      if (typeof chrome.action.openPopup === 'function') {
-        opening();
-        await chrome.action.openPopup({ windowId: tab.windowId });
-        toolbarOpened = true;
-      }
-    } catch {
-      if (!await isCurrent()) return resumeReturnedResult();
-      login.presented = false;
-      recordLoginTrace(login.source.tabId, 'popup-toolbar-unavailable');
+    if (authorization !== authorizationRev) throw new Error('密匣授权状态已变化');
+    if (!bounds) {
+      recordLoginTrace(tabId, 'popup-window-inactive');
+      return;
     }
-    if (!toolbarOpened) {
-      await checkBrowserResult(await profile(), login);
-      if (!await isCurrent()) return;
-      opening();
-      await chrome.windows.create({ url: chrome.runtime.getURL(popup), type: 'popup', width: 385, height: 410, focused: true });
+    if (result) {
+      login.presented = true;
+      login.autoPresented = !manual;
+      login.autoNewPresented = autoNew;
+      if (login.saveOfferLocation && !manual) login.saveOfferWindowRequested = true;
     }
-    if (!await isCurrent()) return resumeReturnedResult();
-    await rememberLogin(login).catch(() => undefined);
-    recordLoginTrace(login.source.tabId, toolbarOpened ? 'popup-opened' : 'popup-window-opened');
+    recordLoginTrace(tabId, 'popup-window-requested');
+    preparation.creation = (async () => {
+      const created = await chrome.windows.create({ ...bounds, url: browserHintUrl(hintId), type: 'popup',
+        focused: true, incognito: freshTab.incognito });
+      if (created?.id === undefined) throw new Error('未能打开保存提示窗口');
+      if (created.incognito !== freshTab.incognito || !await alignWindow(created.id, freshTab, bounds) ||
+          authorization !== authorizationRev) {
+        await closeSavePromptWindow(created.id, hintId);
+        if (!await isCurrent()) return;
+        throw new Error('保存提示的浏览窗口已变化');
+      }
+      login.savePromptWindow = { id: created.id, hintId };
+      await rememberLogin(login).catch(() => undefined);
+      recordLoginTrace(tabId, 'popup-window-opened');
+    })();
+    await preparation.creation;
   } catch (error) {
-    if (!await isCurrent()) return resumeReturnedResult();
-    recordLoginTrace(login.source.tabId, 'popup-open-failed');
-    login.presented = false;
-    login.autoPresented = manual ? false : undefined;
-    login.autoNewPresented = undefined;
-    await rememberLogin(login);
-    if (await isCurrent()) await restoreToolbar(login.source.tabId, hintId).catch(() => undefined);
+    if (!await isCurrent()) return;
+    recordLoginTrace(tabId, 'popup-open-failed');
+    if (result && !login.savePromptWindow) {
+      login.presented = false;
+      login.autoPresented = manual ? false : undefined;
+      login.autoNewPresented = undefined;
+      await rememberLogin(login).catch(() => undefined);
+    }
     throw error;
   } finally {
-    if (browserHintPreparations.get(login) === preparation) browserHintPreparations.delete(login);
+    if (savePromptPreparations.get(login) === preparation) {
+      savePromptPreparations.delete(login);
+      if ((!result || login.declaredReturned) && login.result && login.result !== result && !login.presented) {
+        login.presented = false;
+        void profile().then((current) => presentBrowserHint(current, login)).catch(() => undefined);
+      }
+    }
+    complete();
   }
 }
-
 async function settleUsernameReports(login: TrackedLogin) {
   if (login.usernameStep) {
     const incoming = usernameArrivals.get(login.source.tabId)?.has(login.source.documentId);
@@ -559,14 +723,31 @@ async function settleUsernameReports(login: TrackedLogin) {
 }
 
 const submissionConfirmations = new WeakMap<TrackedLogin, Promise<SubmissionConfirmation>>();
+const paypalManualOpenings = new WeakSet<TrackedLogin>();
 
-async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omit<Target, 'formId'>, manual = false) {
+function prefersPayPalManual(login: TrackedLogin) {
+  return paypalManualOpenings.has(login) || !!login.paypalManualHintId;
+}
+
+async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omit<Target, 'formId'>, manual = false,
+  offerLocation?: NonNullable<TrackedLogin['saveOfferLocation']>) {
   await settleUsernameReports(login);
-  if (!login.staged || (login.onlyForFallback && !manual) || await trackedLogin(result.tabId) !== login || login.result) return;
-  if (!login.destination && login.source.origin === 'https://accounts.google.com') return;
+  const verifiedReturn = currentPayPalVerifiedReturn(login);
+  if (!login.staged || (login.onlyForFallback && !manual) || await trackedLogin(result.tabId) !== login || login.result ||
+      (!manual && login.saveOfferUsed)) return;
+  if (offerLocation) {
+    if (saveOfferTarget(login) !== result || prefersPayPalManual(login)) return;
+  } else {
+    if ((login.paypalManualOnly && !verifiedReturn) || (!manual && verifiedReturn && prefersPayPalManual(login))) return;
+    if (!login.destination && login.source.origin === 'https://accounts.google.com') return;
+    if (login.paypalDeveloper && !isPayPalDeveloperDashboard(login.destinationLocation?.address)) return;
+    if (login.paypalAccount && (login.input || !login.paypalAccountHash ||
+        !isPayPalAccountDashboard(login.destinationLocation?.address))) return;
+  }
   if ((login.destination && login.destination.documentId !== result.documentId) ||
       (login.declaredPhase && (!login.completed || login.attempt))) return;
   login.result = result;
+  login.saveOfferLocation = offerLocation;
   if (!login.destination && login.source.frameId) {
     recordLoginTrace(result.tabId, result.frameId === 0 ? 'frame-exit-confirmation-started' : 'frame-confirmation-started');
   }
@@ -575,12 +756,14 @@ async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omi
     await checkBrowserResult(saved, login, false);
     if (login.result !== result) return;
     if (!login.hintId) {
-      const allowAutomatic = !manual && !(await savePromptPreference(login.epoch)).blocked;
+      const allowAutomatic = !offerLocation && !manual && !login.paypalDeveloper && !login.paypalAccount &&
+        !(await savePromptPreference(login.epoch)).blocked && !login.saveOfferRetainedAfterInterruption;
       if (await trackedLogin(result.tabId) !== login || login.result !== result) return;
       let request = submissionConfirmations.get(login);
       if (!request) {
         const confirmation = vault<SubmissionConfirmation>({ type: 'submission-confirm', target: login.source, epoch: login.epoch,
-          submissionId: login.id, manual, allowAutomatic }, saved.binding);
+          submissionId: login.id, manual, allowAutomatic, paypalVerifiedReturn: !offerLocation && verifiedReturn ? true : undefined,
+          saveOffer: offerLocation ? true : undefined }, saved.binding);
         submissionConfirmations.set(login, confirmation);
         void confirmation.catch(() => {
           if (submissionConfirmations.get(login) === confirmation) submissionConfirmations.delete(login);
@@ -589,18 +772,31 @@ async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omi
       }
       const confirmation = await request;
       if (await trackedLogin(result.tabId) !== login || login.result !== result) return;
-      if (confirmation.kind !== 'unavailable') {
+      if (confirmation.kind === 'manual-pending' || (!manual && verifiedReturn && prefersPayPalManual(login) && confirmation.kind === 'hint')) {
+        if (offerLocation) {
+          login.saveOfferUsed = true;
+          return await withdrawSaveOffer(login);
+        }
+        login.result = undefined;
+        login.paypalManualOnly = true;
+        login.paypalVerifiedReturn = undefined;
+        submissionConfirmations.delete(login);
+        await rememberLogin(login);
+        return;
+      }
+      if (!offerLocation && confirmation.kind !== 'unavailable') {
         clearPreviousUsernames(login.source, login.epoch);
         void notify({ ...result, formId: '' }, { type: 'login-confirmed', submissionId: login.id }).catch(() => undefined);
       }
       if (confirmation.kind !== 'hint') {
-        if (confirmation.kind === 'duplicate' && confirmation.itemId) void markAccountUsed(login.epoch, confirmation.itemId);
+        if (!offerLocation && confirmation.kind === 'duplicate' && confirmation.itemId) void markAccountUsed(login.epoch, confirmation.itemId);
         const code = confirmation.kind === 'copied' ? 'credentials-copied' : confirmation.kind === 'generated' ? 'generated-password-saved' :
           confirmation.kind === 'duplicate' ? 'credentials-duplicate' : 'confirmation-unavailable';
         recordLoginTrace(result.tabId, code);
         return await discardLogin(login, saved);
       }
       login.hintId = confirmation.id;
+      if (offerLocation) login.saveOfferUsed = true;
       recordLoginTrace(result.tabId, 'save-hint-created');
       await rememberLogin(login);
     }
@@ -608,6 +804,7 @@ async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omi
   } catch (error) {
     if (await trackedLogin(result.tabId) !== login || login.result !== result) return;
     recordLoginTrace(result.tabId, 'confirmation-failed');
+    if (offerLocation && !login.hintId) return await withdrawSaveOffer(login);
     if (!login.hintId) {
       login.result = undefined;
       await rememberLogin(login);
@@ -616,29 +813,141 @@ async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omi
   }
 }
 
+async function inspectSaveOffer(saved: VaultPolicy, login: TrackedLogin) {
+  const target = saveOfferTarget(login);
+  if (login.result || login.saveOfferUsed) return true;
+  if (!target || !await validSubmitter(saved, login) || !await siteAccess(saved, target)) return false;
+  const location = await resultLocation((await chrome.tabs.get(target.tabId)).url ?? '');
+  if (!location || (login.destination && !sameOfferLocation(location, login.destinationLocation)) ||
+      await trackedLogin(target.tabId) !== login || saveOfferTarget(login) !== target) return false;
+  const state = await askSaveOffer(login, target, true).catch(() => undefined);
+  if (await trackedLogin(target.tabId) !== login || saveOfferTarget(login) !== target) return true;
+  if (state === 'failed') {
+    recordLoginTrace(target.tabId, 'save-offer-failed');
+    await discardLogin(login, saved);
+    return true;
+  }
+  if (state === 'retry') {
+    recordLoginTrace(target.tabId, 'save-offer-retry-pending');
+    return true;
+  }
+  if (login.result || login.saveOfferUsed || (await savePromptPreference(login.epoch)).blocked) return true;
+  if (state !== 'ready') {
+    recordLoginTrace(target.tabId, state === 'waiting' ? 'save-offer-waiting' : 'save-offer-evidence-unavailable');
+    return false;
+  }
+  recordLoginTrace(target.tabId, 'save-offer-ready');
+  await confirmLogin(saved, login, target, false, location);
+  return true;
+}
+
+async function reviewSaveOfferInterruption(saved: VaultPolicy, login: TrackedLogin, target: Omit<Target, 'formId'>) {
+  if (login.attempt || saveOfferReviewTarget(login) !== target || await trackedLogin(target.tabId) !== login) return;
+  if (saveOfferTarget(login) === target && !login.result && !login.saveOfferUsed) {
+    await inspectSaveOffer(saved, login);
+    return;
+  }
+  if (!await validSubmitter(saved, login) || !await siteAccess(saved, target)) return;
+  const state = await askSaveOffer(login, target).catch(() => undefined);
+  if (await trackedLogin(target.tabId) !== login || login.attempt || saveOfferReviewTarget(login) !== target) return;
+  if (state === 'failed') {
+    recordLoginTrace(target.tabId, 'save-offer-failed');
+    await discardLogin(login, saved);
+  } else if (login.saveOfferLocation && (state === 'retry' || state === 'waiting')) {
+    login.saveOfferUsed = true;
+    await withdrawSaveOffer(login);
+  }
+}
+
+async function rememberSoftSaveOfferInterruption(login: TrackedLogin) {
+  if (login.saveOfferRetainedAfterInterruption) return;
+  // Keeping a draft through a soft interruption must not newly enable legacy automatic writes.
+  login.saveOfferRetainedAfterInterruption = true;
+  await rememberLogin(login).catch(() => undefined);
+}
+
+function paypalResultMode(login: TrackedLogin): Extract<PageCommand, { type: 'navigation-result' }>['paypalAccountResult'] {
+  if (!login.paypalAccount) return;
+  if (!isPayPalAccountDashboard(login.destinationLocation?.address)) return 'pending';
+  if (login.destination?.documentId === login.source.documentId) return 'same-document';
+  return login.paypalAccountRedirect ? 'redirect' : 'destination';
+}
+
+function currentPayPalVerifiedReturn(login: TrackedLogin) {
+  const proof = login.paypalVerifiedReturn;
+  if (login.paypalAccount && proof && !login.attempt && login.destination?.documentId === proof.documentId &&
+      onlyRemovedQuery(proof.location, login.destinationLocation)) return proof;
+}
+
+function isPayPalManualVerification(address: string | undefined) {
+  return isPayPalAuthenticationPage(address) &&
+    !/\/(?:password-recovery|account-recovery|log-?out|sign-?out|cancel)(?:\/|$)/iu.test(address ?? '');
+}
+
+function paypalManualDestination(login: TrackedLogin | undefined) {
+  const target = login?.destination;
+  const address = login?.destinationLocation?.address;
+  if (login?.paypalAccount && login.staged && !login.input && login.paypalAccountHash && login.source.frameId === 0 &&
+      (login.destinationHttpStatus ?? 0) < 400 &&
+      target?.frameId === 0 && target.origin === login.source.origin &&
+      (isPayPalManualVerification(address) || isPayPalAccountDashboard(address))) return target;
+}
+
+async function keepPayPalManualDraft(login: TrackedLogin, destination: Omit<Target, 'formId'>) {
+  if (await trackedLogin(destination.tabId) !== login || login.result || paypalManualDestination(login) !== destination) return false;
+  if (!login.paypalManualOnly || login.paypalVerifiedReturn) {
+    login.paypalManualOnly = true;
+    login.paypalVerifiedReturn = undefined;
+    await rememberLogin(login).catch(() => undefined);
+  }
+  return true;
+}
+
 async function inspectNavigation(login: TrackedLogin) {
   const destination = login.destination;
-  if (!destination || !login.staged || !login.completed) return;
-  if (login.result) return;
+  if (!destination || !login.staged || login.attempt) return;
+  if (login.result && (!login.saveOfferLocation || !login.paypalAccount || !login.completed)) return;
+  if (!login.completed && saveOfferTarget(login) !== destination) return;
   if (login.usernameStep) await settleUsernameReports(login);
   const saved = await profile();
   if (!await validSubmitter(saved, login) || !await siteAccess(saved, destination)) {
     recordLoginTrace(destination.tabId, 'result-site-unavailable');
     return;
   }
+  const offerHandled = saveOfferTarget(login) === destination && await inspectSaveOffer(saved, login);
+  if (await trackedLogin(destination.tabId) !== login || login.destination !== destination || !login.completed ||
+      (offerHandled && !login.paypalAccount)) return;
+  const paypalDeveloperResult = login.paypalDeveloper && isPayPalDeveloperDashboard(login.destinationLocation?.address);
+  const paypalAccountResult = paypalResultMode(login);
   const reported = await notify<NavigationEvidence>({ ...destination, formId: '' },
     { type: 'navigation-result', signature: login.signature, requireAuthentication: login.requireAuthentication,
       httpStatus: login.destinationHttpStatus,
-      providerAuthenticated: login.declaredPhase === 'authorized', observeUntil: loginExpiresAt(login) }).catch((error: unknown) => {
+      paypalDeveloperResult, paypalAccountResult, paypalAccountHash: paypalDeveloperResult ? login.paypalAccountHash : undefined,
+      submissionId: paypalAccountResult === 'same-document' ? login.id : undefined,
+      resultSubmissionId: login.id,
+      providerAuthenticated: login.declaredPhase === 'authorized',
+      observeUntil: loginExpiresAt(login) }).catch((error: unknown) => {
     recordLoginTrace(destination.tabId, 'result-document-unreachable');
     throw error;
   });
   const outcome = login.parentReload && reported?.state === 'success' ? { state: await reloadedChildResult(login) } : reported;
-  if (await trackedLogin(destination.tabId) !== login || login.destination !== destination || !login.completed) return;
+  if (offerHandled || await trackedLogin(destination.tabId) !== login || login.destination !== destination || !login.completed) return;
   if (outcome?.state === 'failure') {
+    if (saveOfferReviewTarget(login) === destination && reported?.interruption === 'cancelled') {
+      recordLoginTrace(destination.tabId, 'save-offer-cancelled');
+      return await discardLogin(login, saved);
+    }
+    if (reported?.paypalManualInteraction && await keepPayPalManualDraft(login, destination)) return;
+    if (await trackedLogin(destination.tabId) !== login || login.destination !== destination || !login.completed) return;
+    if (saveOfferReviewTarget(login) === destination) {
+      recordLoginTrace(destination.tabId, 'save-offer-interruption-rechecked');
+      await rememberSoftSaveOfferInterruption(login);
+      return await reviewSaveOfferInterruption(saved, login, destination);
+    }
     recordLoginTrace(destination.tabId, 'result-failed');
     await discardLogin(login, saved);
-  } else if (outcome?.state === 'success' && login.declaredPhase !== 'service') {
+  } else if (outcome?.state === 'success' && (!login.paypalManualOnly || currentPayPalVerifiedReturn(login)) && login.declaredPhase !== 'service' &&
+      (!login.paypalDeveloper || paypalDeveloperResult) && paypalAccountResult !== 'pending') {
     recordLoginTrace(destination.tabId, 'result-confirmed');
     await confirmLogin(saved, login, destination);
   } else {
@@ -691,7 +1000,7 @@ async function inspectFrameExit(saved: VaultPolicy, login: TrackedLogin, reporte
   if (!await siteAccess(saved, parent)) return;
   const outcome = await notify<NavigationEvidence>({ ...parent, formId: '' }, {
     type: 'navigation-result', signature: login.signature, submissionId: login.id,
-    frameExit: true, observeUntil: loginExpiresAt(login),
+    frameExit: true, resultSubmissionId: login.id, observeUntil: loginExpiresAt(login),
   });
   if (await trackedLogin(parent.tabId) !== login || login.destination || login.result) return;
   if (outcome?.state === 'failure') return discardLogin(login, saved);
@@ -708,16 +1017,23 @@ function uiPath(sender: chrome.runtime.MessageSender) {
 
 async function resolveHint(saved: VaultPolicy, hintId: string, sender?: chrome.runtime.MessageSender): Promise<HintTarget> {
   const hint = await vault<HintTarget>({ type: 'hint-target', hintId }, saved.binding);
-  if (hint.browser) {
+  if (hint.save) {
     const login = await trackedLogin(hint.target.tabId);
-    if (!login || login.id !== hint.submissionId || login.hintId !== hintId || (sender &&
-        (sender.url !== `${chrome.runtime.getURL('hint.html')}#${hintId}` || (sender.frameId ?? 0) !== 0 ||
-          (sender.documentLifecycle !== undefined && sender.documentLifecycle !== 'active') ||
-          (sender.tab && sender.tab.url !== sender.url)))) throw new Error('提示已失效');
-    await checkBrowserResult(saved, login);
+    if (!login || login.id !== hint.submissionId ||
+        (hint.browser ? login.hintId : login.manualSaveHintId) !== hintId) throw new Error('提示已失效');
+    if (sender && (!sender.tab || !topHintSender(sender, hintId))) throw new Error('提示已失效');
+    const popup = sender?.tab;
+    if (popup && login.savePromptWindow?.hintId !== hintId) {
+      const preparation = savePromptPreparations.get(login);
+      if (preparation?.hintId === hintId) await preparation.creation;
+    }
+    const window = login.savePromptWindow;
+    if (popup && (window?.hintId !== hintId || window.id !== popup.windowId ||
+        !await ownedSavePromptWindow(window.id, hintId))) throw new Error('提示已失效');
+    const tab = await checkSavePromptCandidate(saved, login, hintId, hint);
+    if (popup && (login.savePromptWindow !== window || popup.incognito !== tab.incognito)) throw new Error('提示已失效');
     return hint;
   }
-  if (hint.save && !await manualSaveAvailable(hint.target, hint.submissionId)) throw new Error('提示已失效');
   if (sender && (sender.url !== `${chrome.runtime.getURL('hint.html')}#${hintId}` ||
       sender.frameId === undefined || sender.frameId === 0 || !sender.documentId ||
       (sender.documentLifecycle !== undefined && sender.documentLifecycle !== 'active') ||
@@ -730,7 +1046,7 @@ async function resolveHint(saved: VaultPolicy, hintId: string, sender?: chrome.r
     if (view?.parentDocumentId && view.parentDocumentId !== hint.target.documentId) throw new Error('提示已失效');
   }
   await verifySite(saved, hint.target, hint.epoch);
-  await verifyTarget(hint.target, !hint.save, hint.save ? undefined : hintId);
+  await verifyTarget(hint.target, true, hintId);
   return hint;
 }
 
@@ -876,6 +1192,9 @@ async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chro
     const stepAccount = submitted.usernameStep
       ? await previousUsername(saved, submitted.source) : undefined;
     if (stepAccount && submitted.signature) submitted.signature.accountHash = textFingerprint(stepAccount);
+    if (submitted.paypalDeveloper || submitted.paypalAccount) {
+      submitted.paypalAccountHash = paypalAccountFingerprint(stepAccount ?? message.credentials.account);
+    }
     const staged = await vault<boolean>({ type: 'submission-stage', target: submitted.source, epoch: submitted.epoch, stepAccount,
       submission: { id: message.id, submittedAt: message.submittedAt, credentials: message.credentials, usernameStep: submitted.usernameStep,
         generatedId: typeof message.generatedId === 'string' && message.generatedId.length === 36 ? message.generatedId : undefined,
@@ -894,6 +1213,7 @@ async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chro
       await vault({ type: 'pending-dismiss', tabId: target.tabId, submissionId: submitted.id }, saved.binding);
       return false;
     }
+    if (previous) withdrawSavePrompt(previous);
     expireLogin(submitted);
     if (!submitted.input) recordLoginTrace(target.tabId, 'submission-staged');
     void applyAjaxSuccess(submitted).catch(() => undefined);
@@ -918,12 +1238,23 @@ async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chro
     }
     case 'site-pending': {
       if (!message.manual) {
-        if (login && login.id === message.submissionId && login.source.documentId === target.documentId &&
-            message.outcome === 'authenticated') await confirmLogin(saved, login, authorized);
+        if (login && login.id === message.submissionId && login.source.documentId === target.documentId) {
+          if (message.outcome === 'submitted' && ordinaryPasswordSubmission(login) && !login.navigationOnly &&
+              !login.destination && !login.result && !login.attempt && (login.saveOfferRequestSucceeded || login.sourceRouteChanged)) {
+            login.saveOfferDocumentId = target.documentId;
+            await rememberLogin(login);
+            await inspectSaveOffer(saved, login);
+          } else if (message.outcome === 'authenticated') await confirmLogin(saved, login, authorized);
+        }
         return null;
       }
       if (!manualPendingInSource(login) || login.source.documentId !== target.documentId) return null;
-      return vault({ type: 'hint-pending', target: authorized, epoch, manual: true, outcome: message.outcome }, saved.binding, authorized);
+      const hintId = await vault<string | null>({ type: 'hint-pending', target: authorized, epoch, manual: true,
+        outcome: message.outcome, submissionId: login.id }, saved.binding, authorized);
+      if (hintId && await trackedLogin(target.tabId) === login && manualPendingInSource(login)) {
+        await presentManualSaveHint(saved, login, hintId);
+      }
+      return null;
     }
     case 'site-prepare-accounts':
       return vault({ type: 'prepare-accounts', origin: target.origin, epoch }, saved.binding, authorized);
@@ -971,9 +1302,11 @@ async function handleHint(message: Extract<ExtensionRequest, { type: `hint-${str
     case 'hint-view': {
       const view = await vault<HintView>({ type: 'hint-view', hintId }, saved.binding);
       await resolveHint(await profile(), hintId, sender);
-      if (browser && view.kind === 'save' && view.action === 'new' && !view.result) {
+      if (view.kind === 'save') {
         const login = await trackedLogin(target.tabId);
-        view.trackDismissal = login?.hintId === hintId && login.autoNewPresented === true;
+        if (!login || login.id !== submissionId || login.savePromptWindow?.hintId !== hintId) throw new Error('提示已失效');
+        if (browser && view.action === 'new' && !view.result) view.trackDismissal = login.hintId === hintId && login.autoNewPresented === true;
+        view.presentationExpiresAt = loginExpiresAt(login);
       }
       if (!browser || !loginTraceUntil(target.tabId)) return view;
       if (view.kind === 'save' && view.action === 'none') recordLoginTrace(target.tabId, 'credentials-duplicate');
@@ -997,7 +1330,7 @@ async function handleHint(message: Extract<ExtensionRequest, { type: `hint-${str
     }
     case 'hint-unlock':
       if (!save) throw new Error('请先选择账号');
-      return openUnlock(target, hintId, undefined, browser);
+      return openUnlock(target, hintId, undefined, true);
     case 'hint-fill':
       if (save) throw new Error('当前提示用于保存');
       if (!await fill(saved, target, message.itemId, epoch, hintId)) {
@@ -1034,9 +1367,10 @@ async function handleHint(message: Extract<ExtensionRequest, { type: `hint-${str
         if (message.mode === 'update' && message.itemId) await markAccountUsed(epoch, message.itemId);
         const login = await trackedLogin(target.tabId);
         if (login?.id === submissionId) clearPreviousUsernames(login.source, login.epoch);
-        if (browser) {
-          if (login?.hintId === hintId && login.id === submissionId) await discardLogin(login, saved).catch(() => undefined);
-        } else await notify(target, { type: 'mark-saved', submissionId, hintId }).catch(() => undefined);
+        if (!browser) await notify(target, { type: 'mark-saved', submissionId, hintId }).catch(() => undefined);
+        if (login?.id === submissionId && (browser ? login.hintId : login.manualSaveHintId) === hintId) {
+          await discardLogin(login, saved, hintId).catch(() => undefined);
+        }
       }
       return result;
     }
@@ -1107,12 +1441,26 @@ async function storePolicy(saved: VaultPolicy, binding: Binding | null) {
   documentGrants.clear();
   await chrome.storage.local.set({ revision: saved.revision + 1, binding } satisfies VaultPolicy);
   for (const tabId of await loginTabs()) {
-    const login = await trackedLogin(tabId);
-    if (login && login.epoch.revision <= saved.revision) await forgetLogin(tabId, login);
+    const login = await trackedLogin(tabId) ?? await forgetExpiredLogin(tabId);
+    if (login && login.epoch.revision <= saved.revision) {
+      await forgetLogin(tabId, login);
+      withdrawSavePrompt(login);
+    }
     await restoreToolbar(tabId, login?.hintId).catch(() => undefined);
   }
   void vault({ type: 'policy-sync' }, binding).catch(() => undefined);
   void monitorTabs().catch(() => undefined);
+}
+
+async function retireRevokedSavePromptWindows(bindingId: string | undefined, cutoff: number) {
+  if (!bindingId) return;
+  for (const tabId of await loginTabs()) {
+    const login = await trackedLogin(tabId);
+    if (!login || (!login.savePromptWindow && !savePromptPreparations.has(login)) ||
+        login.epoch.bindingId !== bindingId || login.submittedAt > cutoff || !await forgetLogin(tabId, login)) continue;
+    withdrawSavePrompt(login);
+    await restoreToolbar(tabId, login.hintId).catch(() => undefined);
+  }
 }
 
 async function unregisterLegacyScripts() {
@@ -1123,8 +1471,10 @@ async function unregisterLegacyScripts() {
 
 async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageSender): Promise<unknown> {
   let submitted: TrackedLogin | undefined;
-  if (message.type === 'login-hint-rendered') {
-    if (uiPath(sender) === 'hint') await traceHint(message.hintId, 'popup-rendered');
+  if (message.type === 'login-hint-started' || message.type === 'login-hint-rendered') {
+    if (typeof message.hintId === 'string' && topHintSender(sender, message.hintId)) {
+      await traceHint(message.hintId, message.type === 'login-hint-started' ? 'popup-view-started' : 'popup-rendered');
+    }
     return null;
   }
   if (message.type === 'site-login-trace') {
@@ -1165,6 +1515,30 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
     if (!source || typeof observationId !== 'string' || observationId.length !== 36) return false;
     const key = `${source.documentId}:${observationId}`;
     if (message.type === 'site-script-navigation-aborted') {
+      if (message.paypalCodeInvalidated !== undefined) {
+        if (message.paypalCodeInvalidated !== true || source.frameId !== 0 ||
+            !isPayPalManualVerification(navigationAddress(sender.url ?? ''))) return false;
+        const paired = settledNavigationReports.get(key);
+        settleNavigationReport(key, null);
+        if (navigationReports.get(source.documentId)?.observationId === observationId) navigationReports.delete(source.documentId);
+        if (!paired || await trackedLogin(source.tabId) !== paired || paired.paypalVerifiedReturn?.observationId !== observationId ||
+            paired.paypalVerifiedReturn.sourceDocumentId !== source.documentId) return true;
+        const hintId = paired.hintId;
+        paired.paypalVerifiedReturn = undefined;
+        paired.paypalManualOnly = true;
+        paired.result = undefined;
+        paired.hintId = undefined;
+        paired.presented = false;
+        paired.autoPresented = undefined;
+        paired.autoNewPresented = undefined;
+        submissionConfirmations.delete(paired);
+        if (hintId) {
+          withdrawSavePrompt(paired, hintId);
+          await restoreToolbar(source.tabId, hintId).catch(() => undefined);
+        }
+        await rememberLogin(paired).catch(() => undefined);
+        return true;
+      }
       recordLoginTrace(source.tabId, 'navigation-observation-aborted');
       const paired = settledNavigationReports.get(key);
       if (paired !== null) settleNavigationReport(key, null);
@@ -1190,9 +1564,26 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
     }
     if (typeof message.address !== 'string' || message.address.length > 4096 ||
         typeof message.fingerprint !== 'string' || !/^[a-zA-Z0-9+/]{43}=$/u.test(message.fingerprint) ||
-        (message.challenge !== undefined && (message.challenge !== true || message.submissionId !== undefined)) ||
+        (message.challenge !== undefined && (message.challenge !== true ||
+          (message.submissionId !== undefined && !message.paypalVerificationReturn))) ||
         (message.nativeQuery !== undefined && (message.nativeQuery !== true || !message.challenge)) ||
+        (message.paypalVerificationReturn !== undefined &&
+          (message.paypalVerificationReturn !== true || !message.challenge || message.nativeQuery || source.frameId !== 0 ||
+            !isPayPalAuthenticationPage(navigationAddress(sender.url ?? '')) ||
+            (!isPayPalDeveloperDashboard(message.address) && !isPayPalAccountDashboard(message.address) &&
+              !(message.submissionId && isPayPalAuthenticationPage(message.address))))) ||
         navigationAddress(message.address) !== message.address) return false;
+    let paypalCodeSubmissionId: string | undefined;
+    if (message.paypalCodeSubmit !== undefined) {
+      if (message.paypalCodeSubmit !== true || !message.challenge || message.nativeQuery || source.frameId !== 0 || message.submissionId !== undefined ||
+          (!isPayPalManualVerification(message.address) && !isPayPalAccountDashboard(message.address))) return false;
+      const login = await trackedLogin(source.tabId);
+      const current = paypalManualDestination(login);
+      const address = navigationAddress(sender.url ?? '');
+      if (!login || login.result || !current || current.documentId !== source.documentId || current.origin !== source.origin ||
+          !isPayPalManualVerification(address) || login.destinationLocation?.address !== address) return false;
+      paypalCodeSubmissionId = login.id;
+    }
     if (message.submissionId === undefined) {
       const login = await trackedLogin(source.tabId);
       if (!login || login.result || (source.frameId !== login.source.frameId &&
@@ -1203,7 +1594,8 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
     if (settledNavigationReports.has(key) || Date.now() - observedAt >= 10_000) return false;
     const report: NavigationReport = { source, observationId, address: message.address,
       fingerprint: message.fingerprint, submissionId: message.submissionId,
-      challenge: message.challenge, nativeQuery: message.nativeQuery, observedAt };
+      challenge: message.challenge, nativeQuery: message.nativeQuery, paypalVerificationReturn: message.paypalVerificationReturn,
+      paypalCodeSubmit: message.paypalCodeSubmit, paypalCodeSubmissionId, observedAt };
     if ((navigationReports.get(source.documentId)?.observedAt ?? 0) > observedAt) return false;
     navigationReports.set(source.documentId, report);
     recordLoginTrace(source.tabId, 'navigation-observed');
@@ -1212,17 +1604,62 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
     }, 10_000);
     return true;
   }
+  if (message.type === 'site-save-offer-state') {
+    const source = documentTarget(sender);
+    const login = source && await trackedLogin(source.tabId);
+    if (!source || !login || login.id !== message.submissionId) return false;
+    const target = saveOfferTarget(login);
+    if (target?.documentId !== source.documentId || target.origin !== source.origin || source.frameId !== 0) return false;
+    if (message.state === 'failed') {
+      recordLoginTrace(source.tabId, 'save-offer-failed');
+      await discardLogin(login);
+    }
+    else if (message.state === 'retry' || message.state === 'waiting') {
+      login.saveOfferUsed ||= !!login.saveOfferLocation;
+      await withdrawSaveOffer(login);
+    } else if (message.state === 'ready') await inspectSaveOffer(await profile(), login);
+    return null;
+  }
   if (message.type === 'site-result-changed' || message.type === 'site-result-interrupted') {
     const source = documentTarget(sender, message.type === 'site-result-interrupted');
     const login = source && await trackedLogin(source.tabId);
-    if (!source || !login) return false;
+    if (!source || !login || (message.resultSubmissionId !== undefined && message.resultSubmissionId !== login.id)) return false;
+    const review = saveOfferReviewTarget(login);
+    if (review?.documentId === source.documentId && source.frameId === 0 && review.origin === source.origin &&
+        (message.submissionId === undefined || message.submissionId === login.id)) {
+      if (message.type === 'site-result-interrupted') {
+        if (message.reason === 'cancelled') {
+          recordLoginTrace(source.tabId, 'save-offer-cancelled');
+          await discardLogin(login);
+        } else {
+          recordLoginTrace(source.tabId, login.attempt ? 'save-offer-interruption-deferred' : 'save-offer-interruption-rechecked');
+          await rememberSoftSaveOfferInterruption(login);
+          if (!login.attempt) {
+            if (message.paypalManualInteraction === true && login.destination === review &&
+                navigationAddress(sender.url ?? '') === login.destinationLocation?.address) await keepPayPalManualDraft(login, review);
+            await reviewSaveOfferInterruption(await profile(), login, review);
+          }
+        }
+        return null;
+      }
+      if (login.saveOfferLocation || login.saveOfferUsed) return null;
+    }
     const frameExit = message.submissionId === login.id && login.frameExit && !login.destination &&
       source.frameId === 0 && source.documentId === login.source.topDocumentId;
-    if (!frameExit && (message.submissionId !== undefined || (login.destination?.documentId !== source.documentId &&
+    const verifiedSourceExit = message.type === 'site-result-interrupted' && message.paypalManualInteraction === undefined &&
+      message.submissionId === undefined && source.frameId === 0 && source.origin === login.source.origin &&
+      login.paypalVerifiedReturn?.sourceDocumentId === source.documentId && isPayPalManualVerification(navigationAddress(sender.url ?? ''));
+    if (!frameExit && !verifiedSourceExit && (message.submissionId !== undefined || (login.destination?.documentId !== source.documentId &&
         (message.type !== 'site-result-interrupted' || login.declaredReturnFromDocumentId !== source.documentId)))) return false;
     if (message.type === 'site-result-interrupted') {
       recordLoginTrace(login.source.tabId, 'result-interrupted');
-      await discardLogin(login, undefined, true);
+      if (message.paypalManualInteraction === true && login.destination && source.documentId === login.destination.documentId &&
+          navigationAddress(sender.url ?? '') === login.destinationLocation?.address) {
+        const destination = login.destination;
+        if (await keepPayPalManualDraft(login, destination) ||
+            await trackedLogin(source.tabId) !== login || login.destination !== destination) return null;
+      }
+      await discardLogin(login);
     }
     else if (frameExit) await inspectFrameExit(await profile(), login, source);
     else await inspectNavigation(login);
@@ -1313,7 +1750,7 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
         login.source.origin === source.origin && login.source.formId === message.formId &&
         sameSiteEpoch(login.epoch, message.epoch)) {
       recordLoginTrace(login.source.tabId, 'submission-discarded');
-      await discardLogin(login, undefined, true);
+      await discardLogin(login);
     }
     return null;
   }
@@ -1348,9 +1785,18 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
       sourceAddress: navigationAddress(sender.url ?? ''),
       accountHashBeforeStep: message.signature?.accountHash,
       usernameStep: message.usernameStep === 'marked' && !message.credentials.account.trim() ? 'marked' : undefined,
-      navigationOnly: message.navigationOnly === true };
-    if (!submitted.input && source.frameId === 0 && message.currentPassword === undefined) {
-      submitted.declaredAuth = readDeclaredAuth(sender.url);
+      navigationOnly: message.navigationOnly === true,
+      generatedPassword: typeof message.generatedId === 'string' && message.generatedId.length === 36 };
+    if (source.frameId === 0 && message.currentPassword === undefined) {
+      if (isPayPalDeveloperLogin(sender.url)) {
+        submitted.paypalDeveloper = true;
+        submitted.requireAuthentication = true;
+      } else if (!message.newPasswordOnly && !message.signature?.changePassword && isPayPalAccountLogin(sender.url)) {
+        submitted.paypalAccount = true;
+        submitted.requireAuthentication = true;
+      } else if (!submitted.input) {
+        submitted.declaredAuth = readDeclaredAuth(sender.url);
+      }
     }
   }
   const saved = await profile();
@@ -1414,9 +1860,15 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
     }
     case 'unbind':
       return storePolicy(saved, null);
-    case 'lock':
+    case 'lock': {
       authorizationRev++;
-      return vault({ type: 'lock' }, binding);
+      const cutoff = Date.now();
+      try {
+        return await vault({ type: 'lock' }, binding);
+      } finally {
+        await retireRevokedSavePromptWindows(binding?.bindingId, cutoff).catch(() => undefined);
+      }
+    }
     case 'unlock': {
       const resume = message.hintId ? await resolveHint(saved, message.hintId) : null;
       if ((resume && !resume.save && (!message.fillId || message.fillId !== resume.selectedItemId)) ||
@@ -1437,23 +1889,20 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
           }
           await notify(resume.target, { type: 'hint-close', hintId: message.hintId }).catch(() => undefined);
           await vault({ type: 'hint-dismiss', hintId: message.hintId }, binding);
-        } else if (resume.browser) {
+        } else {
           const login = await trackedLogin(resume.target.tabId);
-          if (!login || login.hintId !== message.hintId) throw new Error('原提示已关闭，请重新操作');
+          if (!login || (resume.browser ? login.hintId : login.manualSaveHintId) !== message.hintId) {
+            throw new Error('原提示已关闭，请重新操作');
+          }
           const view = await vault<HintView>({ type: 'hint-view', hintId: message.hintId }, binding);
           if (view.kind === 'save' && view.action === 'none') {
             await discardLogin(login, saved);
             return state;
           }
-          login.presented = false;
-          await rememberLogin(login);
           const tab = await chrome.tabs.get(login.source.tabId);
           await chrome.windows.update(tab.windowId, { focused: true });
-          await presentBrowserHint(saved, login, login.autoPresented === false);
-        } else {
-          if (!await notify<boolean>(resume.target, { type: 'hint-refresh', hintId: message.hintId })) {
-            throw new Error('原提示已关闭，请重新操作');
-          }
+          if (resume.browser) await presentBrowserHint(saved, login, login.autoPresented === false || !!login.saveOfferLocation, true);
+          else await presentSavePrompt(saved, login, message.hintId, true, undefined, true);
         }
       }
       return state;
@@ -1507,7 +1956,31 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
       await chrome.tabs.update(next.tabId, { active: true });
       await chrome.windows.update(tab.windowId, { focused: true });
       if (login.result && login.hintId) await presentBrowserHint(saved, login, true);
-      else if (target === login.destination) await confirmLogin(saved, login, target, true);
+      else if (target === paypalManualDestination(login)) {
+        if (login.result || paypalManualOpenings.has(login)) throw new Error('正在准备保存提示，请重新打开密匣');
+        paypalManualOpenings.add(login);
+        let mounted = false;
+        try {
+          await verifySite(await verifyBinding(binding), target, login.epoch);
+          if (!await paypalManualLocation(login, target)) throw new Error('待保存登录已失效');
+          const hintId = await vault<string | null>({ type: 'hint-pending', target, epoch: login.epoch,
+            manual: true, submissionId: login.id }, binding);
+          if (!hintId) throw new Error('没有可保存的登录信息');
+          if (!await paypalManualLocation(login, target)) throw new Error('当前页面尚未准备好，请重新打开密匣');
+          if (await trackedLogin(target.tabId) !== login || login.destination !== target) {
+            throw new Error('待保存登录已失效');
+          }
+          await presentManualSaveHint(saved, login, hintId);
+          mounted = login.savePromptWindow?.hintId === hintId;
+          if (mounted) {
+            login.paypalManualHintId = hintId;
+            await rememberLogin(login).catch(() => undefined);
+          }
+        } finally {
+          paypalManualOpenings.delete(login);
+          if (!mounted && currentPayPalVerifiedReturn(login) && !login.result) void inspectNavigation(login).catch(() => undefined);
+        }
+      } else if (target === login.destination) await confirmLogin(saved, login, target, true);
       else await notify(login.source, { type: 'pending-open', manual: true });
       return null;
     }
@@ -1516,13 +1989,53 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
 
 function manualPendingTarget(login: TrackedLogin | undefined): Omit<Target, 'formId'> | undefined {
   if (login?.hintId && login.result) return login.result;
+  if (login && !login.attempt && !login.result) {
+    const paypal = paypalManualDestination(login);
+    if (paypal) return paypal;
+  }
   if (login?.staged && login.onlyForFallback && login.completed && !login.result && login.destination) return login.destination;
   return manualPendingInSource(login) ? login.source : undefined;
 }
 
 async function manualSaveAvailable(target: Target, submissionId?: string) {
   const login = await trackedLogin(target.tabId);
-  return manualPendingInSource(login) && login.id === submissionId && login.source.documentId === target.documentId;
+  if (!login || login.id !== submissionId) return false;
+  if (manualPendingInSource(login) && login.source.documentId === target.documentId) return true;
+  return !!await paypalManualLocation(login, target);
+}
+
+async function presentManualSaveHint(saved: VaultPolicy, login: TrackedLogin, hintId: string) {
+  if (await trackedLogin(login.source.tabId) !== login || login.result) throw new Error('待保存登录已失效');
+  login.manualSaveHintId = hintId;
+  await presentSavePrompt(saved, login, hintId, true);
+}
+
+async function checkSavePromptCandidate(saved: VaultPolicy, login: TrackedLogin, hintId: string, known?: HintTarget, active = true) {
+  if (login.result && login.hintId === hintId) return checkBrowserResult(saved, login, active);
+  const hint = known ?? await vault<HintTarget>({ type: 'hint-target', hintId }, saved.binding);
+  if (hint.browser || !hint.save || hint.submissionId !== login.id || hint.target.tabId !== login.source.tabId ||
+      login.result || login.manualSaveHintId !== hintId ||
+      !await manualSaveAvailable(hint.target, hint.submissionId)) throw new Error('待保存登录已失效');
+  await verifySite(saved, hint.target, hint.epoch);
+  await verifyTarget(hint.target, false);
+  const tab = await chrome.tabs.get(hint.target.tabId);
+  if (!tab.active || await trackedLogin(hint.target.tabId) !== login || login.result || login.manualSaveHintId !== hintId) {
+    throw new Error('待保存登录页面已变化');
+  }
+  return tab;
+}
+
+async function paypalManualLocation(login: TrackedLogin, target: Omit<Target, 'formId'>) {
+  const paypal = paypalManualDestination(login);
+  const expected = login.destinationLocation;
+  if (!paypal || !expected || paypal.documentId !== target.documentId || paypal.origin !== target.origin || login.attempt) return;
+  const tab = await chrome.tabs.get(target.tabId);
+  const actual = await resultLocation(tab.url ?? '');
+  const fingerprint = navigationFingerprint(tab.url ?? '');
+  if (!tab.active || !fingerprint || !actual || actual.parameters.length !== expected.parameters.length || !onlyRemovedQuery(expected, actual)) return;
+  if (await notify<boolean>({ ...target, formId: '' }, { type: 'paypal-manual-check',
+    fingerprint, epoch: login.epoch }).catch(() => false) && await trackedLogin(target.tabId) === login &&
+    paypalManualDestination(login) === paypal && login.destinationLocation === expected && !login.attempt) return fingerprint;
 }
 
 async function writePermission(message: WritePermission) {
@@ -1532,8 +2045,11 @@ async function writePermission(message: WritePermission) {
     const login = await trackedLogin(message.target.tabId);
     if (!login || login.id !== message.submissionId || login.source.documentId !== message.target.documentId ||
         !sameSiteEpoch(message.epoch, login.epoch)) throw new Error('待保存登录已失效');
+    if (message.saveOfferHintId !== (login.saveOfferLocation ? login.hintId : undefined) ||
+        (login.saveOfferLocation && (!login.hintId || message.automatic))) throw new Error('待保存提示已变化，请重新操作');
     if (message.automatic && (await savePromptPreference(login.epoch)).blocked) throw new Error('此站点已停用密码保存');
     await checkBrowserResult(current, login, !message.automatic);
+    if (message.automatic && login.saveOfferRetainedAfterInterruption) throw new Error('待保存的登录需要手动确认');
   } else {
     await verifyTarget(message.target, false);
     await verifySite(current, message.target, message.epoch);
@@ -1562,12 +2078,13 @@ function orderSubmission(tabId: number, action: () => Promise<unknown>) {
   return next;
 }
 
-chrome.runtime.onMessage.addListener((message: ExtensionRequest | WritePermission | AccountUseTimes, sender, respond) => {
+chrome.runtime.onMessage.addListener((message: ExtensionRequest | WritePermission | AccountUseTimes | VaultSessionReset, sender, respond) => {
   if (!message || sender.id !== chrome.runtime.id) return false;
   let action: Promise<unknown>;
   if ('channel' in message) {
     if (sender.url !== offscreenUrl || sender.tab) return false;
     if (message.channel === 'write-permission') action = writePermission(message);
+    else if (message.channel === 'vault-session-reset') action = retireRevokedSavePromptWindows(message.bindingId, Date.now());
     else if (message.channel === 'account-use-times' && Array.isArray(message.keys)) {
       action = chrome.storage.local.get(message.keys.filter((key) => typeof key === 'string' && key.startsWith('account-used:')));
     } else return false;
@@ -1593,10 +2110,11 @@ const navigationQueue = new Map<number, Promise<void>>();
 const navigationStarts = new Map<string, NavigationStart[]>();
 const failedTopStarts = new Map<number, NavigationStart>();
 const topRequests = new Map<number, { requestId: string; fingerprint: string; observedAt: number; origin: string;
-  documentId?: string; redirectFingerprint?: string | null; redirectSucceeded?: boolean }[]>();
-const pendingParentPosts = new Map<string, { documentId: string; tabId: number; origin: string; startedAt: number } | null>();
+  documentId?: string; method: string; redirectFingerprint?: string | null; redirectSucceeded?: boolean }[]>();
+const pendingParentPosts = new Map<string, { documentId: string; tabId: number; origin: string; startedAt: number;
+  address?: string; fingerprint?: string } | null>();
 const ajaxSuccesses = new Map<string, { tabId: number; frameId: number; origin: string; completedAt: number;
-  parentPosts?: { startedAt: number; completedAt: number }[];
+  parentPosts?: { startedAt: number; completedAt: number; address?: string; fingerprint?: string }[];
   timer: ReturnType<typeof setTimeout> }>();
 const documentResponses = new Map<string, number>();
 
@@ -1645,7 +2163,8 @@ chrome.webRequest.onBeforeRequest.addListener((event) => {
   }
   // Chrome keeps the request ID across redirects. Keep an ineligible first hop ineligible.
   const post = origin && secureOrigin(event.url) === origin
-    ? { documentId: event.documentId, tabId: event.tabId, origin, startedAt: Date.now() }
+    ? { documentId: event.documentId, tabId: event.tabId, origin, startedAt: Date.now(),
+      address: navigationAddress(event.url), fingerprint: navigationFingerprint(event.url) }
     : null;
   pendingParentPosts.set(event.requestId, post);
 }, ajaxFilter);
@@ -1670,7 +2189,8 @@ chrome.webRequest.onBeforeRequest.addListener((event) => {
   const observedAt = Date.now();
   const recent = (topRequests.get(event.tabId) ?? []).filter((request) => observedAt - request.observedAt < 10_000);
   if (recent.some((request) => request.requestId === event.requestId)) return;
-  const requests = [...recent, { requestId: event.requestId, fingerprint, observedAt, origin, documentId: event.documentId }].slice(-12);
+  const requests = [...recent, { requestId: event.requestId, fingerprint, observedAt, origin, documentId: event.documentId,
+    method: event.method }].slice(-12);
   topRequests.set(event.tabId, requests);
   setTimeout(() => {
     if (topRequests.get(event.tabId) === requests) topRequests.delete(event.tabId);
@@ -1695,18 +2215,30 @@ chrome.webRequest.onHeadersReceived.addListener((event) => {
 }, topRequestFilter);
 
 async function applyAjaxSuccess(login?: TrackedLogin) {
-  if (!login || login.onlyForFallback || login.navigationOnly || login.requestSucceeded || login.result || login.destination) return;
+  if (!login || login.onlyForFallback || login.navigationOnly || login.result || login.destination) return;
   const { documentId, tabId, frameId = 0, origin } = login.source;
   const completed = ajaxSuccesses.get(documentId);
   if (!completed || completed.tabId !== tabId || completed.frameId !== frameId || completed.origin !== origin ||
       completed.completedAt < Math.floor(login.submittedAt)) return;
+  const offerPost = () => ordinaryPasswordSubmission(login) && !login.saveOfferRequestSucceeded &&
+    completed.parentPosts?.some((post) => post.completedAt >= post.startedAt && matchesSaveOfferPost(login, post));
+  if (login.requestSucceeded && !offerPost()) return;
   const saved = await profile();
   if (!await validSubmitter(saved, login) || await trackedLogin(tabId) !== login ||
-      login.requestSucceeded || login.result || login.destination) return;
+      (login.requestSucceeded && !offerPost()) || login.result || login.destination) return;
+  const saveOffer = offerPost() ? true : undefined;
+  const firstCompletion = !login.requestSucceeded;
+  login.saveOfferRequestSucceeded ||= saveOffer;
   login.requestSucceeded = true;
   await rememberLogin(login).catch(() => undefined);
-  void notify(login.source, { type: 'site-request-completed', submissionId: login.id }).catch(() => undefined);
-  void inspectFrameExit(saved, login).catch(() => undefined);
+  void notify(login.source, { type: 'site-request-completed', submissionId: login.id, saveOffer }).catch(() => undefined);
+  if (firstCompletion) void inspectFrameExit(saved, login).catch(() => undefined);
+}
+
+function matchesSaveOfferPost(login: TrackedLogin, post: { startedAt: number; address?: string; fingerprint?: string }) {
+  return !!post.address && login.actions.includes(post.address) &&
+    (!login.signature?.actionFingerprint || login.signature.actionFingerprint === post.fingerprint) &&
+    post.startedAt >= Math.floor(login.submittedAt) && post.startedAt - login.submittedAt <= 2500;
 }
 
 chrome.webRequest.onCompleted.addListener((event) => {
@@ -1721,14 +2253,29 @@ chrome.webRequest.onCompleted.addListener((event) => {
     orderNavigation(event.tabId, async (login) => {
       if (login?.destination?.documentId !== documentId) return;
       login.destinationHttpStatus = event.statusCode;
-      if (event.statusCode >= 400) await discardLogin(login);
-      else if (login.completed) await inspectNavigation(login);
+      if (event.statusCode >= 400) {
+        if (login.saveOfferReviewDocumentId === documentId) recordLoginTrace(event.tabId, 'save-offer-failed');
+        await discardLogin(login);
+      } else if (login.completed) await inspectNavigation(login);
+      else if (login.saveOfferDocumentId === documentId && login.saveOfferDomReady && event.statusCode >= 200 && event.statusCode < 300) {
+        void inspectNavigation(login).catch(() => undefined);
+      }
     });
     return;
   }
   const origin = secureOrigin(event.initiator);
-  if (!origin || event.statusCode < 200 || event.statusCode >= 300 ||
-      (event.documentLifecycle && event.documentLifecycle !== 'active')) return;
+  if (!origin || (event.documentLifecycle && event.documentLifecycle !== 'active')) return;
+  if (event.statusCode >= 400 && post && event.frameId === 0 && post.documentId === documentId &&
+      post.tabId === event.tabId && post.origin === origin && secureOrigin(event.url) === origin) {
+    void orderSubmission(event.tabId, async () => {
+      const login = await trackedLogin(event.tabId);
+      if (login && ordinaryPasswordSubmission(login) && login.source.documentId === documentId &&
+          login.source.origin === origin && matchesSaveOfferPost(login, post)) {
+        await discardLogin(login);
+      }
+    }).catch(() => undefined);
+  }
+  if (event.statusCode < 200 || event.statusCode >= 300) return;
   const previous = ajaxSuccesses.get(documentId);
   if (!previous && ajaxSuccesses.size >= 1024) {
     const oldest = ajaxSuccesses.keys().next().value;
@@ -1745,7 +2292,7 @@ chrome.webRequest.onCompleted.addListener((event) => {
       post.documentId === documentId && post.tabId === event.tabId && post.origin === origin && secureOrigin(event.url) === origin) {
     const completedAt = Date.now();
     const recent = parentPosts?.filter((request) => completedAt - request.completedAt <= reloadEvidenceLifetime) ?? [];
-    parentPosts = [...recent.slice(-31), { startedAt: post.startedAt, completedAt }];
+    parentPosts = [...recent.slice(-31), { startedAt: post.startedAt, completedAt, address: post.address, fingerprint: post.fingerprint }];
   }
   ajaxSuccesses.set(documentId, {
     tabId: event.tabId, frameId: event.frameId, origin, completedAt: event.timeStamp, parentPosts, timer,
@@ -1796,11 +2343,17 @@ chrome.webNavigation.onBeforeNavigate.addListener((event) => {
   orderNavigation(event.tabId, async (login) => {
     if (!login || event.frameId !== (login.source.frameId ?? 0) ||
         start.observedAt < Math.floor(login.submittedAt)) return;
-    if (login.result && (login.declaredPhase !== 'authorized' || login.declaredReturned)) return discardLogin(login);
-    login.result = undefined;
+    if (login.manualSaveHintId) {
+      withdrawSavePrompt(login, login.manualSaveHintId);
+      login.manualSaveHintId = undefined;
+    }
+    if (!login.saveOfferLocation && login.result &&
+        (login.declaredPhase !== 'authorized' || login.declaredReturned)) return discardLogin(login);
     const from = login.destination ?? login.source;
     login.attempt = { ...start, from: from.documentId };
     login.completed = false;
+    if (login.saveOfferLocation) return withdrawSaveOffer(login);
+    login.result = undefined;
     await rememberLogin(login);
   });
 });
@@ -1845,6 +2398,7 @@ chrome.webNavigation.onCommitted.addListener((event) => {
   orderNavigation(event.tabId, async (initialLogin) => {
     let login = initialLogin;
     const origin = secureOrigin(event.url);
+    const address = navigationAddress(event.url);
     const serverRedirect = event.transitionQualifiers.includes('server_redirect');
     const browserInitiated = event.transitionQualifiers.some((qualifier) =>
       qualifier === 'from_address_bar' || qualifier === 'forward_back');
@@ -1878,6 +2432,11 @@ chrome.webNavigation.onCommitted.addListener((event) => {
       const documentId = parent ? candidate.source.topDocumentId : from.documentId;
       const observed = documentId && navigationReports.get(documentId);
       return observed && Date.now() - observed.observedAt < 10_000 &&
+        (!observed.paypalCodeSubmit || observed.paypalCodeSubmissionId === candidate.id) &&
+        (!observed.paypalVerificationReturn ||
+          (candidate.paypalDeveloper && !!candidate.destination && isPayPalDeveloperDashboard(observed.address)) ||
+          (candidate.paypalAccount && (isPayPalAccountDashboard(observed.address) ||
+            (observed.submissionId === candidate.id && isPayPalAuthenticationPage(observed.address))))) &&
         observed.source.tabId === event.tabId && observed.source.frameId === event.frameId &&
         observed.source.origin === (parent ? candidate.source.topOrigin : from.origin) &&
         observed.submissionId === (parent || candidate.destination ? undefined : candidate.id)
@@ -1898,6 +2457,25 @@ chrome.webNavigation.onCommitted.addListener((event) => {
     function hasOlderStart(candidate: TrackedLogin) {
       return starts.some((entry) => entry.browserTime <= event.timeStamp &&
         entry.observedAt < Math.floor(candidate.submittedAt) && committedAt - entry.observedAt < 10_000);
+    }
+    function paypalManualStartFor(candidate: TrackedLogin) {
+      const from = paypalManualDestination(candidate);
+      if (!from || browserInitiated || !committedFingerprint || event.frameId !== 0 || origin !== from.origin ||
+          !isPayPalManualVerification(candidate.destinationLocation?.address) ||
+          (!isPayPalManualVerification(address) && !isPayPalAccountDashboard(address)) ||
+          !(event.transitionType === 'form_submit' || (event.transitionType === 'link' &&
+            event.transitionQualifiers.includes('client_redirect')))) return;
+      const requests = topRequests.get(event.tabId) ?? [];
+      const matches = starts.filter((start) => start.browserTime <= event.timeStamp &&
+        start.observedAt >= Math.max(Math.floor(candidate.submittedAt), candidate.destinationStartedAt ?? 0) &&
+        committedAt - start.observedAt < 10_000 && !!start.fingerprint &&
+        (isPayPalManualVerification(start.address) || isPayPalAccountDashboard(start.address)) &&
+        requests.filter((request) => request.fingerprint === start.fingerprint && request.origin === from.origin &&
+          (!request.documentId || request.documentId === from.documentId) && Math.abs(request.observedAt - start.observedAt) <= 1000 &&
+          (event.transitionType !== 'form_submit' || request.method === 'POST' || request.method === 'GET') &&
+          (serverRedirect ? request.redirectSucceeded && request.redirectFingerprint === committedFingerprint
+            : start.fingerprint === committedFingerprint)).length === 1);
+      if (matches.length === 1) return matches[0];
     }
     function identifyReload(candidate: TrackedLogin, timelyStart: NavigationStart | undefined, sourceFrame: boolean, parentFrame: boolean) {
       if (candidate.destination || candidate.declaredPhase || (!sourceFrame && !parentFrame)) return;
@@ -1938,12 +2516,19 @@ chrome.webNavigation.onCommitted.addListener((event) => {
       reloadStart = undefined;
       reloadRejection = undefined;
       if (!candidate || (candidate.result && !canMoveParentResult(candidate)) || candidate.source.documentId === event.documentId) return;
+      if (candidate.paypalDeveloper && !isPayPalDeveloperDashboard(address) &&
+          (!isPayPalAuthenticationPage(address) || isPayPalDeveloperDashboard(candidate.destinationLocation?.address))) return;
+      if (candidate.paypalAccount && (candidate.input || (!isPayPalAccountDashboard(address) &&
+          !(ordinaryPasswordSubmission(candidate) && !candidate.destination && event.frameId === 0 &&
+            origin === candidate.source.origin) &&
+          (!isPayPalAuthenticationPage(address) || isPayPalAccountDashboard(candidate.destinationLocation?.address))))) return;
       const timelyStart = startFor(candidate);
       const sourceFrame = event.frameId === (candidate.source.frameId ?? 0);
       const parentFrame = event.frameId === 0 && !sourceFrame && origin === candidate.source.topOrigin;
       reloadRejection = identifyReload(candidate, timelyStart, sourceFrame, parentFrame);
       if (reloadStart) return 'renderer-reload';
-      if (candidate.result || (starts.length && !timelyStart)) return;
+      if (candidate.result) return;
+      if (starts.length && !timelyStart) return paypalManualStartFor(candidate) ? 'paypal-manual' : undefined;
       if (!sourceFrame) {
         if (event.frameId === 0 && matchesTopSubmission(candidate, timelyStart) &&
             linkedTransition(candidate, event, committedAt, undefined, timelyStart) === 'form') return 'form';
@@ -1954,7 +2539,13 @@ chrome.webNavigation.onCommitted.addListener((event) => {
       const declared = linkedDeclaredTransition(candidate, event, committedAt, timelyStart);
       const key = declared && declaredKey(candidate);
       if (declared || candidate.declaredPhase) return key && !abortedDeclaredNavigations.has(key) ? declared : undefined;
-      return linkedTransition(candidate, event, committedAt, reportFor(candidate), timelyStart);
+      return linkedTransition(candidate, event, committedAt, reportFor(candidate), timelyStart) ??
+        (paypalManualStartFor(candidate) ? 'paypal-manual' : undefined);
+    }
+    if (login?.saveOfferLocation && event.frameId === 0 && login.result?.documentId !== event.documentId &&
+        committedAt >= Math.floor(login.submittedAt)) {
+      await withdrawSaveOffer(login);
+      if (await trackedLogin(event.tabId) !== login) return;
     }
     let transition = transitionFor(login);
     if ((!transition || login?.input || login?.destination) && origin && event.documentId &&
@@ -1997,16 +2588,35 @@ chrome.webNavigation.onCommitted.addListener((event) => {
       traceRejection(login, 'navigation-association-lost');
       return discardLogin(login);
     }
-    const acceptedStart = transition === 'renderer-reload' ? reloadStart : startFor(login);
+    const acceptedStart = transition === 'renderer-reload' ? reloadStart :
+      transition === 'paypal-manual' ? paypalManualStartFor(login) : startFor(login);
     if (acceptedStart && acceptedStart !== committedStart) {
       rememberNavigationStarts(key, (navigationStarts.get(key) ?? []).filter((entry) => entry !== acceptedStart));
     }
-    const report = transition === 'script' || (transition === 'form' && login.destination) ? reportFor(login) : undefined;
+    const report = transition === 'script' || (transition === 'form' && (login.destination || login.paypalAccount))
+      ? reportFor(login) : undefined;
     if (report) {
       const { documentId } = report.source;
       navigationReports.delete(documentId);
       settleNavigationReport(`${documentId}:${report.observationId}`, login);
     }
+    const offerFrom = login.destination ?? login.source;
+    const sameOriginReview = !browserInitiated && ordinaryPasswordSubmission(login) && event.frameId === 0 &&
+      origin === login.source.origin && offerFrom.origin === origin &&
+      (!login.destination || login.saveOfferReviewDocumentId === offerFrom.documentId || login.saveOfferDocumentId === offerFrom.documentId) &&
+      (transition === 'form' || (transition === 'script' && !login.navigationOnly));
+    const sameOriginOffer = sameOriginReview &&
+      (!login.destination || login.saveOfferDocumentId === offerFrom.documentId) && acceptedStart?.address &&
+      secureOrigin(acceptedStart.address) === origin && (transition === 'form' || (transition === 'script' && !login.navigationOnly && !!report));
+    const matchingRedirects = sameOriginOffer && acceptedStart && serverRedirect ? (topRequests.get(event.tabId) ?? []).filter((request) =>
+      request.fingerprint === acceptedStart.fingerprint && request.origin === origin &&
+      (!request.documentId || request.documentId === offerFrom.documentId) &&
+      Math.abs(request.observedAt - acceptedStart.observedAt) <= 1000) : [];
+    const linkedRedirect = !serverRedirect || (matchingRedirects.length === 1 &&
+      matchingRedirects[0].redirectFingerprint === committedFingerprint);
+    login.saveOfferReviewDocumentId = sameOriginReview ? event.documentId : undefined;
+    login.saveOfferDocumentId = location && sameOriginOffer && linkedRedirect ? event.documentId : undefined;
+    login.saveOfferDomReady = false;
     if (transition === 'declared-service') login.declaredPhase = 'service';
     else if (transition === 'declared-authorized') login.declaredPhase = 'authorized';
     else if (transition === 'declared-return') {
@@ -2018,6 +2628,28 @@ chrome.webNavigation.onCommitted.addListener((event) => {
       if (key) (login.declaredNavigationKeys ??= []).push(key);
     }
     login.requireAuthentication ||= transition.startsWith('declared-');
+    if (login.paypalAccount) {
+      login.paypalAccountRedirect = false;
+      login.paypalVerifiedReturn = undefined;
+      if (transition === 'paypal-manual' || report?.paypalCodeSubmit) login.paypalManualOnly = true;
+      if (transition === 'form' && serverRedirect && event.frameId === 0 && isPayPalAccountDashboard(address) &&
+          acceptedStart?.fingerprint && isPayPalAuthenticationPage(acceptedStart.address)) {
+        const from = login.destination ?? login.source;
+        const requests = topRequests.get(event.tabId)?.filter((request) => request.fingerprint === acceptedStart.fingerprint &&
+          request.origin === from.origin && (!request.documentId || request.documentId === from.documentId) &&
+          Math.abs(request.observedAt - acceptedStart.observedAt) <= 1000);
+        login.paypalAccountRedirect = requests?.length === 1 && requests[0].method === 'POST' &&
+          requests[0].redirectFingerprint === committedFingerprint && requests[0].redirectSucceeded === true;
+      }
+      if (location && report?.paypalCodeSubmit && report.paypalCodeSubmissionId === login.id &&
+          acceptedStart?.fingerprint === report.fingerprint && isPayPalManualVerification(login.destinationLocation?.address) &&
+          isPayPalAccountDashboard(address) &&
+          ((transition === 'form' && login.paypalAccountRedirect) ||
+            (transition === 'script' && !serverRedirect && report.paypalVerificationReturn && report.fingerprint === committedFingerprint))) {
+        login.paypalVerifiedReturn = { documentId: event.documentId, location,
+          sourceDocumentId: report.source.documentId, observationId: report.observationId };
+      }
+    }
     login.parentReload = transition === 'renderer-reload' && event.frameId === 0 && !!login.source.frameId;
     if (login.parentReload) {
       if (login.result) recordLoginTrace(event.tabId, 'parent-reload-result-transferred');
@@ -2031,9 +2663,23 @@ chrome.webNavigation.onCommitted.addListener((event) => {
     login.destinationHttpStatus = documentResponses.get(event.documentId);
     recordLoginTrace(event.tabId, transition === 'form' ? 'navigation-form-associated' :
       transition === 'script' ? 'navigation-script-associated' : transition);
+    if (sameOriginReview && !login.saveOfferDocumentId) recordLoginTrace(event.tabId, 'save-offer-link-unproven');
     login.completed = false;
     login.attempt = undefined;
     await rememberLogin(login);
+  });
+});
+
+chrome.webNavigation.onDOMContentLoaded.addListener((event) => {
+  if (event.frameId !== 0 || event.documentLifecycle !== 'active') return;
+  orderNavigation(event.tabId, async (login) => {
+    if (!login || login.attempt || login.completed || login.saveOfferDocumentId !== event.documentId ||
+        login.destination?.documentId !== event.documentId || login.destination.origin !== secureOrigin(event.url)) return;
+    login.saveOfferDomReady = true;
+    login.destinationHttpStatus ??= documentResponses.get(event.documentId);
+    await rememberLogin(login);
+    recordLoginTrace(event.tabId, 'save-offer-dom-ready');
+    void inspectNavigation(login).catch(() => undefined);
   });
 });
 
@@ -2056,7 +2702,34 @@ chrome.webNavigation.onCompleted.addListener((event) => {
 function sameDocumentNavigation(event: chrome.webNavigation.WebNavigationTransitionCallbackDetails, history = false) {
   const observedAt = Date.now();
   orderNavigation(event.tabId, async (login) => {
+    const rendererNavigation = !event.transitionQualifiers.includes('forward_back') &&
+      !event.transitionQualifiers.includes('from_address_bar');
+    const paypalAccountHistory = history && event.frameId === 0 && rendererNavigation &&
+      isPayPalAccountDashboard(navigationAddress(event.url));
+    if (paypalAccountHistory && (!login || (login.paypalAccount && !login.destination && !login.result))) {
+      // The browser can report the history entry before the renderer's submit message reaches us.
+      const wait = observedAt + rendererMessageGrace - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      await submissionQueue.get(event.tabId)?.catch(() => undefined);
+      login = await trackedLogin(event.tabId);
+    }
     if (login && observedAt < Math.floor(login.submittedAt)) return;
+    if (login && !rendererNavigation && saveOfferReviewTarget(login)?.documentId === event.documentId) {
+      return discardLogin(login);
+    }
+    if (login?.saveOfferLocation && login.result?.documentId === event.documentId) {
+      const location = rendererNavigation ? await resultLocation(event.url) : undefined;
+      if (await trackedLogin(event.tabId) !== login) return;
+      if (!location || secureOrigin(event.url) !== login.source.origin) return discardLogin(login);
+      if (!sameOfferLocation(login.saveOfferLocation, location)) {
+        await withdrawSaveOffer(login);
+        if (await trackedLogin(event.tabId) !== login) return;
+        if (login.destination?.documentId === event.documentId) login.destinationLocation = location;
+        else login.sourceRouteChanged = true;
+        await rememberLogin(login);
+      }
+      return;
+    }
     if (login && (login.result?.documentId === event.documentId ||
         (login.declaredPhase && login.destination?.documentId === event.documentId))) {
       const location = history && !event.transitionQualifiers.includes('forward_back') &&
@@ -2072,14 +2745,37 @@ function sameDocumentNavigation(event: chrome.webNavigation.WebNavigationTransit
     }
     if (login && !login.sourceRouteChanged && login.source.documentId === event.documentId) {
       login.sourceRouteChanged = true;
+      if (login.manualSaveHintId && !login.destination) {
+        withdrawSavePrompt(login, login.manualSaveHintId);
+        login.manualSaveHintId = undefined;
+      }
       await rememberLogin(login);
     }
-    if (login?.source.documentId === event.documentId &&
-        !event.transitionQualifiers.includes('forward_back') && !event.transitionQualifiers.includes('from_address_bar')) {
+    if (login?.source.documentId === event.documentId && rendererNavigation) {
+      if (login.paypalAccount && !login.input && !login.destination && paypalAccountHistory) {
+        const location = await resultLocation(event.url);
+        if (!location || await trackedLogin(event.tabId) !== login || login.destination) return;
+        login.destination = login.source;
+        login.destinationLocation = location;
+        login.completed = true;
+        await rememberLogin(login);
+        await notify(login.source, { type: 'site-route', submissionId: login.id, url: event.url, history }).catch(() => undefined);
+        void inspectNavigation(login).catch(() => undefined);
+        return;
+      }
       void notify(login.source, { type: 'site-route', submissionId: login.id, url: event.url, history }).catch(() => undefined);
     }
     if (login?.destination?.documentId === event.documentId) {
-      login.destinationLocation = await resultLocation(event.url);
+      const address = navigationAddress(event.url);
+      if (login.paypalAccount && (!rendererNavigation ||
+          (!isPayPalManualVerification(address) && !isPayPalAccountDashboard(address)))) return discardLogin(login);
+      if (login.manualSaveHintId) {
+        withdrawSavePrompt(login, login.manualSaveHintId);
+        login.manualSaveHintId = undefined;
+      }
+      const location = await resultLocation(event.url);
+      if (login.paypalVerifiedReturn && !onlyRemovedQuery(login.destinationLocation, location)) login.paypalVerifiedReturn = undefined;
+      login.destinationLocation = location;
       await rememberLogin(login);
       void inspectNavigation(login).catch(() => undefined);
     }
@@ -2093,16 +2789,21 @@ chrome.webNavigation.onErrorOccurred.addListener((event) => {
   const starts = navigationStarts.get(key) ?? [];
   const fingerprint = navigationFingerprint(event.url);
   const start = starts.find((entry) => entry.browserTime <= event.timeStamp && entry.fingerprint === fingerprint);
-  if (!start) return;
-  rememberNavigationStarts(key, starts.filter((entry) => entry !== start));
-  if (event.frameId === 0) {
+  if (!start && (event.frameId !== 0 || !event.documentId)) return;
+  if (start) rememberNavigationStarts(key, starts.filter((entry) => entry !== start));
+  if (start && event.frameId === 0) {
     failedTopStarts.set(event.tabId, start);
     setTimeout(() => {
       if (failedTopStarts.get(event.tabId) === start) failedTopStarts.delete(event.tabId);
     }, 2500);
   }
   orderNavigation(event.tabId, async (login) => {
-    if (login && ((login.attempt?.browserTime === start.browserTime && event.frameId === (login.source.frameId ?? 0)) ||
+    if (login && event.frameId === 0 && !login.attempt && !login.completed && login.destination &&
+        event.documentId === login.destination.documentId && secureOrigin(event.url) === login.destination.origin &&
+        (event.documentId === login.saveOfferDocumentId || event.documentId === login.saveOfferReviewDocumentId)) {
+      recordLoginTrace(event.tabId, 'save-offer-failed');
+      await discardLogin(login);
+    } else if (login && start && ((login.attempt?.browserTime === start.browserTime && event.frameId === (login.source.frameId ?? 0)) ||
         (event.frameId === 0 && matchesTopSubmission(login, start)))) {
       recordLoginTrace(event.tabId, 'navigation-failed');
       await discardLogin(login);
@@ -2112,10 +2813,13 @@ chrome.webNavigation.onErrorOccurred.addListener((event) => {
 
 function showActiveLogin(tabId: number) {
   void trackedLogin(tabId).then(async (login) => {
-    if (login?.hintId && !login.presented) await presentBrowserHint(await profile(), login, login.autoPresented === false);
+    if (login?.hintId && !login.presented && (!login.saveOfferLocation || login.autoPresented !== false)) {
+      await presentBrowserHint(await profile(), login, !login.saveOfferLocation && login.autoPresented === false);
+    }
     if (!login) {
       await restoreToolbar(tabId);
-      await forgetExpiredLogin(tabId);
+      const expired = await forgetExpiredLogin(tabId);
+      if (expired) withdrawSavePrompt(expired);
     }
   }).catch(() => undefined);
 }
@@ -2128,7 +2832,11 @@ void loginTabs().then(async (tabs) => {
   for (const tabId of tabs) {
     const login = await trackedLogin(tabId);
     if (login) expireLogin(login);
-    else if (await forgetExpiredLogin(tabId)) await restoreToolbar(tabId).catch(() => undefined);
+    else {
+      const expired = await forgetExpiredLogin(tabId);
+      if (expired) withdrawSavePrompt(expired);
+      if (expired) await restoreToolbar(tabId).catch(() => undefined);
+    }
   }
 }).catch(() => undefined);
 
@@ -2151,7 +2859,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   topRequests.delete(tabId);
   void orderSubmission(tabId, async () => {
     const { binding } = await profile();
+    const login = await trackedLogin(tabId) ?? await forgetExpiredLogin(tabId);
     await forgetLogin(tabId);
+    if (login) withdrawSavePrompt(login);
     if (binding) await vault({ type: 'pending-dismiss', tabId }, binding);
   }).catch(() => undefined);
 });

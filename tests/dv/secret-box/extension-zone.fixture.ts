@@ -36,6 +36,7 @@ async function setup() {
     ['Preferred ranked match', 'ranked-user', 'fixture-Preferred2!', 'https://preferred.realm-rank.test'],
     ['Empty username fixture', '', 'fixture-ExactEmpty1!', 'https://empty.realm-rank.test'],
     ['Toolbar rotating record', 'rotating-user', 'fixture-Old1!', 'https://change.fixture.test'],
+    ['PayPal Developer record', 'paypal-attribution@example.test', 'valid-fixture-password', 'https://developer.paypal.com'],
   ];
   function latest(id: string) {
     const record = records.get(id)?.at(-1);
