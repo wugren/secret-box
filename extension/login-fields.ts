@@ -40,8 +40,7 @@ export function hasAutocomplete(input: HTMLInputElement, token: string): boolean
 
 function credentialAutocomplete(input: HTMLInputElement) {
   if (textTypes.includes(input.type) && hasAutocomplete(input, 'username')) return true;
-  const passwordInput = input.type === 'password' || (input.type === 'text' && observedPasswords.has(input));
-  return passwordInput && (hasAutocomplete(input, 'current-password') || hasAutocomplete(input, 'new-password'));
+  return passwordControl(input) && (hasAutocomplete(input, 'current-password') || hasAutocomplete(input, 'new-password'));
 }
 
 function acceptsWebAuthn(input: HTMLInputElement) {
@@ -52,10 +51,10 @@ export function visible(input: HTMLInputElement): boolean {
   return !input.readOnly && visibleControl(input);
 }
 
-export function formExited(region: Element | ShadowRoot, field: HTMLInputElement) {
+export function formExited(region: Element | ShadowRoot, fields: CredentialFields) {
   if (!region.isConnected) return true;
-  const controls = region instanceof HTMLFormElement ? Array.from(region.elements) : [field];
-  return !controls.some(focusable);
+  return ![fields.account, fields.password, fields.newPassword, fields.confirmation].some((field) =>
+    field && (region instanceof HTMLFormElement ? field.form === region : region.contains(field)) && focusable(field));
 }
 
 function hasBlockedAncestor(element: Element, selector: string): boolean {
@@ -127,7 +126,7 @@ export function visibleLoginUsernames(root: Document | ShadowRoot = document) {
 export function visibleCredentialRegions(root: Document | ShadowRoot = document) {
   const regions = new Set<Element | ShadowRoot>();
   for (const field of credentialInputs(root)) {
-    if (field.type !== 'password' && !hasAutocomplete(field, 'username') &&
+    if (!passwordControl(field) && !hasAutocomplete(field, 'username') &&
         !acceptsWebAuthn(field) && !passwordName.test(field.name) && !passwordName.test(field.id)) continue;
     const region = field.form ?? unownedRegion(field);
     if (region) regions.add(region);
@@ -137,7 +136,7 @@ export function visibleCredentialRegions(root: Document | ShadowRoot = document)
 }
 
 function textAccount(input: HTMLInputElement): boolean {
-  return textTypes.includes(input.type) && !nonCredentialField(input) &&
+  return textTypes.includes(input.type) && !passwordControl(input) && !nonCredentialField(input) &&
     !hasAutocomplete(input, 'current-password') && !hasAutocomplete(input, 'new-password');
 }
 
@@ -148,10 +147,14 @@ export function oneTimeCode(input: HTMLInputElement) {
   return otpName.test(labels) || otpWithCompanion.test(labels);
 }
 
+export function observePasswordTypeChange(record: MutationRecord) {
+  if (record.attributeName === 'type' && record.oldValue?.toLowerCase() === 'password' &&
+      record.target instanceof HTMLInputElement) observedPasswords.add(record.target);
+}
+
 function passwordControl(input: HTMLInputElement): boolean {
   if (input.type === 'password') observedPasswords.add(input);
-  return input.type === 'password' || (input.type === 'text' && observedPasswords.has(input) &&
-    (hasAutocomplete(input, 'current-password') || hasAutocomplete(input, 'new-password')));
+  return input.type === 'password' || (input.type === 'text' && observedPasswords.has(input));
 }
 
 function password(input: HTMLInputElement): boolean {
@@ -215,12 +218,13 @@ function parseFields(inputs: HTMLInputElement[], mode: ParseMode, value: InputVa
     (!saving || usableValue(value(field))));
   const allPasswords = saving
     ? available.filter((field) => passwordControl(field) && !explicitNonCredentialField(field))
-    : available.filter(password);
+    : available.filter((field) => password(field) && (field.type === 'password' ||
+      hasAutocomplete(field, 'current-password') || hasAutocomplete(field, 'new-password')));
   const typedPassword = allPasswords.some((field) => interaction?.(field) === 'typed' && !nonCredentialField(field));
   const eligible = typedPassword ? allPasswords.filter((field) => interaction?.(field)) : allPasswords;
   const interactive = eligible.filter((field) => !nonCredentialField(field) && (!field.readOnly || interaction?.(field)));
-  const marked = allPasswords.filter((field) => hasAutocomplete(field, 'new-password'));
-  const current = allPasswords.find((field) => hasAutocomplete(field, 'current-password'));
+  const marked = eligible.filter((field) => hasAutocomplete(field, 'new-password'));
+  const current = eligible.find((field) => hasAutocomplete(field, 'current-password'));
   const [fresh, confirmation] = marked;
   const annotated = fresh && (!saving || !confirmation || value(fresh) === value(confirmation))
     ? { password: current ?? null, newPassword: fresh, confirmation }
@@ -270,7 +274,7 @@ export function nativeFields(form: HTMLFormElement, mode: ParseMode = 'filling',
 }
 
 export function unownedControls(region: Element | ShadowRoot) {
-  const owner = region instanceof Element && region.matches(boundary) ? region : null;
+  const owner = region instanceof Element ? region.closest(boundary) : null;
   return Array.from(region.querySelectorAll('input')).filter((input) => !input.form && input.closest(boundary) === owner);
 }
 
@@ -280,10 +284,40 @@ export function unownedFields(region: Element | ShadowRoot, mode: ParseMode = 'f
   return parseFields(unownedControls(region), mode, value, interaction, storedUsernames);
 }
 
-export function unownedRegion(input: HTMLInputElement): Element | ShadowRoot | null {
-  if (input.form) return null;
-  const root = input.getRootNode();
-  return input.closest(boundary) ?? (root instanceof ShadowRoot ? root : document.body);
+export function unownedRegion(control: Element): Element | ShadowRoot | null {
+  if ((control instanceof HTMLInputElement || control instanceof HTMLButtonElement) && control.form) return null;
+  const root = control.getRootNode();
+  const region = control.closest(boundary) ?? (root instanceof ShadowRoot ? root : document.body);
+  if (!region) return null;
+  const controls = unownedControls(region);
+  const passwords = controls.filter(password);
+  if (passwords.length < 2) return region;
+  // Repeated current-password fields can identify separate login widgets even when their account inputs are unmarked.
+  const separateLogins = passwords.filter((field) => hasAutocomplete(field, 'current-password')).length >= 2;
+  const accounts = controls.filter((field) => possibleUsername(field) || (
+    field.type === 'text' && textAccount(field) && ['', 'on', 'off'].includes(field.autocomplete) &&
+    !field.closest('search, [role="search"], [role="searchbox"]') &&
+    ![field.name, field.id, field.placeholder, field.getAttribute('aria-label') ?? ''].some((text) => /search|搜索|搜尋/iu.test(text))));
+  if (accounts.length < 2) return region;
+  const identifiedAccounts = separateLogins ? accounts : accounts.filter(possibleUsername);
+  function hasSingleLoginPair(group: Element) {
+    const local = passwords.filter((field) => group.contains(field));
+    if (local.length !== 1 || hasAutocomplete(local[0], 'new-password')) return false;
+    return accounts.some((field) => group.contains(field) &&
+      (field.compareDocumentPosition(local[0]) & Node.DOCUMENT_POSITION_FOLLOWING));
+  }
+  // Separate sibling login widgets only when each contains its own credential pair.
+  for (let group = control.parentElement; group && group !== region; group = group.parentElement) {
+    if (identifiedAccounts.some((field) => group.contains(field)) && passwords.some((field) => group.contains(field)) &&
+        identifiedAccounts.some((field) => !group.contains(field)) && passwords.some((field) => !group.contains(field))) return group;
+    const parent = group.parentNode;
+    if (!parent || !hasSingleLoginPair(group) || !passwords.every((field) => parent.contains(field))) continue;
+    // Every password in this unowned region must belong to its own complete sibling pair.
+    // An extra new or confirmation field leaves the shared change-password group intact.
+    const siblings = Array.from(parent.children).filter((sibling) => passwords.some((field) => sibling.contains(field)));
+    if (siblings.length > 1 && siblings.every(hasSingleLoginPair)) return group;
+  }
+  return region;
 }
 
 export function shadowRootOf(element: Element): ShadowRoot | null {

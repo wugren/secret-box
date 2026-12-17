@@ -47,14 +47,15 @@ export function validLoginCredentials(credentials: Credentials | undefined, curr
     (currentPassword === undefined || (typeof currentPassword === 'string' && currentPassword.length <= 16_384));
 }
 
-export type LoginSignature = { action?: string; actionFingerprint?: string; accountField?: string;
+export type LoginSignature = { action?: string; actionFingerprint?: string; formMethod?: 'GET' | 'POST'; accountField?: string;
+  implicitMethod?: boolean;
   passwordField?: string; newPasswordField?: string; accountHash?: string; changePassword?: boolean;
   formId?: string; accountId?: string; passwordId?: string;
   changePasswordFields?: { current?: string; fresh?: string; confirmation?: string } };
 export type LoginSubmission = { id: string; submittedAt: number; credentials: Credentials;
-  actions: string[]; input?: boolean; navigationOnly?: boolean;
+  actions: string[]; input?: boolean; previousInputId?: string; navigationOnly?: boolean;
   currentPassword?: string; newPasswordOnly?: boolean; signature?: LoginSignature; onlyForFallback?: boolean;
-  usernameStep?: 'marked'; generatedId?: string; scriptSubmit?: boolean };
+  usernameStep?: 'marked'; generatedId?: string; scriptSubmit?: boolean; childEntry?: string; widgetSubmission?: boolean };
 export type PromptEdit = Partial<Credentials>;
 export type LoginOutcome = 'authenticated' | 'login-form' | 'submitted';
 export type SaveOfferState = 'ready' | 'waiting' | 'failed' | 'retry';
@@ -64,8 +65,27 @@ export type NavigationEvidence = { state: NavigationResult; paypalManualInteract
 
 export const loginPageTraceCodes = [
   'page-monitor-ready', 'page-monitor-unavailable', 'login-form-unmatched', 'login-control-unmatched',
+  'login-username-advanced', 'login-action-ambiguous', 'login-group-unmatched',
+  'login-password-unavailable', 'login-autofill-unmatched', 'login-widget-submitting',
+  'login-username-empty', 'login-username-invalid', 'login-username-source-unverified',
+  'login-username-unavailable', 'login-username-ambiguous',
+  'login-password-empty', 'login-password-source-unverified', 'login-password-target-mismatch',
+  'login-username-fill-confirmed', 'login-password-fill-confirmed',
+  'login-username-fill-unobserved', 'login-password-fill-unobserved',
+  'login-username-fill-ineligible', 'login-password-fill-ineligible',
+  'login-username-fill-invalidated', 'login-password-fill-invalidated',
+  'login-username-fill-mismatch', 'login-password-fill-mismatch',
   'login-fields-rejected', 'navigation-observation-unsupported',
+  'login-callback-frame-missing', 'login-callback-attempt-missing', 'login-callback-mismatch',
+  'login-reminder-pending',
+  'login-widget-recognized', 'login-widget-parent-mismatch', 'login-widget-context-changed',
+  'login-username-edit-verified', 'login-password-edit-verified', 'login-username-step-missing',
+  'login-username-edit-missing', 'login-password-edit-missing', 'login-password-edit-changed',
+  'login-attempt-existing', 'login-attempt-hidden', 'login-attempt-created',
+  'login-attempt-invalidated', 'login-attempt-expired', 'login-attempt-consumed',
   'navigation-source-unmatched', 'result-awaiting-auth-evidence',
+  'result-waiting-document', 'result-waiting-verification', 'result-waiting-login-form',
+  'result-observation-expired',
 ] as const;
 export type LoginPageTraceCode = typeof loginPageTraceCodes[number];
 export type SubmissionConfirmation = { kind: 'hint'; id: string } |
@@ -143,7 +163,7 @@ export type HintState = { type: 'secret-box-state'; revision: number; hasSuggest
 export type HintView =
   | { kind: 'accounts'; accounts: RankedAccountChoice[]; canGenerate?: boolean }
   | { kind: 'save'; account: string; origin: string; action: 'new' | 'update' | 'unlock' | 'unavailable' | 'none';
-      updates: AccountChoice[]; canEditPassword?: boolean; result?: SaveResult; trackDismissal?: boolean; saveOffer?: true;
+      updates: AccountChoice[]; preferredUpdateId?: string; canEditPassword?: boolean; result?: SaveResult; trackDismissal?: boolean; saveOffer?: true;
       presentationExpiresAt?: number };
 
 export interface PopupState {
@@ -164,16 +184,21 @@ export type SiteRequest =
     | ({ type: 'site-submit'; formId: string } & LoginSubmission)
     | ({ type: 'site-input'; formId: string } & LoginSubmission)
     | { type: 'site-native-top' | 'site-native-action'; formId: string; submissionId: string; action: string; observedAt: number }
-    | { type: 'site-username'; account: string; action?: string; edited?: boolean; fieldId?: string; marked?: boolean; observedAt?: number }
+    | { type: 'site-username'; account: string; action?: string; edited?: boolean; fieldId?: string; marked?: boolean; observedAt?: number;
+        continuation?: 'frame' | 'parent' | 'top' }
     | { type: 'site-frame-exit' }
+    | { type: 'site-verification-progress'; submissionId: string }
     | { type: 'site-failed'; formId: string; submissionId: string }
     | { type: 'site-close'; hintId: string }
     | { type: 'site-pending'; submissionId?: string; manual?: boolean; outcome?: LoginOutcome }));
 
+export type WidgetAttempt = { epoch: SiteEpoch; submittedAt: number; submissionId?: string };
+
 export type ExtensionRequest = SiteRequest
   | { type: 'site-login-trace'; code: LoginPageTraceCode }
   | { type: 'login-hint-started' | 'login-hint-rendered'; hintId: string }
-  | { type: 'site-script-navigation'; observationId: string; address: string; fingerprint: string; submissionId?: string;
+  | { type: 'site-script-navigation'; observationId: string; address: string; fingerprint: string; submissionId?: string; observedAt?: number;
+      parentPost?: { childEntry: string; activationAt: number; widget?: WidgetAttempt };
       challenge?: boolean; nativeQuery?: boolean; paypalVerificationReturn?: boolean; paypalCodeSubmit?: true }
   | { type: 'site-script-navigation-aborted'; observationId: string; fingerprint?: string; submissionId?: string;
       paypalCodeInvalidated?: true }
@@ -203,6 +228,7 @@ export type ExtensionRequest = SiteRequest
   | { type: 'hint-dismiss'; hintId: string; reason?: SavePromptDismissal };
 
 export type PageCommand =
+  | { type: 'widget-manual-reminder'; sourceOrigin: string; epoch: SiteEpoch; expiresAt: number }
   | { type: 'login-trace-enable'; until: number }
   | { type: 'focused-frame' }
   | { type: 'form-target'; field?: ManualFillField }
@@ -216,14 +242,16 @@ export type PageCommand =
   | { type: 'hint-refresh'; hintId: string }
   | { type: 'mark-saved'; submissionId: string; hintId: string }
   | { type: 'login-confirmed'; submissionId: string }
-  | { type: 'reloaded-login-form'; signature: LoginSignature }
+  | { type: 'reloaded-login-form'; signature: LoginSignature; verifiedWidgetReturn?: boolean }
   | { type: 'site-monitor' }
+  | { type: 'site-clear-autofill'; bindingId: string }
   | { type: 'site-route'; submissionId: string; url: string; history?: boolean }
   | { type: 'site-request-completed'; submissionId: string; saveOffer?: true }
-  | { type: 'save-offer-evidence'; submissionId: string; inSource?: boolean; observeUntil?: number; httpStatus?: number;
+  | { type: 'save-offer-evidence'; submissionId: string; signature?: LoginSignature; inSource?: boolean; observeUntil?: number; httpStatus?: number;
       requireResponseStatus?: true }
   | { type: 'navigation-result'; signature?: LoginSignature;
-      requireAuthentication?: boolean; providerAuthenticated?: boolean; frameExit?: boolean;
+      parentPost?: boolean; verifiedWidgetReturn?: boolean;
+      requireAuthentication?: boolean; providerAuthenticated?: boolean; frameExit?: boolean; frameSubmittedAt?: number; verifySubmittedSource?: boolean;
       paypalDeveloperResult?: boolean; paypalAccountResult?: 'pending' | 'redirect' | 'destination' | 'same-document';
       paypalAccountHash?: string;
        submissionId?: string; resultSubmissionId?: string; observeUntil?: number; httpStatus?: number }
@@ -244,8 +272,10 @@ export type VaultCommand =
   | { type: 'auto-fill-accounts'; origin: string; epoch: SiteEpoch }
   | { type: 'hint-create'; target: Target; epoch: SiteEpoch; focusId?: string; generate?: boolean }
   | { type: 'submission-stage'; target: Target; epoch: SiteEpoch; submission: LoginSubmission; stepAccount?: string }
+  | { type: 'submission-progress'; target: Target; epoch: SiteEpoch; submissionId: string }
+  | { type: 'submission-matches-saved'; target: Target; epoch: SiteEpoch; submissionId: string }
   | { type: 'submission-username'; target: Target; epoch: SiteEpoch; submissionId: string; stepAccount?: string }
-  | { type: 'submission-confirm'; target: Target; epoch: SiteEpoch; submissionId: string; manual?: boolean; allowAutomatic?: boolean;
+  | { type: 'submission-confirm'; target: Target; epoch: SiteEpoch; submissionId: string; manual?: boolean; allowAutomatic?: boolean; activeManualHintId?: string;
       paypalVerifiedReturn?: true; saveOffer?: true }
   | { type: 'hint-pending'; target: Omit<Target, 'formId'>; epoch: SiteEpoch;
       submissionId?: string; manual?: boolean; outcome?: LoginOutcome }

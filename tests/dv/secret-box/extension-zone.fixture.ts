@@ -11,6 +11,19 @@ const origin = 'https://id1.cloud.huawei.com';
 const unreadableId = '00000000-0000-4000-8000-000000000777';
 const rotatingId = '00000000-0000-4000-8000-000000000778';
 const data = setup();
+const metadataControl = new BroadcastChannel('fixture-password-metadata');
+let heldMetadata: Promise<void> | undefined;
+let releaseMetadata: (() => void) | undefined;
+metadataControl.onmessage = ({ data: command }) => {
+  if (command === 'hold' && !heldMetadata) {
+    heldMetadata = new Promise<void>((resolve) => { releaseMetadata = resolve; });
+    metadataControl.postMessage('armed');
+  } else if (command === 'release') {
+    releaseMetadata?.();
+    heldMetadata = undefined;
+    releaseMetadata = undefined;
+  }
+};
 
 async function setup() {
   const { keyring } = await createKeyring(master, newUuid(), generation);
@@ -66,11 +79,17 @@ async function setup() {
     requireActivePointer: async () => pointer,
     listItemBindings: async () => [...records.keys()].map((id) => ({ key: `generations/${generation}/items/${id}.json`,
       version: latest(id).version })),
-    listPasswordMetadata: async () => [...records.keys()].flatMap((id) => {
-      const { value } = latest(id);
-      return value.container_version === 2 && !value.metadata.deleted
-        ? [{ metadata: value.metadata, recordVersion: value.record_version_id }] : [];
-    }),
+    listPasswordMetadata: async () => {
+      if (heldMetadata) {
+        metadataControl.postMessage('waiting');
+        await heldMetadata;
+      }
+      return [...records.keys()].flatMap((id) => {
+        const { value } = latest(id);
+        return value.container_version === 2 && !value.metadata.deleted
+          ? [{ metadata: value.metadata, recordVersion: value.record_version_id }] : [];
+      });
+    },
     listLockedPasswordItems: async () => [...records.keys()].flatMap((id) => {
       const { value } = latest(id);
       if (value.container_version !== 2 || value.metadata.deleted) return [];

@@ -22,12 +22,16 @@ export function observeScriptValues(enabled: boolean, revision: number): void {
   const original: PropertyDescriptor = descriptor;
   const read = descriptor.get;
   const write = descriptor.set;
+  const range = Object.getOwnPropertyDescriptor(prototype, 'setRangeText');
   const dispatch = EventTarget.prototype.dispatchEvent;
   const Signal = Event;
   const stopSignal = 'secret-box-stop-script-observer';
   function stop() {
     if (Object.getOwnPropertyDescriptor(prototype, property)?.set === set) {
       Object.defineProperty(prototype, property, original);
+    }
+    if (range && Object.getOwnPropertyDescriptor(prototype, 'setRangeText')?.value === setRangeText) {
+      Object.defineProperty(prototype, 'setRangeText', range);
     }
     document.removeEventListener(stopSignal, stop);
     const current = world[key];
@@ -40,7 +44,20 @@ export function observeScriptValues(enabled: boolean, revision: number): void {
       dispatch.call(this, new Signal('secret-box-script-value', { bubbles: true, composed: true }));
     }
   }
+  // Range edits bypass the value setter. Invalidate on each actual change, even if
+  // a later edit restores the original text before the submit handler runs.
+  function setRangeText(this: HTMLInputElement, ...args: unknown[]) {
+    const before = read.call(this);
+    const result = Reflect.apply(range!.value, this, args);
+    if (this.isConnected && read.call(this) !== before) {
+      dispatch.call(this, new Signal('secret-box-range-edited', { bubbles: true, composed: true }));
+    }
+    return result;
+  }
   Object.defineProperty(prototype, property, { ...descriptor, set });
+  if (range?.configurable && typeof range.value === 'function') {
+    Object.defineProperty(prototype, 'setRangeText', { ...range, value: setRangeText });
+  }
   world[key] = { revision, stop };
   document.addEventListener(stopSignal, stop);
 }

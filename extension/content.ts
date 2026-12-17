@@ -1,5 +1,5 @@
 import { flutterLoginFields, flutterRegion, flutterRegionFields, watchFlutterSemantics } from './flutter-login';
-import { activeInput, authenticationVisible, focusedElement, formExited, hasAutocomplete, label, nativeFields, oneTimeCode, possibleUsername,
+import { activeInput, authenticationVisible, focusedElement, formExited, hasAutocomplete, label, nativeFields, observePasswordTypeChange, oneTimeCode, possibleUsername,
   shadowRootOf, standaloneUsernameInput, unownedControls, unownedFields, unownedRegion, visible, visibleControl, visibleCredentialRegions,
   visibleLoginPasswords, visibleLoginUsernames, visibleText, visibleVerificationInputs } from './login-fields';
 import type { CredentialFields, ParseMode } from './login-fields';
@@ -7,13 +7,20 @@ import { isPayPalAccountDashboard, isPayPalAccountLogin, isPayPalAuthenticationP
 import { ask, HINT_TTL, INPUT_TTL, isPayPalDeveloperDashboard, MINIMUM_GENERATED_PASSWORD_LENGTH, navigationAddress, navigationFingerprint,
   paypalAccountFingerprint, sameSiteEpoch, textFingerprint, USERNAME_TTL,
   validLoginCredentials, validPreviousUsername } from './protocol';
-import type { Credentials, HintQuery, HintState, LoginPageTraceCode, LoginSignature, ManualFillField, NavigationEvidence, PageCommand, ResultInterruption, SaveOfferState, SiteEpoch } from './protocol';
+import type { WidgetAttempt, Credentials, HintQuery, HintState, LoginPageTraceCode, LoginSignature, ManualFillField, NavigationEvidence, PageCommand, ResultInterruption, SaveOfferState, SiteEpoch } from './protocol';
+
+// The same-origin parent can consult the focused frame in the extension's
+// isolated world. Never put the marker in DOM attributes or page messages.
+const widgetAttempt = Symbol.for('secret-box.widget-attempt');
+type WidgetWindow = Window & { [widgetAttempt]?: (form: HTMLFormElement, fingerprint: string) => WidgetAttempt | undefined };
 
 type LoginRegion = 'native' | 'flutter' | 'unowned';
 type SuggestionTrigger = 'click' | 'edit' | 'arrow' | 'autofocus';
 type InputChange = 'edit' | 'autofill' | 'script' | 'clear';
 const maximumSuggestionLength = 1000;
-const saveOfferExitWindow = 2500;
+const loginDialogSelector = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover]';
+const actionButtonSelector = 'button, input:is([type="button"], [type="submit"], [type="image"]), [role="button"]';
+const loginSections = 'section, article, aside, nav, main';
 const navigation = (window as Window & { navigation?: EventTarget & { currentEntry: { id: string } | null } }).navigation;
 const nodeIdentities = new WeakMap<Node, string>();
 
@@ -51,7 +58,10 @@ interface Submission {
   previousOfferFailures?: Map<Element, string>;
   previousPayPalCompletion?: ReadonlySet<string>;
   previousVerification: ReadonlySet<HTMLInputElement>;
+  verificationReported?: boolean;
+  previousPasswords: ReadonlySet<HTMLInputElement>;
   input: boolean;
+  submittedAt: number;
   expiresAt: number;
   activeField: HTMLInputElement;
   requestSucceeded?: boolean;
@@ -66,9 +76,8 @@ interface Submission {
   generatedPassword?: boolean;
   saveOfferRequested?: boolean;
   saveOfferRequestSucceeded?: boolean;
-  pendingSaveOfferRoute?: boolean;
-  saveOfferRouteAt?: number;
   saveOfferInterrupted?: boolean;
+  customSubmitGesture?: boolean;
   previouslyAuthenticated?: boolean;
 }
 
@@ -93,7 +102,7 @@ function submitControl(element: Element | null) {
 
 function scriptLoginLink(element: Element | null): element is HTMLAnchorElement {
   return element instanceof HTMLAnchorElement && /^javascript:/iu.test(element.href) &&
-    /^(?:log\s*in|sign\s*in|登\s*[录錄入])$/iu.test(label(element)) && visibleControl(element);
+    /^(?:log\s*in|sign\s*in|continue(?: with password)?|weiter|继续使用密码|使用密码继续|登\s*[录錄入])$/iu.test(label(element)) && visibleControl(element);
 }
 
 function eventInput(event: Event): HTMLInputElement | null {
@@ -164,17 +173,36 @@ function changeFieldsEmpty(region: Element | ShadowRoot, signature: LoginSignatu
 const signedInStatus = /^(?:signed in|logged in|you are (?:signed|logged) in|已登录|您已登录)[.!。！]?$/iu;
 const successfulAuthentication = /^(?:login successful|sign[ -]in successful|authentication successful|you (?:are|have) (?:now |successfully )(?:signed|logged) in|you have (?:signed|logged) in successfully|登录成功|已成功登录)[.!。！]?$/iu;
 const signedOutStatus = /^(?:(?:you are )?(?:signed out|logged out|not signed in|not logged in)|未登录|您尚未登录|您未登录|已退出登录)[.!。！]?$/iu;
-const loginFailureStatus = /^(?:login failed|sign[ -]in failed|authentication failed|invalid credentials|incorrect password|登录失败|认证失败|密码错误)(?:$|[.!。！])/iu;
-const reportedFailureText = /\b(?:access denied|login failed|sign-in failed|authentication failed|invalid credentials|incorrect password)\b|登录失败|认证失败|访问被拒绝|密码错误/iu;
+const reportedFailureText = /\b(?:access denied|login failed|sign[ -](?:in|up) failed|registration failed|authentication failed|invalid credentials|incorrect password)\b|登录失败|注册失败|认证失败|访问被拒绝|密码错误/iu;
+const loginFailureStatus = new RegExp(`^(?:${reportedFailureText.source})(?=$|[\\s\\p{P}])`, reportedFailureText.flags);
 const issueVerificationCode = /^(?:resend(?: code)?|send(?: (?:a new|another))? code|重新发送(?:验证码)?|发送验证码)$/iu;
 const verificationFailureStatus = /^(?:(?:incorrect|invalid|expired) (?:verification |security )?code|(?:the )?code (?:you entered )?(?:is (?:incorrect|invalid)|has expired)|verification failed|验证码(?:不正确|无效|错误|已过期))(?:$|[.!。！])/iu;
 const oauthErrors = new Set(['invalid_request', 'unauthorized_client', 'access_denied', 'unsupported_response_type',
   'invalid_scope', 'server_error', 'temporarily_unavailable']);
 
 const statusSelector = 'h1, [role="status"], [role="alert"], [aria-live]';
+const headingSelector = 'h1, h2, h3, h4, h5, h6, [role="heading"]';
+const failureStatusSelector = `${statusSelector}, ${headingSelector}`;
+
+function failureReportText(element: Element) {
+  if (element instanceof HTMLTitleElement) return element.textContent?.trim() ?? '';
+  if (!visibleControl(element)) return '';
+  const text = visibleText(element);
+  if (!element.matches(headingSelector)) return text;
+  const labelledBy = element.ariaLabelledByElements?.map((label) => label.textContent ?? '').join(' ').trim();
+  const name = (labelledBy || element.getAttribute('aria-label') || '').trim().replace(/\s+/gu, ' ');
+  if (loginFailureStatus.test(name)) return name;
+  // A secondary heading can also introduce help or account settings on a successful page.
+  return element.matches(statusSelector) || loginFailureStatus.test(text) ? text : '';
+}
+
 function authenticationStatus(pattern: RegExp) {
   return Array.from(document.querySelectorAll(statusSelector)).some((element) =>
     pattern.test(visibleText(element)));
+}
+
+function pageReportsAuthentication() {
+  return authenticationVisible() || authenticationStatus(successfulAuthentication) || authenticationStatus(signedInStatus);
 }
 
 function paypalCompletionLabels() {
@@ -183,11 +211,12 @@ function paypalCompletionLabels() {
 }
 
 function visibleFailures(root: Document | ShadowRoot, pattern = loginFailureStatus) {
-  const statuses = Array.from(document.querySelectorAll(statusSelector));
-  if (root !== document) statuses.push(...root.querySelectorAll(statusSelector));
+  const selector = pattern === loginFailureStatus ? failureStatusSelector : statusSelector;
+  const statuses = Array.from(document.querySelectorAll(selector));
+  if (root !== document) statuses.push(...root.querySelectorAll(selector));
   const failures = new Map<Element, string>();
   for (const status of statuses) {
-    const text = visibleText(status);
+    const text = pattern === loginFailureStatus ? failureReportText(status) : visibleText(status);
     if (pattern.test(text)) failures.set(status, text);
   }
   return failures;
@@ -214,17 +243,17 @@ function navigationHttpStatus(httpStatus?: number) {
 }
 
 function reportedAuthenticationFailure() {
-  return Array.from(document.querySelectorAll('title, h1, [role="alert"]')).some((element) =>
-    reportedFailureText.test(element instanceof HTMLTitleElement ? element.textContent ?? '' : visibleText(element)));
+  return Array.from(document.querySelectorAll(`title, ${headingSelector}, [role="alert"]`)).some((element) =>
+    reportedFailureText.test(failureReportText(element)));
 }
 
 function saveOfferFailures(root: Document | ShadowRoot) {
-  const selector = `title, ${statusSelector}`;
+  const selector = `title, ${failureStatusSelector}`;
   const statuses = Array.from(document.querySelectorAll(selector));
   if (root !== document) statuses.push(...root.querySelectorAll(selector));
   const failures = new Map<Element, string>();
   for (const status of statuses) {
-    const value = status instanceof HTMLTitleElement ? status.textContent?.trim() ?? '' : visibleText(status);
+    const value = failureReportText(status);
     if (signedOutStatus.test(value) || loginFailureStatus.test(value) || reportedFailureText.test(value)) failures.set(status, value);
   }
   return failures;
@@ -280,6 +309,12 @@ function formAction(form: HTMLFormElement, submitter?: Element | null, declaredO
   return !declaredOnly || form.hasAttribute('action') ? form.action : undefined;
 }
 
+function formMethod(form: HTMLFormElement, submitter?: Element | null) {
+  const method = (submitter instanceof HTMLButtonElement || submitter instanceof HTMLInputElement) &&
+    submitter.hasAttribute('formmethod') ? submitter.formMethod : form.method;
+  return method === 'get' ? 'GET' : method === 'post' ? 'POST' : undefined;
+}
+
 function targetsMainFrame(form: HTMLFormElement, submitter?: HTMLElement | null) {
   const destination = (submitter?.getAttribute('formtarget') ?? form.getAttribute('target') ??
     form.ownerDocument.querySelector('base[target]')?.getAttribute('target'))?.toLowerCase();
@@ -293,6 +328,105 @@ function controlForm(element: Element) {
 }
 
 function attach() {
+  function directLoginFrame() {
+    return window.parent !== window && window.top === window.parent && !!window.frameElement &&
+      parent.location.origin === location.origin;
+  }
+
+  // A same-origin frame can advance before the document's own handler returns.
+  const interactionRoot: GlobalEventHandlers = directLoginFrame() ? window : document;
+
+  function traceWidget() {
+    if (Date.now() < traceUntil && window.parent !== window) {
+      tracePage(directLoginFrame() ? 'login-widget-recognized' : 'login-widget-parent-mismatch');
+    }
+  }
+
+  type ParentBinding = { form: HTMLFormElement; fingerprint: string; entry: string; expiresAt: number };
+  // Only the current interaction owns the callback. A SPA may reuse its region.
+  type SplitWidget = { region: Element | ShadowRoot; binding: ParentBinding; password?: HTMLInputElement };
+  let splitWidget: SplitWidget | undefined;
+
+  // Bind only an unambiguous same-origin callback. Never inspect its payload.
+  function parentBinding(): ParentBinding | undefined {
+    if (!directLoginFrame()) return;
+    const entry = navigation?.currentEntry?.id;
+    const forms = Array.from(parent.document.forms).filter((form) =>
+      formMethod(form) === 'POST' && form.action.startsWith(location.origin + '/') &&
+      !Array.from(form.elements).some((element) => visibleControl(element)));
+    if (!entry || forms.length !== 1) return;
+    const fingerprint = navigationFingerprint(forms[0].action);
+    if (fingerprint) return { form: forms[0], fingerprint, entry, expiresAt: Date.now() + USERNAME_TTL };
+  }
+
+  const widgetWindow = window as WidgetWindow;
+  let attemptObserver: MutationObserver | undefined;
+  let attemptTimer: number | undefined;
+  function clearWidgetAttempt(reason: 'login-attempt-invalidated' | 'login-attempt-expired' | 'login-attempt-consumed' = 'login-attempt-invalidated') {
+    if (widgetWindow[widgetAttempt]) tracePage(reason);
+    delete widgetWindow[widgetAttempt];
+    splitWidget = undefined;
+    attemptObserver?.disconnect();
+    attemptObserver = undefined;
+    clearTimeout(attemptTimer);
+    attemptTimer = undefined;
+  }
+
+  function widgetFailed() {
+    return reportedAuthenticationFailure() || visibleFailures(document).size > 0 ||
+      authenticationStatus(signedOutStatus) || authenticationStatus(verificationFailureStatus) ||
+      authenticationStatus(/(?:password (?:is |was )?(?:incorrect|invalid|wrong)|wrong password|密码(?:不正确|有误))/iu);
+  }
+
+  // The parent consumes the focused widget's gesture before either document unloads.
+  // A trusted candidate must also match its exact submission, even on a retry in the same widget.
+  function watchWidgetAttempt(attempt: WidgetAttempt, widget: SplitWidget) {
+    clearWidgetAttempt();
+    splitWidget = widget;
+    const { binding } = widget;
+    tracePage('login-attempt-created');
+    widgetWindow[widgetAttempt] = (form, fingerprint) => {
+      const expired = Date.now() - attempt.submittedAt >= HINT_TTL;
+      const valid = !expired && directLoginFrame() && binding.entry === navigation?.currentEntry?.id &&
+        binding.form === form && binding.fingerprint === fingerprint && sameSiteEpoch(attempt.epoch, monitoring) &&
+        !widgetFailed() && attempt.submissionId === submission?.id;
+      clearWidgetAttempt(expired ? 'login-attempt-expired' : valid ? 'login-attempt-consumed' : 'login-attempt-invalidated');
+      if (valid) return attempt;
+    };
+    attemptTimer = window.setTimeout(() => clearWidgetAttempt('login-attempt-expired'), HINT_TTL);
+    if (!attempt.submissionId) {
+      attemptObserver = new MutationObserver(() => {
+        if (widgetFailed()) clearWidgetAttempt();
+      });
+      attemptObserver.observe(document, { childList: true, subtree: true, characterData: true, attributes: true });
+    }
+  }
+
+  let reminded = false;
+  function showWidgetReminder(sourceOrigin: string) {
+    if (reminded || !document.body) return;
+    reminded = true;
+    const host = document.createElement('div');
+    const root = host.attachShadow({ mode: 'closed' });
+    const box = document.createElement('aside');
+    box.setAttribute('aria-label', '密匣');
+    box.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483647;max-width:min(320px,80vw);' +
+      'background:white;color:#202124;padding:16px;border:1px solid #dadce0;border-radius:12px;' +
+      'font:14px/1.6 system-ui;box-shadow:0 6px 24px #0002';
+    const text = document.createElement('div');
+    text.setAttribute('role', 'status');
+    const closeButton = document.createElement('button');
+    closeButton.type = 'button';
+    closeButton.textContent = '关闭';
+    closeButton.style.cssText = 'display:block;margin:10px 0 0 auto;padding:4px 12px;cursor:pointer';
+    closeButton.onclick = () => host.remove();
+    box.append(text, closeButton);
+    root.append(box);
+    document.body.append(host);
+    text.textContent = '密匣未能核实自动填充的来源。要保存这次登录，请在密匣应用中手动添加 ' + new URL(sourceOrigin).host + ' 的账号和密码。';
+    window.addEventListener('pagehide', () => host.remove(), { once: true });
+  }
+
   const authenticationAddress = window.top === window ? navigationAddress(location.href) : undefined;
   const paypalAuthenticationPage = isPayPalAuthenticationPage(authenticationAddress);
   let paypalDashboard: { accountHash?: string; stepUpNeeded: boolean } | undefined;
@@ -331,6 +465,7 @@ function attach() {
   function enableTrace(until: number) {
     if (traceUntil !== until) reportedTraceCodes.clear();
     traceUntil = until;
+    traceWidget();
   }
 
   const regions = new WeakMap<Element | ShadowRoot, LoginTarget>();
@@ -338,6 +473,13 @@ function attach() {
   let userEdited = new WeakSet<HTMLInputElement>();
   let editValues = new WeakMap<HTMLInputElement, string>();
   let filledValues = new WeakMap<HTMLInputElement, string>();
+  let fillObservations = new WeakMap<HTMLInputElement, 'recorded' | 'ineligible'>();
+  type FillStep = 'username' | 'password';
+  type NativeFill = {
+    field: HTMLInputElement; target: LoginTarget; parent: Element | null; section: Element | null; button?: Element;
+    nonce: string; digest: string; expiresAt: number; timer: number;
+  };
+  const nativeFills = new Map<FillStep, NativeFill>();
   const extensionOrigin = chrome.runtime.getURL('').replace(/\/$/u, '');
   let toolbarTarget: LoginTarget | undefined;
   let toolbarField: { id: string; input: HTMLInputElement; field: ManualFillField; url: string; route: number; expiresAt: number } | undefined;
@@ -345,6 +487,7 @@ function attach() {
   let hint: Hint | undefined;
   let submission: Submission | undefined;
   let stagedSubmission: Submission | undefined;
+  const stagingSubmissions = new Set<Submission>();
   let submissionRevision = 0;
   let focusing: { target: LoginTarget; input: HTMLInputElement; epoch: SiteEpoch; prefix: string } | undefined;
   let observer: MutationObserver | undefined;
@@ -366,7 +509,10 @@ function attach() {
   let lastSubmittedAt = 0;
   let routeRevision = 0;
   const usernameFields = new Map<HTMLInputElement, UsernameCandidate>();
-  const pendingFormResets = new Map<HTMLFormElement, Event>();
+  let widgetStep: { region: Element; scope: Element; section: Element | null; user: HTMLInputElement;
+    parent: Element | null; type: string; autocomplete: string;
+    account: string; expiresAt: number; timer: number } | undefined;
+  const pendingFormResets = new Map<HTMLFormElement, { event: Event; userReset: boolean }>();
   let initialFocusChecked = false;
   let initialSuggestionRequested = false;
   let initialAutofocus: HTMLInputElement | null = null;
@@ -382,6 +528,7 @@ function attach() {
   let documentInteracted = false;
   let competingResultAction = false;
   let observedResultSubmissionId: string | undefined;
+  let widgetResultReadyAt = 0;
   let paypalManualInteraction = false;
   let rejectedSubmissionId: string | undefined;
   let challengeNavigation: { form: HTMLFormElement; action: string; nativeGet: boolean;
@@ -391,6 +538,9 @@ function attach() {
   let paypalAccountAwaiting = false;
   let signedOutResultSeen = false;
   let resultCompletionSeen = false;
+  let watchedFrameHost = false;
+  let frameHostCompletion = false;
+  let frameHostCompletionAt = 0;
   let stopResultObservation: (() => void) | undefined;
   let stopSaveOfferObservation: (() => void) | undefined;
   let updateSaveOffer: (() => void) | undefined;
@@ -399,21 +549,30 @@ function attach() {
 
   function savingValue(input: HTMLInputElement) {
     if (paypalCodeInput(input)) return '';
+    if (input.matches(':autofill')) return input.value;
     return editValues.get(input) ?? (input.value ? filledValues.get(input) ?? input.value : '');
   }
 
-  function regionFields(region: Element | ShadowRoot, kind: LoginRegion, mode: ParseMode): CredentialFields | null {
+  function verificationCodeInput(input: HTMLInputElement) {
+    return oneTimeCode(input) || paypalCodeInput(input);
+  }
+
+  function regionFields(region: Element | ShadowRoot, kind: LoginRegion, mode: ParseMode, nativeFill = false): CredentialFields | null {
     if (region instanceof HTMLFormElement && paypalCodeForm(region)) return null;
     const value = mode === 'saving' ? savingValue : undefined;
     const interaction = (field: HTMLInputElement) =>
       userEdited.has(field) ? 'typed' : isAutofilled(field) ? 'filled' : undefined;
     if (kind === 'native') return region instanceof HTMLFormElement ? nativeFields(region, mode, value, interaction, storedUsernames) : null;
     if (kind === 'flutter') return region instanceof Element ? flutterRegionFields(region) : null;
+    // Hidden controls can be queried for interaction before the parser requests their value.
+    if (nativeFill) return unownedFields(region, mode,
+      (field) => verificationCodeInput(field) ? '' : savingValue(field),
+      (field) => verificationCodeInput(field) ? undefined : interaction(field), storedUsernames);
     return unownedFields(region, mode, value, interaction, storedUsernames);
   }
 
-  function locate(region: Element | ShadowRoot, kind: LoginRegion, mode: ParseMode = 'filling'): LoginTarget | null {
-    const inputs = regionFields(region, kind, mode);
+  function locate(region: Element | ShadowRoot, kind: LoginRegion, mode: ParseMode = 'filling', nativeFill = false): LoginTarget | null {
+    const inputs = regionFields(region, kind, mode, nativeFill);
     if (!inputs) return null;
     const targets = mode === 'saving' ? savingRegions : regions;
     const known = targets.get(region);
@@ -428,11 +587,12 @@ function attach() {
     return target;
   }
 
-  function locateInput(input: HTMLInputElement, mode: ParseMode = 'filling') {
+  function locateInput(input: HTMLInputElement, mode: ParseMode | 'native-fill' = 'filling') {
     const flutter = flutterRegion(input);
     if (!input.form && !flutter && input.closest('flutter-view')) return null;
     const region = input.form ?? flutter ?? unownedRegion(input);
-    const target = region && locate(region, input.form ? 'native' : flutter ? 'flutter' : 'unowned', mode);
+    const target = region && locate(region, input.form ? 'native' : flutter ? 'flutter' : 'unowned',
+      mode === 'native-fill' ? 'saving' : mode, mode === 'native-fill');
     return target && [target.account, target.password, target.newPassword, target.confirmation].includes(input) ? target : null;
   }
 
@@ -586,6 +746,7 @@ function attach() {
   function clearSubmission() {
     submission = undefined;
     stagedSubmission = undefined;
+    stagingSubmissions.clear();
     submissionRevision++;
     observer?.disconnect();
     observer = undefined;
@@ -596,7 +757,7 @@ function attach() {
     submission = current;
     observer = new MutationObserver(checkSubmission);
     const options: MutationObserverInit = { subtree: true, childList: true, characterData: true, attributes: true,
-      attributeFilter: ['aria-invalid', 'aria-hidden', 'aria-label', 'aria-disabled', 'disabled', 'hidden',
+      attributeFilter: ['aria-invalid', 'aria-hidden', 'aria-label', 'aria-labelledby', 'aria-disabled', 'disabled', 'hidden',
         'aria-live', 'role', 'class', 'style', 'inert', 'type', 'form', 'id', 'tabindex'] };
     observer.observe(current.root, options);
     if (current.root !== document) observer.observe(document, options);
@@ -610,18 +771,20 @@ function attach() {
   }
 
   function abandonSubmission(current: Submission) {
-    if (submission === current) {
-      const previous = current !== stagedSubmission ? stagedSubmission : undefined;
-      clearSubmission();
+    const staging = stagingSubmissions.delete(current);
+    if (submission === current && staging && current !== stagedSubmission) {
+      submission = undefined;
+      observer?.disconnect();
+      observer = undefined;
       const revision = submissionRevision;
-      if (previous) void current.staged.then((accepted) => {
-        if (!accepted && revision === submissionRevision && !submission) {
-          stagedSubmission = previous;
-          resumeStagedSubmission();
-        }
+      void current.staged.then((accepted) => {
+        if (revision !== submissionRevision) return;
+        if (accepted && stagedSubmission && stagedSubmission.submittedAt <= current.submittedAt) stagedSubmission = undefined;
+        if (!submission) resumeStagedSubmission();
       });
-    } else if (stagedSubmission === current) stagedSubmission = undefined;
-    else return;
+    } else if (submission === current) clearSubmission();
+    else if (stagedSubmission === current) stagedSubmission = undefined;
+    else if (!staging) return;
     void ask({ type: 'site-failed', formId: current.target.id, submissionId: current.id,
       epoch: current.epoch }).catch(() => undefined);
   }
@@ -636,7 +799,7 @@ function attach() {
     const unrelatedActivation = current && trigger instanceof Element && !submissionForm(current).contains(trigger);
     if (destination.sameDocument) {
       if (challengeNavigation?.paypalCodeSubmit) challengeNavigation = undefined;
-      if (sourceElement instanceof HTMLAnchorElement || unrelatedActivation) {
+      if (sourceElement instanceof HTMLAnchorElement || unrelatedActivation || navigationType === 'traverse') {
         if (stagedSubmission && stagedSubmission !== current) abandonSubmission(stagedSubmission);
         if (current) abandonSubmission(current);
         return;
@@ -644,17 +807,10 @@ function attach() {
       if (!sourceElement && ['push', 'replace'].includes(navigationType) && destination.url !== location.href) {
         for (const attempt of new Set([submission, stagedSubmission])) {
           if (!attempt) continue;
-          const form = submissionForm(attempt);
-          const native = form instanceof HTMLFormElement ? nativeSubmissions.get(form) : undefined;
-          // An arbitrary SPA route update later in the candidate lifetime is not form evidence.
-          attempt.pendingSaveOfferRoute = attempt === current && localSaveOffer(attempt) &&
-            ((!!activation && trigger instanceof Node && form.contains(trigger)) ||
-              (native?.attempt === attempt && native.event.eventPhase !== Event.NONE));
           attempt.pendingRoute = destination.url;
           signal.addEventListener('abort', () => {
             if (attempt.pendingRoute !== destination.url) return;
             attempt.pendingRoute = undefined;
-            attempt.pendingSaveOfferRoute = undefined;
           }, { once: true });
         }
       }
@@ -711,6 +867,34 @@ function attach() {
         if (attempted) {
           void ask({ type: 'site-native-action', epoch, formId: current.target.id, submissionId: current.id,
             action: address, observedAt: Date.now() }).catch(() => undefined);
+        } else if (!current && window.top === window && !activation && !submitter && formData &&
+            actual.origin === location.origin && formMethod(nativeForm) === 'POST' &&
+            !Array.from(nativeForm.elements).some((element) => visibleControl(element))) {
+          // A host may submit a separate hidden callback form on behalf of a
+          // focused login widget. Bind the observation to that exact entry.
+          const focused = document.activeElement;
+          const child = focused instanceof HTMLIFrameElement && focused.contentDocument?.defaultView;
+          const childEntry = child && (child as Window & { navigation?: typeof navigation }).navigation?.currentEntry?.id;
+          const fingerprint = navigationFingerprint(actual.href);
+          if (!child || !childEntry || !fingerprint) {
+            tracePage('login-callback-frame-missing');
+            return;
+          }
+          const consume = (child as WidgetWindow)[widgetAttempt];
+          if (!consume) tracePage('login-callback-attempt-missing');
+          const widget = consume?.(nativeForm, fingerprint);
+          if (consume && (!widget || !sameSiteEpoch(widget.epoch, monitoring) ||
+              navigationFingerprint(action) !== fingerprint)) {
+            tracePage('login-callback-mismatch');
+            return;
+          }
+          const observationId = crypto.randomUUID();
+          signal.addEventListener('abort', () => {
+            void ask({ type: 'site-script-navigation-aborted', observationId, fingerprint }).catch(() => undefined);
+          }, { once: true });
+          void ask({ type: 'site-script-navigation', observationId, observedAt: Date.now(), address, fingerprint,
+            parentPost: { childEntry, activationAt: lastActivationAt, widget } }).catch(() => undefined);
+          return;
         } else if (!registerNativeNavigation(nativeForm, epoch, submitter)) return;
         const attempt = submission;
         signal.addEventListener('abort', () => {
@@ -748,22 +932,23 @@ function attach() {
       void ask({ type: 'site-script-navigation-aborted', observationId, fingerprint, submissionId: current?.id,
         paypalCodeInvalidated: challenge?.paypalCodeSubmit }).catch(() => undefined);
     }, { once: true });
-    void ask({ type: 'site-script-navigation', observationId, address, fingerprint, submissionId: current?.id,
+    void ask({ type: 'site-script-navigation', observationId, observedAt: Date.now(), address, fingerprint, submissionId: current?.id,
       challenge: challenge ? true : undefined, nativeQuery: challenge && nativeGet && !declaredChallenge ? true : undefined,
       paypalVerificationReturn: paypalScriptReturn || inlineChallenge ? true : undefined,
       paypalCodeSubmit: challenge?.paypalCodeSubmit }).catch(() => undefined);
   });
 
   function localSaveOffer(current: Submission) {
-    return window.top === window && !current.input && !current.navigationOnly && !current.target.onlyForFallback &&
-      !!current.target.password && !current.target.newPassword && !current.generatedPassword && !readDeclaredAuth(current.target.url);
+    return window.top === window && !current.navigationOnly && !current.target.onlyForFallback &&
+      !!current.target.password && !current.target.newPassword && !current.generatedPassword && !readDeclaredAuth(current.target.url) &&
+      (!current.input || (!paypalAuthenticationPage && location.hostname !== 'accounts.google.com'));
   }
 
   function saveOfferFormExited(current: Submission) {
     const { region } = current.target;
-    if (formExited(region, current.activeField)) return true;
+    if (formExited(region, current.target)) return !hasRelatedPassword(current);
     // A site may reuse the same form element for the next verification step.
-    return !visibleLoginPasswords(current.root).some((field) => relatedPassword(current.target, field)) &&
+    return !hasRelatedPassword(current) &&
       visibleVerificationInputs(current.root).some((field) => !current.previousVerification.has(field) &&
         (field.form === region || region.contains(field)));
   }
@@ -783,15 +968,28 @@ function attach() {
     if (message.inSource) {
       const current = submission;
       if (current?.id !== message.submissionId || !localSaveOffer(current) || Date.now() >= current.expiresAt) return 'waiting';
-      if (current.saveOfferInterrupted) return 'retry';
       if (reportsLoginFailure(current) || (current.previousOfferFailures &&
           reportsNewFailure(current.previousOfferFailures, saveOfferFailures(current.root)))) return 'failed';
-      const linkedRoute = current.saveOfferRouteAt !== undefined &&
-        (current.saveOfferRequested || Date.now() - current.saveOfferRouteAt <= saveOfferExitWindow);
-      if ((!current.saveOfferRequestSucceeded && !linkedRoute) || !saveOfferFormExited(current)) return 'waiting';
+      // A custom submit control can sit outside the form. Its click is only corroborated
+      // after a source request, a newly authenticated page and the original group's exit.
+      if (current.saveOfferInterrupted && (!current.input || current.previouslyAuthenticated ||
+          !current.requestSucceeded || !pageReportsAuthentication())) return 'retry';
+      if ((!current.saveOfferRequestSucceeded && !current.sameDocumentNavigation) || !saveOfferFormExited(current)) return 'waiting';
+      if (current.input && verificationPending(current.previousVerification) &&
+          (!current.customSubmitGesture || !current.saveOfferRequestSucceeded)) return 'waiting';
     }
     if ((message.requireResponseStatus && !(status >= 200 && status < 300)) ||
-        document.readyState === 'loading' || !document.body || visibleLoginPasswords().length) return 'waiting';
+        document.readyState === 'loading' || !document.body) return 'waiting';
+    if (!message.inSource) {
+      const signature = message.signature;
+      const passwords = visibleLoginPasswords();
+      const matching = signature && passwords.some((field) => {
+        const region = field.form ?? unownedRegion(field);
+        return region && matchesSignature(region, signature) && !(signature.changePassword && changeFieldsEmpty(region, signature));
+      });
+      if (matching) return document.readyState === 'complete' && !verificationPending() ? 'failed' : 'waiting';
+      if (passwords.length && !signature?.actionFingerprint && !signature?.passwordField && !signature?.accountField) return 'waiting';
+    }
     return 'ready';
   }
 
@@ -814,7 +1012,7 @@ function attach() {
     };
     const observer = new MutationObserver(check);
     const options: MutationObserverInit = { subtree: true, attributes: true, childList: true, characterData: true,
-      attributeFilter: ['aria-hidden', 'aria-label', 'aria-live', 'role', 'class', 'style', 'hidden',
+      attributeFilter: ['aria-hidden', 'aria-label', 'aria-labelledby', 'aria-live', 'role', 'class', 'style', 'hidden',
         'type', 'disabled', 'inert', 'tabindex', 'autocomplete', 'name', 'id'] };
     observer.observe(document.documentElement, options);
     if (message.inSource && submission?.root instanceof ShadowRoot) observer.observe(submission.root, options);
@@ -831,8 +1029,78 @@ function attach() {
     return initial;
   }
 
+  // The challenge or failure can be rendered in the returning child rather
+  // than the top document. Its absence of inputs is not proof of completion.
+  function widgetResultBlocker(httpStatus?: number): 'failure' | 'verification' | undefined {
+    const url = new URL(location.href);
+    if (navigationHttpStatus(httpStatus) >= 400 || url.searchParams.has('error') ||
+        new URLSearchParams(url.hash.slice(1)).has('error') || reportedAuthenticationFailure() ||
+        authenticationStatus(signedOutStatus) || authenticationStatus(loginFailureStatus) ||
+        authenticationStatus(verificationFailureStatus)) return 'failure';
+    const challenge = /^(?:verify your identity|two[- ](?:step|factor) (?:verification|authentication)|enter (?:a |the )?(?:verification|security) code|验证身份|双重认证|输入验证码)[.!。！]?$/iu;
+    if (verificationPending() || Array.from(document.querySelectorAll(failureStatusSelector))
+        .some((element) => challenge.test(visibleText(element)))) {
+      tracePage('result-waiting-verification');
+      return 'verification';
+    }
+  }
+
+  function parentResult(message: Extract<PageCommand, { type: 'navigation-result' }>): NavigationEvidence {
+    if (competingResultAction) return { state: 'failure' };
+    const blocker = widgetResultBlocker(message.httpStatus);
+    if (blocker) return { state: blocker === 'failure' ? 'failure' : 'continue' };
+
+    const explicit = pageReportsAuthentication();
+    const url = new URL(location.href);
+    // An intermediate authorization redirect is not a rendered landing page.
+    const callback = url.searchParams.has('state') &&
+      (url.searchParams.has('code') || url.searchParams.has('authorization_code'));
+    const infer = !!message.verifiedWidgetReturn && !callback && window.top === window;
+    const result = navigationResult(false, message.signature, explicit || infer, message.httpStatus);
+    if (result.state === 'failure') {
+      if (visibleLoginPasswords().length) tracePage('result-waiting-login-form');
+      return result;
+    }
+
+    const wait = (code: LoginPageTraceCode): NavigationEvidence => {
+      tracePage(code);
+      return { state: 'continue' };
+    };
+    if (document.readyState !== 'complete') return wait('result-waiting-document');
+    if (visibleLoginPasswords().length || (message.verifiedWidgetReturn && visibleLoginUsernames().length)) {
+      return wait('result-waiting-login-form');
+    }
+    if (!explicit) {
+      if (!infer) return wait('result-awaiting-auth-evidence');
+      // A successful callback can arrive before an SPA renders a challenge or
+      // an error. Give that document time to render without opening its menu.
+      const body = document.body;
+      if (Date.now() < widgetResultReadyAt || !body || !visibleControl(body) ||
+          body.matches('[aria-busy="true"]') ||
+          Array.from(body.querySelectorAll('main[aria-busy="true"], [role="main"][aria-busy="true"]')).some(visibleControl)) {
+        return wait('result-waiting-document');
+      }
+      const text = body.innerText.trim();
+      if (!text || /^(?:loading(?: (?:your )?account)?|please wait|正在加载|加载中|请稍候)[.…。!！\s]*$/iu.test(text)) {
+        return wait('result-waiting-document');
+      }
+      if (loginFailureStatus.test(text) || signedOutStatus.test(text)) return { state: 'failure' };
+    }
+    return result;
+  }
+
   function resultEvidence(message: Extract<PageCommand, { type: 'navigation-result' }>): NavigationEvidence {
     if (message.submissionId && message.submissionId === rejectedSubmissionId) return { state: 'failure' };
+    if (message.verifySubmittedSource) {
+      const current = submission;
+      if (!current || current.id !== message.submissionId || current.input || !localSaveOffer(current)) return { state: 'continue' };
+      const offer = saveOfferEvidence({ type: 'save-offer-evidence', submissionId: current.id, inSource: true });
+      if (offer === 'failed') return { state: 'failure' };
+      if (offer !== 'ready' || current.previouslyAuthenticated || !pageReportsAuthentication() ||
+          (!current.requestSucceeded && !current.sameDocumentNavigation) ||
+          verificationPending() || !formExited(current.target.region, current.target)) return { state: 'continue' };
+      return navigationResult(true, message.signature, undefined, message.httpStatus);
+    }
     if (message.providerAuthenticated) {
       if (competingResultAction) return { state: 'failure', interruption: saveOfferCancelled ? 'cancelled' : 'interaction' };
       const query = new URL(location.href).searchParams;
@@ -841,12 +1109,16 @@ function attach() {
         !!body && visibleControl(body) && !!body.innerText.trim();
       return navigationResult(false, message.signature, ready, message.httpStatus);
     }
+    if (message.parentPost) return parentResult(message);
     if (!message.requireAuthentication) {
       const current = submission;
-      if (current && current.id === message.submissionId && reportsLoginFailure(current)) return { state: 'failure' };
-      const localSuccess = !!current?.succeeded && current.id === message.submissionId && !discardFailed();
+      const source = current && current.id === (message.submissionId ?? message.resultSubmissionId) ? current : undefined;
+      const failed = source ? reportsLoginFailure(source) : authenticationStatus(signedOutStatus) ||
+        authenticationStatus(loginFailureStatus) || reportedAuthenticationFailure();
+      if (failed) return { state: 'failure' };
+      const localSuccess = !!source?.succeeded && !discardFailed();
       return navigationResult(localSuccess, message.signature, undefined, message.httpStatus,
-        current?.id === message.submissionId ? current?.previousVerification : undefined);
+        source?.previousVerification);
     }
     const paypalPending = message.paypalAccountResult === 'pending' && paypalAuthenticationPage;
     if (message.paypalAccountResult !== undefined) paypalAccountAwaiting = paypalPending;
@@ -893,8 +1165,9 @@ function attach() {
     }
     if (message.paypalDeveloperResult === false && paypalAuthenticationPage) checkPayPalVerification();
     if (document.readyState === 'complete' && signedOut && !authenticated && !completed) signedOutResultSeen = true;
-    if (signedOut || loginForm) resultCompletionSeen = false;
-    else if (completed || (signedOutResultSeen && authenticated)) {
+    const freshCompletion = message.frameSubmittedAt === undefined || frameHostCompletionAt >= Math.floor(message.frameSubmittedAt);
+    if (signedOut || loginForm || (completed && !freshCompletion)) resultCompletionSeen = false;
+    else if (completed && freshCompletion || (signedOutResultSeen && authenticated)) {
       resultCompletionSeen = true;
       signedOutResultSeen = false;
     } else if (!authenticated) resultCompletionSeen = false;
@@ -910,6 +1183,9 @@ function attach() {
   function observeResult(message: Extract<PageCommand, { type: 'navigation-result' }>) {
     stopResultObservation?.();
     const { resultSubmissionId } = message;
+    if (message.verifiedWidgetReturn && observedResultSubmissionId !== resultSubmissionId) {
+      widgetResultReadyAt = Date.now() + 600;
+    }
     observedResultSubmissionId = resultSubmissionId;
     const result = resultEvidence(message);
     const until = message.observeUntil;
@@ -942,8 +1218,17 @@ function attach() {
         .catch(() => undefined);
     };
     const resultObserver = new MutationObserver(checkResult);
-    const expiryTimer = setTimeout(() => stopResultObservation?.(), until - Date.now());
+    const settleTimer = message.verifiedWidgetReturn && widgetResultReadyAt
+      ? setTimeout(() => {
+        widgetResultReadyAt = 0;
+        checkResult();
+      }, Math.max(0, widgetResultReadyAt - Date.now())) : undefined;
+    const expiryTimer = setTimeout(() => {
+      if (message.parentPost && state === 'continue') tracePage('result-observation-expired');
+      stopResultObservation?.();
+    }, until - Date.now());
     stopResultObservation = () => {
+      clearTimeout(settleTimer);
       resultObserver.disconnect();
       document.removeEventListener('readystatechange', checkResult);
       clearTimeout(expiryTimer);
@@ -951,7 +1236,7 @@ function attach() {
     };
     document.addEventListener('readystatechange', checkResult);
     resultObserver.observe(document, { childList: true, subtree: true, attributes: true, characterData: true,
-      attributeFilter: ['aria-label', 'aria-hidden', 'aria-disabled', 'hidden', 'inert', 'class', 'style',
+      attributeFilter: ['aria-label', 'aria-labelledby', 'aria-hidden', 'aria-disabled', 'aria-busy', 'hidden', 'inert', 'class', 'style',
         'role', 'type', 'disabled', 'readonly', 'autocomplete', 'name', 'id', 'placeholder', 'href'] });
     return result;
   }
@@ -996,10 +1281,8 @@ function attach() {
 
   function recordVerificationNavigation(form: HTMLFormElement, submitter?: Element | null, native = false, paypalCodeSubmit?: true) {
     const action = formAction(form, submitter);
-    const method = (submitter instanceof HTMLButtonElement || submitter instanceof HTMLInputElement) &&
-      submitter.hasAttribute('formmethod') ? submitter.formMethod : form.method;
     challengeNavigation = action && navigationAddress(action)
-      ? { form, action, nativeGet: native && method === 'get', submitted: native, paypalCodeSubmit,
+      ? { form, action, nativeGet: native && formMethod(form, submitter) === 'GET', submitted: native, paypalCodeSubmit,
         previousFailures: (native || paypalCodeSubmit) && paypalAuthenticationPage ? visibleFailures(document, verificationFailureStatus) : undefined,
         until: performance.now() + 10_000 } : undefined;
   }
@@ -1024,6 +1307,10 @@ function attach() {
   }
 
   function interruptResult(keepManual = false, reason: ResultInterruption = 'interaction') {
+    if (widgetWindow[widgetAttempt]) {
+      clearWidgetAttempt();
+      if (submission) abandonSubmission(submission);
+    }
     challengeNavigation = undefined;
     if (reason !== 'cancelled' && competingResultAction && (keepManual || !paypalManualInteraction)) return;
     competingResultAction = true;
@@ -1043,29 +1330,81 @@ function attach() {
     const subject = event.composedPath()[0];
     if (!(subject instanceof Element)) return;
     const current = submission;
-    if (current && localSaveOffer(current) && !event.composedPath().includes(current.target.region) &&
-        !saveOfferFormExited(current)) {
+    const control = subject.closest(actionButtonSelector);
+    const form = control && controlForm(control);
+    const inGroup = !!current && (event.composedPath().includes(current.target.region) || form === current.target.region);
+    if (current && localSaveOffer(current) && !inGroup && !saveOfferFormExited(current)) {
       current.saveOfferInterrupted = true;
       updateSaveOffer?.();
     }
-    const control = subject.closest('button, input:is([type="button"], [type="submit"], [type="image"]), [role="button"]');
     const paypalPage = window.top === window && (paypalAuthenticationPage || isPayPalAccountDashboard(navigationAddress(location.href)));
     const action = control ?? subject.closest('a[href], [role="link"]');
-    const form = control && controlForm(control);
-    const actionLabel = action ? verificationLabel(action) : '';
+    const boundedAction = current?.input && inGroup && localSaveOffer(current) && current.target.region instanceof Element &&
+      current.target.region !== document.body && !subject.contains(current.activeField) ? action ?? subject : null;
+    const labelledAction = action ?? boundedAction;
+    const actionLabel = labelledAction ? verificationLabel(labelledAction) : '';
     const explicitCancellation = /^(?:cancel (?:log[ -]?in|sign[ -]?in|authentication|verification)|log\s*out|sign\s*out|back to (?:log|sign)[ -]?in|取消(?:登录|认证|验证)|退出(?:登录|账号)|返回登录(?:页)?)[.!。！]?$/iu.test(actionLabel);
-    const dialogSelector = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover]';
-    const dialog = action?.closest(dialogSelector) ?? null;
+    const dialog = action?.closest(loginDialogSelector) ?? null;
     const cancellationForm = action && controlForm(action);
     const cancelInLoginForm = !!cancellationForm && /^(?:cancel|exit|取消|退出)[.!。！]?$/iu.test(actionLabel) &&
-      ((!!current && submissionForm(current) === cancellationForm && current.activeField.closest(dialogSelector) === dialog &&
+      ((!!current && submissionForm(current) === cancellationForm && current.activeField.closest(loginDialogSelector) === dialog &&
         visibleControl(current.activeField)) ||
-       visibleVerificationInputs().some((input) => input.form === cancellationForm && input.closest(dialogSelector) === dialog));
-    if (explicitCancellation || cancelInLoginForm) {
+       visibleVerificationInputs().some((input) => input.form === cancellationForm && input.closest(loginDialogSelector) === dialog));
+    const dismissesLoginDialog = !!dialog && current?.activeField.closest(loginDialogSelector) === dialog && !!action &&
+      (/^(?:close|cancel|dismiss|关闭|取消|×|✕)$/iu.test(actionLabel || action.getAttribute('title') || '') ||
+        action.getAttribute('formmethod')?.toLowerCase() === 'dialog');
+    const childLogin = current?.target.kind === 'unowned' && window.top !== window && window.parent === window.top;
+    const submittedWidget = current?.target.kind === 'unowned' && !current.input && inGroup;
+    const widgetAction = (submittedWidget || widgetStep?.region.contains(subject) || splitWidget?.region.contains(subject) ||
+      [...nativeFills.values()].some((seen) => seen.target.region.contains(subject))) && action;
+    const cancelsGroup = ((boundedAction || childLogin && action) &&
+      /^(?:cancel|exit|close|dismiss|取消|退出|关闭)[.!。！]?$/iu.test(actionLabel)) ||
+      (widgetAction && widgetActionLabels(widgetAction).some((text) =>
+        /^(?:cancel|exit|close|dismiss|back|previous|取消|退出|关闭|返回|上一步)[.!。！]?$/iu.test(text)));
+    if (explicitCancellation || cancelInLoginForm || dismissesLoginDialog || cancelsGroup ||
+        (widgetWindow[widgetAttempt] && action && /^(?:cancel|back|取消|返回)$/iu.test(actionLabel))) {
+      clearNativeFill();
+      clearWidgetStep();
+      if (current && (childLogin || submittedWidget || current.verificationReported)) abandonSubmission(current);
       saveOfferCancelled = true;
       updateSaveOffer?.();
       interruptResult(false, 'cancelled');
       return;
+    }
+    // A repeated submit can refer to the same field for this gesture only.
+    const retry = widgetWindow[widgetAttempt] ? splitWidget : undefined;
+    if (widgetWindow[widgetAttempt]) {
+      // The code input and its unowned Verify button continue this attempt.
+      // A different sign-in method must not inherit the password gesture.
+      const codes = visibleVerificationInputs();
+      if (codes.length && (codes.some((field) => field === subject || subject.closest('label')?.control === field) ||
+          (control && visibleControl(control) &&
+            /^(?:continue|next|verify(?: (?:code|identity))?|submit(?: code)?|confirm(?: (?:code|identity))?|继续|下一步|验证|验证身份|确认|提交验证码|确认验证码)$/iu.test(actionLabel)))) return;
+      tracePage('login-attempt-existing');
+      interruptResult();
+    }
+    if (monitoring && !form && registerWidgetLogin(event, subject, control, monitoring, retry)) return;
+    if (childLogin && current.input && inGroup && current.target.password && !current.target.newPassword &&
+        !current.target.onlyForFallback && !current.disappeared && current.target.navigationEntry &&
+        !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+        ((event instanceof KeyboardEvent && subject === current.target.password) ||
+         (event instanceof MouseEvent && control && !form && visibleControl(control) &&
+           !control.matches(':disabled, [aria-disabled="true"], [aria-pressed], [aria-expanded]') &&
+           (submitControl(control) || /^(?:log\s*in|sign\s*in|continue|登\s*[录錄入])$/iu.test(actionLabel)))) &&
+        visible(current.target.password) && unchanged(current.target) && window.frameElement) {
+      registerSubmit(current.target, current.epoch, undefined, undefined, false, current.target.navigationEntry);
+    }
+    if (current?.input && localSaveOffer(current) && !current.saveOfferInterrupted && !current.disappeared && inGroup) {
+      const enter = event instanceof KeyboardEvent && event.key === 'Enter' && !event.isComposing &&
+        !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+        [current.target.account, current.target.password].some((field) => field === subject);
+      const link = subject.closest('a[href], [role="link"]');
+      const editsField = subject.closest('input:not([type="submit"], [type="image"], [type="button"]), label, select, textarea, [contenteditable]:not([contenteditable="false"])');
+      const togglesControl = subject.closest('summary, [aria-pressed], [aria-expanded], [aria-haspopup], [aria-checked], [popovertarget], [type="reset"]');
+      if (enter) current.customSubmitGesture = true;
+      if (event instanceof MouseEvent) current.customSubmitGesture = !!boundedAction && visibleControl(boundedAction) &&
+        !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !editsField && !togglesControl &&
+        (!link || (link instanceof HTMLAnchorElement && link.protocol === 'javascript:'));
     }
     if (paypalPage && /^(?:cancel|exit|log\s*out|sign\s*out|back to (?:log|sign)[ -]?in)\b|^(?:取消|退出|返回登录)/iu.test(actionLabel)) {
       interruptResult();
@@ -1127,9 +1466,7 @@ function attach() {
   function updateSubmissionRoute(current: Submission, url: string, history = false) {
     if (history || current.pendingRoute === url) {
       current.sameDocumentNavigation = true;
-      if (current.pendingRoute === url && current.pendingSaveOfferRoute) current.saveOfferRouteAt = Date.now();
       current.pendingRoute = undefined;
-      current.pendingSaveOfferRoute = undefined;
     }
   }
 
@@ -1137,26 +1474,30 @@ function attach() {
     const current = submission;
     if (!current) return false;
     const wasDisappeared = current.disappeared;
-    current.disappeared = formExited(current.target.region, current.activeField);
-    const restored = current.target.kind === 'native'
-      ? (wasDisappeared || current.disappeared || current.succeeded) &&
-        visibleLoginPasswords(current.root).some((password) => relatedPassword(current.target, password))
-      : wasDisappeared && !current.disappeared;
+    current.disappeared = formExited(current.target.region, current.target);
+    const restored = (wasDisappeared && !current.disappeared) ||
+      ((wasDisappeared || current.disappeared || current.succeeded) && hasRelatedPassword(current));
     if (current.changeCleared) return false;
     if (!restored) return false;
     abandonSubmission(current);
     return true;
   }
 
-  function relatedPassword(target: LoginTarget, password: HTMLInputElement) {
-    if (password === target.password || password === target.newPassword || password.form && password.form === target.region) return true;
-    if (target.region instanceof HTMLFormElement && password.form) {
-      const action = target.region.getAttribute('action');
-      return matchesSignature(password.form, { actionFingerprint: action ? navigationFingerprint(target.region.action) : undefined,
-        accountField: fieldName(target.account),
-        passwordField: fieldName(target.password ?? target.newPassword) });
-    }
-    return false;
+  function hasRelatedPassword(current: Submission) {
+    const { target } = current;
+    const form = target.region instanceof HTMLFormElement ? target.region : undefined;
+    const signature = { actionFingerprint: form?.hasAttribute('action') ? navigationFingerprint(form.action) : undefined,
+      accountField: fieldName(target.account), passwordField: fieldName(target.password ?? target.newPassword) };
+    return visibleLoginPasswords(current.root).some((password) => {
+      if (passwordInputs(target).includes(password)) return true;
+      if (current.previousPasswords.has(password)) return false;
+      const region = password.form ?? unownedRegion(password);
+      if (region === target.region) {
+        const replacementName = fieldName(password);
+        return !signature.passwordField || !replacementName || replacementName === signature.passwordField;
+      }
+      return !!region && matchesSignature(region, signature);
+    });
   }
 
   async function pending(manual = false, current?: Submission) {
@@ -1182,16 +1523,32 @@ function attach() {
   function checkSubmission() {
     const current = submission;
     if (!current) return;
-    if (reportsLoginFailure(current)) {
+    if (reportsLoginFailure(current) || (widgetWindow[widgetAttempt] && widgetFailed())) {
+      if (widgetWindow[widgetAttempt]) clearWidgetAttempt();
       rejectedSubmissionId = current.id;
       abandonSubmission(current);
       return;
     }
+    if (discardFailed()) return;
+    // Only a new challenge replacing this password group after a successful
+    // request can extend its lifetime. DOM churn must not keep a draft alive.
+    if (current.disappeared && current.requestSucceeded && !current.verificationReported &&
+        !current.succeeded && !current.navigationOnly && !current.target.onlyForFallback &&
+        verificationPending(current.previousVerification)) {
+      current.verificationReported = true;
+      void current.staged.then(async (staged) => {
+        if (!staged || submission !== current || Date.now() >= current.expiresAt) return;
+        const deadline = await ask<number | null>({ type: 'site-verification-progress',
+          epoch: current.epoch, submissionId: current.id });
+        if (deadline && submission === current) current.expiresAt = Math.max(current.expiresAt, deadline);
+      }).catch(() => undefined);
+    }
     if (localSaveOffer(current)) {
+      if (current.input && current.autofill && !current.customSubmitGesture) return;
       const evidence = saveOfferEvidence({ type: 'save-offer-evidence', submissionId: current.id, inSource: true });
       if (evidence === 'failed') return abandonSubmission(current);
       if (evidence === 'retry' || current.saveOfferRequested) return;
-      if (evidence === 'ready') {
+      if (evidence === 'ready' && (!current.input || (current.customSubmitGesture && verificationPending(current.previousVerification)))) {
         current.saveOfferRequested = true;
         void current.staged.then((staged) => {
           if (staged && submission === current) return ask({ type: 'site-pending', epoch: current.epoch,
@@ -1199,7 +1556,7 @@ function attach() {
         }).catch(() => { current.saveOfferRequested = false; });
         return;
       }
-      if (!authenticationStatus(successfulAuthentication) && !authenticationStatus(signedInStatus) &&
+      if (!current.input && !current.autofill && !authenticationStatus(successfulAuthentication) && !authenticationStatus(signedInStatus) &&
           (current.previouslyAuthenticated || !authenticationVisible())) return;
     }
     if (current.navigationOnly || current.target.onlyForFallback ||
@@ -1210,12 +1567,15 @@ function attach() {
       abandonSubmission(current);
       return;
     }
-    if (discardFailed() || document.visibilityState !== 'visible') return;
+    if (document.visibilityState !== 'visible') return;
     if (current.succeeded) {
       if (!current.confirmationRequested) void pending(false, current).catch(() => undefined);
       return;
     }
     if (outcome.state === 'continue' || verificationPending(current.previousVerification)) return;
+    // Closing the challenge alone is not evidence that it succeeded.
+    if (current.verificationReported && (!pageReportsAuthentication() ||
+        authenticationStatus(verificationFailureStatus) || saveOfferCancelled)) return;
     const changeCompleted = current.changeCleared;
     if (!current.disappeared && !changeCompleted) return;
     if (!current.requestSucceeded && !current.sameDocumentNavigation && !current.autofill && !changeCompleted) return;
@@ -1223,9 +1583,15 @@ function attach() {
     void pending(false, current).catch(() => undefined);
   }
 
-  function checkMonitoring() {
+  function checkMonitoring(retry = 0) {
     const request = ++monitorRequest;
-    void ask<{ epoch: SiteEpoch | null; revision: number; traceUntil?: number } | null>({ type: 'site-status' }).then((status) => {
+    function retryStartup() {
+      if (request !== monitorRequest || monitoring || retry >= 3) return;
+      setTimeout(() => {
+        if (request === monitorRequest && !monitoring) checkMonitoring(retry + 1);
+      }, 250 * 2 ** retry);
+    }
+    void ask<{ epoch: SiteEpoch | null; revision: number; traceUntil?: number; reason?: string } | null>({ type: 'site-status' }).then((status) => {
       if (!status || request !== monitorRequest || status.revision < monitorRevision) return;
       if (status.traceUntil !== undefined) enableTrace(status.traceUntil);
       setMonitoring(status.epoch, status.revision);
@@ -1233,8 +1599,10 @@ function attach() {
         if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', checkInitialFocus, { once: true });
         else checkInitialFocus();
         if (document.documentElement) checkPending();
+      } else if (status.reason === 'page-monitor-document-unavailable' || status.reason === 'page-monitor-ancestor-unavailable') {
+        retryStartup();
       }
-    }).catch(() => undefined);
+    }).catch(retryStartup);
   }
 
   function checkInitialFocus() {
@@ -1365,6 +1733,7 @@ function attach() {
       close(false);
       clearSubmission();
       usernameFields.clear();
+      clearWidgetStep();
       pendingFormResets.clear();
       initialFocusChecked = false;
       initialSuggestionRequested = false;
@@ -1377,6 +1746,8 @@ function attach() {
       userEdited = new WeakSet();
       editValues = new WeakMap();
       filledValues = new WeakMap();
+      fillObservations = new WeakMap();
+      clearNativeFill();
       gestureForm = undefined;
       recentFormData = undefined;
       toolbarTarget = undefined;
@@ -1386,10 +1757,17 @@ function attach() {
       monitoring = epoch;
     }
     if (monitoring && !fieldObserver) {
+      watchedFrameHost = false;
+      frameHostCompletionAt = 0;
+      observeFrameHostCompletion();
       stopWatchingFlutter = watchFlutterSemantics();
       fieldObserver = new MutationObserver(recheckFields);
       fieldListeners = new AbortController();
       observeRoot(document);
+      // Chrome may already have filled the widget while site authorization was pending.
+      for (const field of document.querySelectorAll<HTMLInputElement>('input:autofill')) {
+        if (!field.form && (field.type === 'password' || hasAutocomplete(field, 'username'))) observeNativeFill(field);
+      }
     }
   }
 
@@ -1406,7 +1784,7 @@ function attach() {
 
   function observeRoot(root: Node) {
     if (observedRoots.has(root) || !fieldObserver) return;
-    fieldObserver.observe(root, { childList: true, subtree: true, attributes: true, characterData: true,
+    fieldObserver.observe(root, { childList: true, subtree: true, attributes: true, attributeOldValue: true, characterData: true,
       attributeFilter: ['type', 'form', 'autocomplete', 'name', 'id', 'role', 'placeholder', 'disabled', 'readonly', 'hidden',
         'inert', 'aria-hidden', 'aria-disabled', 'aria-label', 'class', 'style', 'value'] });
     observedRoots.add(root);
@@ -1425,7 +1803,22 @@ function attach() {
     }
   }
 
+  function observeFrameHostCompletion() {
+    if (!watchedFrameHost) {
+      if (!window.frames.length) return;
+      watchedFrameHost = true;
+      // A success banner already on screen predates any login in this frame tree.
+      frameHostCompletion = authenticationStatus(successfulAuthentication);
+      return;
+    }
+    const completed = authenticationStatus(successfulAuthentication);
+    if (completed && !frameHostCompletion) frameHostCompletionAt = Date.now();
+    frameHostCompletion = completed;
+  }
+
   function recheckFields(records?: MutationRecord[]) {
+    if (records) observeFrameHostCompletion();
+    records?.forEach(observePasswordTypeChange);
     revokeInvalidUsernames();
     if (tracked && (!visible(tracked.input) || (tracked.target && !unchanged(tracked.target)))) tracked = undefined;
     if (hint?.target && !unchanged(hint.target)) close();
@@ -1443,7 +1836,7 @@ function attach() {
   function track(input: HTMLInputElement, source?: InputChange) {
     if (paypalCodeInput(input)) return;
     if (!visible(input) || hasAutocomplete(input, 'one-time-code') || (input.type !== 'password' && oneTimeCode(input))) return;
-    const target = locateInput(input, 'saving');
+    const target = locateInput(input, source === 'autofill' && !input.form ? 'native-fill' : 'saving');
     if (!target && input.type !== 'password' && !possibleUsername(input) &&
         !hasAutocomplete(input, 'current-password') && !hasAutocomplete(input, 'new-password')) return;
     const empty = input.value === '';
@@ -1468,6 +1861,291 @@ function attach() {
     return !!target && !!(target.password || target.newPassword) && registerSubmit(target, epoch, link);
   }
 
+  function widgetActionLabels(button: Element) {
+    const root = button.getRootNode();
+    const ids = button.getAttribute('aria-labelledby')?.trim().split(/\s+/u) ?? [];
+    const referenced = root instanceof Document || root instanceof ShadowRoot
+      ? ids.map((id) => root.getElementById(id)?.textContent).join(' ') : '';
+    return [button instanceof HTMLInputElement ? button.value : visibleText(button),
+      button.getAttribute('aria-label'), referenced, button.getAttribute('title'),
+      button.querySelector('img')?.getAttribute('alt'), button.querySelector('svg')?.getAttribute('aria-label')]
+      .map((text) => text?.trim() || '').filter(Boolean);
+  }
+
+  function unownedLoginAction(button: Element) {
+    if (controlForm(button) || !visibleControl(button) ||
+        button.matches('[aria-pressed], [aria-expanded], [aria-haspopup], [aria-checked], [popovertarget], [type="reset"]')) return;
+    const labels = widgetActionLabels(button);
+    if (!labels.length && submitControl(button)) labels.push(button.id);
+    const login = /^(?:log[\s_-]*in|sign[\s_-]*in|continue(?: with password)?|weiter|继续使用密码|使用密码继续|登\s*[录錄入]|继续|繼續)$/iu;
+    const forward = /^(?:next|下一步|[→➔➜›❯»])$/iu;
+    // An arrow must not override a conflicting accessible name or tooltip.
+    if (!labels.length || !labels.every((text) => login.test(text) || forward.test(text))) return;
+    return labels.some((text) => login.test(text)) ? 'login' : 'forward';
+  }
+
+  function sameLoginWidget(region: Element | ShadowRoot, trigger: Element, field: HTMLInputElement, account?: HTMLInputElement | null) {
+    if (trigger.parentNode === field.parentNode) return true;
+    if (trigger.closest(loginSections) !== field.closest(loginSections)) return false;
+    let widget = field.parentElement;
+    while (widget && account && !widget.contains(account)) widget = widget.parentElement;
+    if (!widget) return false;
+    if ((region === document.body || region instanceof ShadowRoot) && (widget === region || !widget.contains(trigger))) return false;
+    return widget.contains(trigger) || !Array.from(widget.querySelectorAll(actionButtonSelector)).some(unownedLoginAction);
+  }
+
+  function unmatchedLogin(code: LoginPageTraceCode) {
+    tracePage(code);
+    return false;
+  }
+
+  function clearNativeFill(step?: FillStep) {
+    for (const [key, seen] of nativeFills) {
+      if (step && step !== key) continue;
+      clearTimeout(seen.timer);
+      nativeFills.delete(key);
+    }
+  }
+
+  function clearPressedFills() {
+    for (const [step, seen] of nativeFills) {
+      if (seen.button) clearNativeFill(step);
+    }
+  }
+
+  // A page can reformat a field between pointerdown and click, clearing :autofill
+  // even when its contents don't change. Keep a one-use comparison, never a password copy.
+  function fillDigest(nonce: string, field: HTMLInputElement, target: LoginTarget) {
+    return textFingerprint(JSON.stringify([nonce, field.type, field.autocomplete, field.value, target.account?.value]));
+  }
+
+  function observeNativeFill(field: HTMLInputElement, button?: Element) {
+    if (!monitoring || field.form || !field.matches(':autofill') || verificationCodeInput(field)) return;
+    if (!fillObservations.has(field)) fillObservations.set(field, 'ineligible');
+    if (document.visibilityState !== 'visible' || !visible(field) ||
+        !field.value || field.value.length > 16_384) return;
+    const target = locateInput(field, 'native-fill');
+    if (target?.kind !== 'unowned' || target.newPassword || target.onlyForFallback || (target.account?.value.length ?? 0) > 4096 ||
+        (target.password !== field && !(target.account === field && hasAutocomplete(field, 'username')))) return;
+    const step = target.password === field ? 'password' : 'username';
+    // Keep only one widget. A new account must not inherit the previous account's password.
+    const other = nativeFills.get(step === 'password' ? 'username' : 'password');
+    if (other && (other.target.region !== target.region || other.target.account !== target.account ||
+        verificationCodeInput(other.field) || other.field.value.length > 16_384 ||
+        other.digest !== fillDigest(other.nonce, other.field, other.target))) clearNativeFill();
+    else clearNativeFill(step);
+    const nonce = crypto.randomUUID();
+    const lifetime = button ? 2000 : 30_000;
+    fillObservations.set(field, 'recorded');
+    nativeFills.set(step, { field, target, parent: field.parentElement, section: field.closest(loginSections), button,
+      nonce, digest: fillDigest(nonce, field, target),
+      expiresAt: performance.now() + lifetime, timer: window.setTimeout(() => clearNativeFill(step), lifetime) });
+  }
+
+  function sameFillContext(seen: NativeFill, step: FillStep) {
+    const previous = seen.target;
+    const current = locateInput(seen.field, 'native-fill');
+    if (!current || current.kind !== 'unowned' || current.region !== previous.region ||
+        current.url !== previous.url || current.navigationEntry !== previous.navigationEntry ||
+        current.routeRevision !== previous.routeRevision || current.newPassword || current.confirmation ||
+        current.onlyForFallback) return false;
+    // Parsing omits an unmarked field when the widget hides it between the two steps.
+    // The remaining control must still be the original node, in its original role.
+    if (step === 'username') {
+      // Chrome can report the username before the password has a value. Only
+      // pair it with the password subsequently observed for this same account.
+      const password = previous.password ?? nativeFills.get('password')?.field ?? null;
+      return current.account === seen.field && (current.password === password ||
+        (!current.password && password?.isConnected && !visibleControl(password) &&
+          unownedRegion(password) === previous.region));
+    }
+    if (current.password !== seen.field) return false;
+    if (current.account === previous.account) return true;
+    const user = previous.account;
+    return !current.account && user?.isConnected && widgetStep?.user === user &&
+      widgetStep.region === current.region && widgetStep.expiresAt > Date.now() &&
+      widgetStep.parent === user.parentElement && widgetStep.scope.contains(user) &&
+      widgetStep.section === user.closest(loginSections) && widgetStep.type === user.type &&
+      widgetStep.autocomplete === user.autocomplete && standaloneUsernameInput(user) &&
+      widgetStep.account === user.value.trim() && !visibleControl(user) && unownedRegion(user) === current.region;
+  }
+
+  function matchesNativeFill(field: HTMLInputElement, trigger: Element) {
+    const step = field.type === 'password' ? 'password' : 'username';
+    const seen = nativeFills.get(step);
+    clearNativeFill(step);
+    if (field.matches(':autofill')) return true;
+    if (!seen || seen.field !== field || performance.now() >= seen.expiresAt) {
+      const observation = fillObservations.get(field);
+      if (observation === 'ineligible') return unmatchedLogin(`login-${step}-fill-ineligible`);
+      return unmatchedLogin(observation ? `login-${step}-fill-invalidated` : `login-${step}-fill-unobserved`);
+    }
+    if ((seen.target.account && verificationCodeInput(seen.target.account)) ||
+        seen.parent !== field.parentElement || seen.section !== field.closest(loginSections) ||
+        (seen.button && seen.button !== trigger) ||
+        field.value.length > 16_384 || (seen.target.account?.value.length ?? 0) > 4096 || savingValue(field) !== field.value ||
+        !sameFillContext(seen, step) || fillDigest(seen.nonce, field, seen.target) !== seen.digest) {
+      return unmatchedLogin(`login-${step}-fill-mismatch`);
+    }
+    tracePage(field.type === 'password' ? 'login-password-fill-confirmed' : 'login-username-fill-confirmed');
+    return true;
+  }
+
+  function clearWidgetStep() {
+    clearWidgetAttempt();
+    if (widgetStep) clearTimeout(widgetStep.timer);
+    widgetStep = undefined;
+  }
+
+  // Capture only an explicit username advance. Keep this fallback local to the current widget.
+  function advanceWidget(region: Element, trigger: Element, fields: HTMLInputElement[]) {
+    const users = fields.filter((field) => hasAutocomplete(field, 'username') && standaloneUsernameInput(field) && visible(field));
+    clearWidgetStep();
+    if (users.length > 1) return unmatchedLogin('login-username-ambiguous');
+    if (!users.length) {
+      const accountField = fields.some((field) => hasAutocomplete(field, 'username') || possibleUsername(field));
+      return unmatchedLogin(accountField ? 'login-username-unavailable' : 'login-password-unavailable');
+    }
+    const user = users[0];
+    if (verificationCodeInput(user)) return unmatchedLogin('login-username-unavailable');
+    if (!sameLoginWidget(region, trigger, user)) return unmatchedLogin('login-group-unmatched');
+    const account = user.value.trim();
+    if (!account) return unmatchedLogin('login-username-empty');
+    if (!validPreviousUsername(account)) return unmatchedLogin('login-username-invalid');
+    const edited = userEdited.has(user) && editValues.get(user) === user.value;
+    const binding = parentBinding();
+    if (binding) {
+      splitWidget = { region, binding };
+      tracePage(edited ? 'login-username-edit-verified' : 'login-username-edit-missing');
+    }
+    if (!edited && !matchesNativeFill(user, trigger)) {
+      if (binding) attemptTimer = window.setTimeout(clearWidgetStep, USERNAME_TTL);
+      return unmatchedLogin('login-username-source-unverified');
+    }
+    let scope = user.parentElement;
+    while (scope && !scope.contains(trigger)) scope = scope.parentElement;
+    if (!scope) {
+      clearWidgetStep();
+      return unmatchedLogin('login-group-unmatched');
+    }
+    widgetStep = { region, scope, section: user.closest(loginSections), user, account,
+      parent: user.parentElement, type: user.type, autocomplete: user.autocomplete,
+      expiresAt: Date.now() + USERNAME_TTL, timer: window.setTimeout(clearWidgetStep, USERNAME_TTL) };
+    tracePage('login-username-advanced');
+    return true;
+  }
+
+  // Resolve a split login or a browser fill without an editable draft at the trusted gesture,
+  // before the page's handler can remove the fields or submit through a parent document.
+  function registerWidgetLogin(event: MouseEvent | KeyboardEvent, subject: Element, control: Element | null,
+    epoch: SiteEpoch, retry?: SplitWidget) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+    const enter = event instanceof KeyboardEvent;
+    const trigger = enter ? subject : control;
+    if (!trigger) return false;
+    traceWidget();
+    const enterUsername = enter && directLoginFrame() && subject instanceof HTMLInputElement && hasAutocomplete(subject, 'username');
+    if (enter && (!(subject instanceof HTMLInputElement) || subject.form ||
+        (subject.type !== 'password' && !enterUsername))) return false;
+    const action = enter ? 'enter' : unownedLoginAction(trigger);
+    if (!action) {
+      if (Date.now() < traceUntil && trigger.closest('form, [role="group"], [role="form"], dialog, [role="dialog"]')
+          ?.querySelector('input[type="password"], input[autocomplete~="username"]')) tracePage('login-control-unmatched');
+      return false;
+    }
+    const region = unownedRegion(trigger);
+    if (!region) return unmatchedLogin('login-group-unmatched');
+    const fields = unownedControls(region);
+    const passwords = fields.filter((field) => field.type === 'password' && visible(field));
+    const bounded = region instanceof Element && region !== document.body;
+    if (action === 'forward' && (!bounded || Array.from(region.querySelectorAll(actionButtonSelector))
+        .some((other) => other !== trigger && unownedLoginAction(other) && unownedRegion(other) === region))) {
+      return unmatchedLogin('login-action-ambiguous');
+    }
+    if (!passwords.length && bounded && (!enter || enterUsername)) {
+      if (!enterUsername) return advanceWidget(region, trigger, fields);
+      // Enter targets the account input. Its immediate wrapper can exclude the
+      // password row. Bind to the same unique action as a pointer submission.
+      const buttons = Array.from(region.querySelectorAll(actionButtonSelector)).filter((button) =>
+        unownedRegion(button) === region && unownedLoginAction(button));
+      if (buttons.length !== 1) {
+        clearWidgetStep();
+        return unmatchedLogin(buttons.length ? 'login-action-ambiguous' : 'login-control-unmatched');
+      }
+      return advanceWidget(region, buttons[0], fields);
+    }
+    if (passwords.length !== 1) return unmatchedLogin('login-password-unavailable');
+    const password = passwords[0];
+    if (verificationCodeInput(password)) return unmatchedLogin('login-password-unavailable');
+    if (enter && subject !== password) return unmatchedLogin('login-password-target-mismatch');
+    if (!password.value) return unmatchedLogin('login-password-empty');
+    const binding = splitWidget?.region === region ? splitWidget.binding :
+      retry?.region === region && retry.password === password ? retry.binding : undefined;
+    if (binding && (binding.expiresAt <= Date.now() || binding.entry !== navigation?.currentEntry?.id)) {
+      clearWidgetStep();
+      return unmatchedLogin('login-widget-context-changed');
+    }
+    if (binding && (!hasAutocomplete(password, 'current-password') || !sameLoginWidget(region, trigger, password))) {
+      return unmatchedLogin('login-fields-rejected');
+    }
+    const section = password.closest(loginSections);
+    const step = widgetStep?.region === region && widgetStep.section === section &&
+      widgetStep.scope.contains(password) && widgetStep.expiresAt > Date.now() ? widgetStep : undefined;
+    const typed = !!binding && userEdited.has(password) && editValues.get(password) === password.value;
+    if (binding) {
+      if (!step) tracePage('login-username-step-missing');
+      tracePage(typed ? 'login-password-edit-verified' :
+        userEdited.has(password) ? 'login-password-edit-changed' : 'login-password-edit-missing');
+    }
+    const verifiedPassword = typed || matchesNativeFill(password, trigger);
+    const unverified = (code: LoginPageTraceCode) => {
+      tracePage(code);
+      if (!binding) return false;
+      if (submission) return unmatchedLogin('login-attempt-existing');
+      if (document.visibilityState !== 'visible') return unmatchedLogin('login-attempt-hidden');
+      clearWidgetStep();
+      clearNativeFill();
+      watchWidgetAttempt({ epoch, submittedAt: Date.now() }, { region, binding, password });
+      tracePage('login-reminder-pending');
+      return true;
+    };
+    if (!verifiedPassword) return unverified('login-password-source-unverified');
+    if (binding && (!step || step.user.value.trim() !== step.account ||
+        (step.user.isConnected && (step.user.parentElement !== step.parent || !step.scope.contains(step.user) ||
+          step.user.type !== step.type || step.user.autocomplete !== step.autocomplete)))) {
+      return unverified('login-username-source-unverified');
+    }
+    const target = locateInput(password, 'native-fill');
+    if (target?.kind !== 'unowned' || target.region !== region || target.password !== password ||
+        target.newPassword || target.onlyForFallback) return unmatchedLogin('login-fields-rejected');
+    if (!enter && !sameLoginWidget(region, trigger, password, target.account)) return unmatchedLogin('login-group-unmatched');
+    if (binding && target.account && target.account !== step?.user) return unverified('login-username-source-unverified');
+    // Parsing can retain an autofilled username even after its card has been hidden.
+    if (target.account && target.account.closest(loginSections) !== section) return unmatchedLogin('login-group-unmatched');
+    if (widgetStep && !step && !(target.account?.value && visibleControl(target.account))) {
+      return unmatchedLogin('login-group-unmatched');
+    }
+    if (action === 'forward' && (!hasAutocomplete(password, 'current-password') || !step)) {
+      return unmatchedLogin('login-action-ambiguous');
+    }
+    clearWidgetStep();
+    clearNativeFill();
+    tracePage('login-widget-submitting');
+    const childEntry = window.top !== window && window.parent === window.top && window.frameElement
+      ? target.navigationEntry : undefined;
+    return registerSubmit(target, epoch, undefined, undefined, false, childEntry, step?.account, binding);
+  }
+
+  function registerAutofilledLogin(event: MouseEvent, subject: Element, epoch: SiteEpoch) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const button = subject.closest('button[type="button"], input[type="button"], [role="button"]');
+    const form = button && controlForm(button);
+    if (!button || !form || !visibleControl(button) || button.matches(':disabled, [aria-disabled="true"], [aria-pressed], [aria-expanded]') ||
+        !/^(?:log\s*in|sign\s*in|continue(?: with password)?|weiter|继续使用密码|使用密码继续|登\s*[录錄入])$/iu.test(verificationLabel(button))) return;
+    const target = locate(form, 'native', 'saving');
+    if (target?.password && !target.newPassword && visible(target.password) && isAutofilled(target.password)) registerSubmit(target, epoch);
+  }
+
   document.addEventListener('focusin', (event) => {
     cancelAutomaticFillOnFrameFocus(event);
     if (!monitoring || !event.isTrusted || event.target === hint?.host) return;
@@ -1484,18 +2162,42 @@ function attach() {
     if (input !== initialAutofocus) initialAutofocus = null;
     if (input?.autofocus && !documentInteracted) checkInitialFocus();
   }, true);
-  document.addEventListener('input', (event) => {
+  // Observe before document capture handlers can reformat the value or stop propagation.
+  // A page update between capture phases must not turn a Chrome fill into a typed edit.
+  const nativeInputEvents = new WeakSet<Event>();
+  window.addEventListener('input', (event) => {
     if (!monitoring || !event.isTrusted) return;
     const input = eventInput(event);
+    if (!input || input.form || !input.matches(':autofill') || paypalCodeInput(input)) return;
+    nativeInputEvents.add(event);
+    observeNativeFill(input);
+  }, true);
+  interactionRoot.addEventListener('input', (event) => {
+    if (!monitoring) return;
+    const input = eventInput(event);
     if (!input) return;
+    invalidateWidgetEdit(input);
+    if (!event.isTrusted) return;
     if (paypalCodeInput(input)) {
       if (input.form === challengeNavigation?.form) challengeNavigation = undefined;
       if (input.form === sentPayPalCodeNavigation?.form) invalidatePayPalCodeNavigation();
       return;
     }
     if (filling) close();
-    const autofilled = input.matches(':autofill');
+    const autofilled = nativeInputEvents.has(event) || input.matches(':autofill');
+    if (autofilled && !input.form && oneTimeCode(input)) return;
     if (!autofilled && activeInput(document) !== input) return;
+    if (!autofilled) {
+      if (hasAutocomplete(input, 'username')) clearNativeFill();
+      else invalidateEditedFill(event);
+    }
+    if (widgetStep && hasAutocomplete(input, 'username') && input.value.trim() !== widgetStep.account) clearWidgetStep();
+    const current = submission;
+    if (current && localSaveOffer(current) && !current.target.region.contains(input) && input.form !== current.target.region &&
+        !oneTimeCode(input) && !(input.type === 'password' || possibleUsername(input))) {
+      current.saveOfferInterrupted = true;
+      updateSaveOffer?.();
+    }
     if (!autofilled) {
       userEdited.add(input);
       editValues.set(input, input.value);
@@ -1516,10 +2218,30 @@ function attach() {
       if (hint?.anchor === input || focusing?.input === input) close();
     } else void suggest(input, 'edit').catch(() => undefined);
   }, true);
+  window.addEventListener('change', (event) => {
+    if (!monitoring || !event.isTrusted) return;
+    const input = eventInput(event);
+    if (input && !nativeFills.get(input.type === 'password' ? 'password' : 'username')?.button) observeNativeFill(input);
+  }, true);
+  function invalidateWidgetEdit(input: HTMLInputElement) {
+    if (widgetWindow[widgetAttempt] && !verificationCodeInput(input) &&
+        (input.type === 'password' || hasAutocomplete(input, 'username') || possibleUsername(input))) interruptResult();
+  }
+  function invalidateEditedFill(event: Event) {
+    const input = eventInput(event);
+    if (!input) return;
+    invalidateWidgetEdit(input);
+    for (const [step, seen] of nativeFills) {
+      if (seen.field === input || seen.target.account === input) clearNativeFill(step);
+    }
+    if (widgetStep?.user === input) clearWidgetStep();
+  }
+  document.addEventListener('secret-box-range-edited', invalidateEditedFill, true);
   document.addEventListener('secret-box-script-value', (event) => {
     if (!monitoring) return;
     const input = eventInput(event);
     if (!input || paypalCodeInput(input)) return;
+    invalidateEditedFill(event);
     const current = submission;
     const hadEnteredValue = !!(editValues.get(input) || filledValues.get(input));
     if (!input.value) {
@@ -1527,7 +2249,7 @@ function attach() {
       editValues.delete(input);
       filledValues.delete(input);
     }
-    for (const attempt of new Set([stagedSubmission, submission])) {
+    for (const attempt of new Set([...stagingSubmissions, stagedSubmission, submission])) {
       if (!attempt) continue;
       const fields = passwordInputs(attempt.target);
       const unownedChange = attempt.target.kind === 'unowned' && passwordChange(attempt.target) &&
@@ -1538,7 +2260,7 @@ function attach() {
         attempt.changeCleared = true;
       } else if (!attempt.input && passwordChange(attempt.target) && fields.includes(input)) {
         attempt.changeCleared = fields.every((field) => !field?.value);
-      } else if (!input.value && input === (attempt.target.newPassword ?? attempt.target.password)) {
+      } else if (attempt.input && !input.value && input === (attempt.target.newPassword ?? attempt.target.password)) {
         abandonSubmission(attempt);
       }
     }
@@ -1559,7 +2281,10 @@ function attach() {
   function formReset(event: Event) {
     const form = event.target;
     if (!monitoring || !event.isTrusted || !(form instanceof HTMLFormElement)) return;
-    pendingFormResets.set(form, event);
+    const reset = activationTrigger instanceof Element && activationTrigger.closest('button, input');
+    const userReset = (reset instanceof HTMLButtonElement || reset instanceof HTMLInputElement) &&
+      reset.form === form && reset.type === 'reset';
+    pendingFormResets.set(form, { event, userReset });
     queueMicrotask(() => {
       if (event.eventPhase === Event.NONE) flushFormResets();
       else setTimeout(flushFormResets, 0);
@@ -1567,7 +2292,7 @@ function attach() {
   }
 
   function flushFormResets() {
-    for (const [form, event] of pendingFormResets) {
+    for (const [form, { event, userReset }] of pendingFormResets) {
       if (event.eventPhase !== Event.NONE) continue;
       pendingFormResets.delete(form);
       if (!monitoring || event.defaultPrevented) continue;
@@ -1579,12 +2304,12 @@ function attach() {
         filledValues.delete(field);
       }
       if (tracked?.input.form === form) track(tracked.input, 'clear');
-      for (const attempt of new Set([stagedSubmission, submission])) {
+      for (const attempt of new Set([...stagingSubmissions, stagedSubmission, submission])) {
         if (!attempt || submissionForm(attempt) !== form) continue;
         if (!attempt.input && passwordChange(attempt.target)) {
           attempt.changeCleared = passwordInputs(attempt.target).every((field) => !field?.value);
           if (submission === attempt) checkSubmission();
-        } else if ((attempt.target.newPassword ?? attempt.target.password)?.value === '') {
+        } else if ((attempt.input || userReset) && (attempt.target.newPassword ?? attempt.target.password)?.value === '') {
           abandonSubmission(attempt);
         }
       }
@@ -1607,20 +2332,33 @@ function attach() {
 
   document.addEventListener('pointerdown', (event) => {
     if (event.isTrusted) {
+      clearPressedFills();
       documentInteracted = true;
       lastActivationAt = Date.now();
     }
     if (!monitoring || !event.isTrusted || event.button !== 0) return;
     const subject = event.composedPath()[0];
+    const button = subject instanceof Element && subject.closest(actionButtonSelector);
+    if (button && !event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && unownedLoginAction(button)) {
+      const region = unownedRegion(button);
+      if (region) {
+        const fields = unownedControls(region).filter(visible);
+        const passwords = fields.filter((field) => field.type === 'password');
+        const candidates = passwords.length ? passwords : fields.filter((field) => hasAutocomplete(field, 'username'));
+        if (candidates.length === 1 && sameLoginWidget(region, button, candidates[0])) observeNativeFill(candidates[0], button);
+      }
+    }
     const view = subject instanceof Element && subject.closest('flutter-view');
     flutterPress = view ? { view, before: activeInput(document), at: performance.now() } : undefined;
   }, true);
-  document.addEventListener('click', (event) => {
+  document.addEventListener('pointercancel', clearPressedFills, true);
+  interactionRoot.addEventListener('click', (event) => {
     if (event.isTrusted) {
       documentInteracted = true;
       if (event.button === 0) {
         markActivation(event);
         recordResultInteraction(event);
+        clearPressedFills();
       }
     }
     const epoch = monitoring;
@@ -1631,11 +2369,13 @@ function attach() {
       if (filling) close();
       const subject = event.composedPath()[0];
       const control = subject instanceof Element ? submitControl(subject.closest('button, input')) : null;
+      if (subject instanceof Element) recordUsernameAdvance(subject.closest('button, input[type="button"], [role="button"]'));
       if (control?.form && !control.matches(':disabled')) {
         gestureForm = control.form;
       } else {
         gestureForm = undefined;
         if (subject instanceof Element && registerScriptLogin(subject.closest('a[href]'), epoch)) return;
+        if (subject instanceof Element) registerAutofilledLogin(event, subject, epoch);
         registerFlutterSubmit(event, epoch);
       }
       if (event.target === hint?.host) return;
@@ -1664,7 +2404,7 @@ function attach() {
       if (hint === current && !ownsFocus(current)) close();
     }, 0);
   }, true);
-  document.addEventListener('keydown', (event) => {
+  interactionRoot.addEventListener('keydown', (event) => {
     if (!event.isTrusted) return;
     documentInteracted = true;
     lastActivationAt = Date.now();
@@ -1677,6 +2417,7 @@ function attach() {
     const input = eventInput(event);
     if (input && paypalCodeInput(input)) return;
     if (epoch && enter) {
+      if (input && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) recordUsernameAdvance(input, true);
       if (input?.form) {
         const target = locateInput(input);
         if (target) {
@@ -1694,7 +2435,13 @@ function attach() {
     }
     if (event.key === 'Escape') {
       clickRevision++;
+      if (widgetWindow[widgetAttempt]) interruptResult(false, 'cancelled');
       if (hint || focusing) close();
+      else if (submission && localSaveOffer(submission) && submission.activeField.closest(loginDialogSelector)?.contains(input)) {
+        saveOfferCancelled = true;
+        updateSaveOffer?.();
+        interruptResult(false, 'cancelled');
+      }
     }
     if (input && !event.isComposing && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       if (hint && hint.anchor === input && hint.hasSuggestions && hint.target &&
@@ -1800,9 +2547,15 @@ function attach() {
   function refreshInputCandidate(target: LoginTarget | null, input: HTMLInputElement) {
     if (!monitoring) return;
     const current = submission;
-    if (current && input === (current.target.newPassword ?? current.target.password) && !savingValue(input)) {
-      abandonSubmission(current);
-      return;
+    if (!savingValue(input)) {
+      let cleared = false;
+      for (const attempt of new Set([...stagingSubmissions, stagedSubmission, current])) {
+        if (attempt && input === (attempt.target.newPassword ?? attempt.target.password)) {
+          abandonSubmission(attempt);
+          cleared = true;
+        }
+      }
+      if (cleared) return;
     }
     if (target && registerSubmit(target, monitoring, undefined, input)) return;
     if (current && !current.succeeded && (current.target.region === target?.region ||
@@ -1822,9 +2575,25 @@ function attach() {
       ['email', 'tel', 'text', 'hidden'].includes(input.type) && !input.matches(':disabled');
   }
 
-  function recordUsername(input: HTMLInputElement, action?: string) {
+  function recordUsernameAdvance(control: Element | null, enter = false) {
+    if (!usernameFields.size || !control || !visibleControl(control) || control.matches(':disabled, [aria-disabled="true"]') ||
+        (!enter && !/^(?:continue|next|sign\s*in|log\s*in|继续|下一步|登录)$/iu.test(verificationLabel(control)))) return;
+    const candidates = [...usernameFields].filter(([input, candidate]) => candidate.marked && visible(input) &&
+      (enter ? control === input : (input.form ?? unownedRegion(input))?.contains(control)));
+    if (candidates.length === 1) {
+      const [input] = candidates[0];
+      const action = input.form && formAction(input.form, control, true);
+      recordUsername(input, action ? navigationAddress(action) : undefined, 'frame');
+    }
+  }
+
+  function recordUsername(input: HTMLInputElement, action?: string, continuation?: 'frame' | 'parent' | 'top') {
+    if (!input.form && directLoginFrame() && hasAutocomplete(input, 'username') &&
+        !visibleLoginPasswords().length && parentBinding()) return;
     const account = savingValue(input).trim();
-    if (!validPreviousUsername(account) || !standaloneUsernameInput(input)) {
+    const previous = usernameFields.get(input);
+    if (!validPreviousUsername(account) || !standaloneUsernameInput(input) ||
+        ((action || continuation) && userEdited.has(input) && (!previous || previous.expiresAt < Date.now()))) {
       forgetUsername(input);
       return;
     }
@@ -1836,7 +2605,7 @@ function attach() {
     if (usernameFields.size >= 32 && oldest) forgetUsername(oldest);
     usernameFields.set(input, { account, marked, expiresAt: observedAt + USERNAME_TTL });
     if (monitoring) void ask({ type: 'site-username', account, action, edited: userEdited.has(input),
-      fieldId: nodeId(input), marked, observedAt, epoch: monitoring }).catch(() => undefined);
+      fieldId: nodeId(input), marked, observedAt, continuation, epoch: monitoring }).catch(() => undefined);
   }
 
   function usernameFor(region: Element | ShadowRoot) {
@@ -1848,8 +2617,12 @@ function attach() {
   }
 
   function registerSubmit(target: LoginTarget, epoch: SiteEpoch, submitter?: HTMLElement | null,
-    input?: HTMLInputElement, navigationOnly = false) {
+    input?: HTMLInputElement, navigationOnly = false, childEntry?: string, advancedAccount?: string, binding?: ParentBinding) {
+    // Do not turn edits in a split widget into a second, less constrained submission.
+    if (target.kind === 'unowned' && splitWidget?.region === target.region) return false;
+    if (binding && (input || !childEntry || !advancedAccount || binding.entry !== childEntry)) return false;
     if (document.visibilityState !== 'visible') {
+      if (binding) tracePage('login-attempt-hidden');
       if (!input) tracePage('login-fields-rejected');
       return false;
     }
@@ -1861,7 +2634,14 @@ function attach() {
     if (!target.password && !target.newPassword) {
       const account = target.account && savingValue(target.account).trim();
       if (input || !account) return false;
-      if (target.account) recordUsername(target.account, actions[0]);
+      if (target.account) {
+        const destination = (submitter?.getAttribute('formtarget') ?? form?.target)?.toLowerCase();
+        const activated = activation instanceof KeyboardEvent ? activationTrigger === target.account :
+          activationTrigger instanceof Element && submitter?.contains(activationTrigger);
+        const continuation = form && activated
+          ? destination === '_top' ? 'top' : destination === '_parent' ? 'parent' : 'frame' : undefined;
+        recordUsername(target.account, continuation && !declaredAction ? undefined : actions[0], continuation);
+      }
       return true;
     }
     const flow = usernameFor(target.region);
@@ -1871,10 +2651,10 @@ function attach() {
       ? Array.from(new Set(['login_email', 'email'].map((name) => form.elements.namedItem(name)))).filter(paypalEmailField)
       : [];
     const paypalValue = paypalEmail.length === 1 && paypalAccountFingerprint(paypalEmail[0].value) ? paypalEmail[0].value : '';
-    const accountValue = paypalValue || (target.account ? savingValue(target.account) : '');
+    const accountValue = binding ? advancedAccount ?? '' : paypalValue || (target.account ? savingValue(target.account) : '');
     const account = paypalLogin && !paypalAccountFingerprint(accountValue) ? '' : accountValue.trim();
     const passwordField = (target.newPassword ?? target.password)!;
-    const credentials = { account: account || flow?.account || '',
+    const credentials = { account: account || advancedAccount || flow?.account || '',
       password: savingValue(passwordField) };
     const currentPassword = target.newPassword && target.password ? savingValue(target.password) : undefined;
     const submittedAccount = account ? accountValue : credentials.account;
@@ -1896,12 +2676,15 @@ function attach() {
       generated.route === routeRevision && (!target.confirmation || target.confirmation.value === generated.password)
       ? generated.id : undefined;
     const staged = ask<boolean>({ type: fromInput ? 'site-input' : 'site-submit', formId: target.id, id, submittedAt, credentials,
+      previousInputId: !input && submission?.input && submission.target.id === target.id ? submission.id : undefined,
       actions, currentPassword, newPasswordOnly: !!target.newPassword && !target.password, epoch, navigationOnly, usernameStep, generatedId,
-      scriptSubmit: submitter instanceof HTMLAnchorElement,
+      scriptSubmit: submitter instanceof HTMLAnchorElement, childEntry, widgetSubmission: !!binding,
       onlyForFallback: target.onlyForFallback || credentials.password.length <= 1,
       signature: {
         action: declaredAction ? actions[0] : undefined,
         actionFingerprint: declaredAction ? navigationFingerprint(declaredAction) : undefined,
+        formMethod: form && formMethod(form, submitter),
+        implicitMethod: form && !form.hasAttribute('method') && !submitter?.hasAttribute('formmethod'),
         accountField: fieldName(target.account), passwordField: fieldName(target.password), newPasswordField: fieldName(target.newPassword),
         formId: nodeId(target.region), accountId: nodeId(target.account), passwordId: nodeId(target.password),
         accountHash: submittedAccount && submittedAccount.length <= 4096 ? textFingerprint(submittedAccount) : undefined,
@@ -1919,27 +2702,38 @@ function attach() {
       paypalVerificationSeen = false;
       challengeNavigation = undefined;
     }
-    const current: Submission = { target, epoch, id, staged, root, input: fromInput, navigationOnly, expiresAt, generatedPassword: !!generatedId,
-      previouslyAuthenticated: !fromInput && !navigationOnly && window.top === window && authenticationVisible(),
+    const current: Submission = { target, epoch, id, staged, root, input: fromInput, navigationOnly, submittedAt, expiresAt, generatedPassword: !!generatedId,
+      previouslyAuthenticated: !navigationOnly && window.top === window && pageReportsAuthentication(),
       activeField: input ?? passwordField, autofill: !!input && isAutofilled(input),
       previousFailures: visibleFailures(root), previousPayPalCompletion,
-      previousOfferFailures: !fromInput && !navigationOnly && window.top === window ? saveOfferFailures(root) : undefined,
+      previousOfferFailures: !navigationOnly && window.top === window ? saveOfferFailures(root) : undefined,
       previousVerification: new Set(visibleVerificationInputs()),
+      previousPasswords: new Set(visibleLoginPasswords(root)),
       succeeded: false, disappeared: false };
     const revision = submissionRevision;
+    stagingSubmissions.add(current);
     watchSubmission(current);
+    if (binding) watchWidgetAttempt({ epoch, submittedAt: Math.floor(submittedAt), submissionId: id },
+      { region: target.region, binding, password: passwordField });
     void staged.then((accepted) => {
-      if (revision !== submissionRevision) return;
+      if (!stagingSubmissions.delete(current) || revision !== submissionRevision) return;
       if (accepted) {
         for (const field of credentialControls(target.region)) forgetUsername(field);
-        stagedSubmission = current;
+        if (!stagedSubmission || stagedSubmission.submittedAt <= submittedAt) stagedSubmission = current;
         if (submission === current) checkSubmission();
       } else if (submission === current) resumeStagedSubmission();
     });
-    setTimeout(() => {
+    function expireSubmission() {
+      if (submission !== current && stagedSubmission !== current) return;
+      const remaining = current.expiresAt - Date.now();
+      if (remaining > 0) {
+        setTimeout(expireSubmission, remaining);
+        return;
+      }
       if (stagedSubmission === current) stagedSubmission = undefined;
       if (submission === current) clearSubmission();
-    }, Math.max(0, expiresAt - Date.now()));
+    }
+    setTimeout(expireSubmission, Math.max(0, expiresAt - Date.now()));
     return true;
   }
 
@@ -1982,6 +2776,9 @@ function attach() {
   window.addEventListener('resize', () => { if (hint) position(hint); }, true);
   function routeChanged() {
     routeRevision++;
+    if (splitWidget) tracePage('login-widget-context-changed');
+    clearNativeFill();
+    clearWidgetStep();
     if (hint || focusing) close();
     tracked = undefined;
     toolbarTarget = undefined;
@@ -1996,6 +2793,8 @@ function attach() {
   window.addEventListener('popstate', routeChanged);
   navigation?.addEventListener('currententrychange', routeChanged);
   window.addEventListener('pagehide', () => {
+    clearNativeFill();
+    ++monitorRequest;
     flushFormResets();
     revokeInvalidUsernames();
     stopResultObservation?.();
@@ -2011,6 +2810,7 @@ function attach() {
     close();
     clearSubmission();
     usernameFields.clear();
+    clearWidgetStep();
     clickRevision++;
     flutterPress = undefined;
     toolbarTarget = undefined;
@@ -2026,6 +2826,7 @@ function attach() {
   });
   document.addEventListener('visibilitychange', (event) => {
     if (!event.isTrusted) return;
+    if (document.visibilityState !== 'visible') clearNativeFill();
     if (document.visibilityState === 'visible') {
       if (!monitoring) checkMonitoring();
       else {
@@ -2311,10 +3112,23 @@ function attach() {
         if (submission?.id === message.submissionId || stagedSubmission?.id === message.submissionId) usernameFields.clear();
         respond(null);
         break;
-      case 'reloaded-login-form':
-        respond(document.readyState === 'complete' ? innerWidth > 0 && innerHeight > 0 &&
-          visibleCredentialRegions().some((region) => matchesSignature(region, message.signature, true)) : null);
+      case 'reloaded-login-form': {
+        if (document.readyState !== 'complete') respond(null);
+        else if (!innerWidth || !innerHeight) respond(false);
+        else {
+          const blocker = message.verifiedWidgetReturn && widgetResultBlocker();
+          if (blocker) {
+            // true vetoes the save, null keeps the matching child under review.
+            respond(blocker === 'failure' ? true : null);
+            break;
+          }
+          const loginVisible = visibleCredentialRegions().some((region) => matchesSignature(region, message.signature, true)) ||
+            (!!message.verifiedWidgetReturn && (visibleLoginPasswords().length > 0 || visibleLoginUsernames().length > 0));
+          if (loginVisible && message.verifiedWidgetReturn) tracePage('result-waiting-login-form');
+          respond(loginVisible);
+        }
         break;
+      }
       case 'hint-hold':
         if (hint?.id === message.hintId) hint.heldUntil = Date.now() + 120_000;
         respond(hint?.id === message.hintId);
@@ -2338,6 +3152,21 @@ function attach() {
         checkPending(message.manual);
         respond(true);
         break;
+      case 'widget-manual-reminder': {
+        if (window.top !== window || location.origin !== message.epoch.origin ||
+            Date.now() >= message.expiresAt || competingResultAction || widgetFailed() ||
+            (monitorRevision >= 0 && !sameSiteEpoch(message.epoch, monitoring))) {
+          respond('failure');
+          break;
+        }
+        const { state } = navigationResult(false, undefined, pageReportsAuthentication());
+        if (state === 'success' && !monitoring) respond('continue');
+        else {
+          if (state === 'success') showWidgetReminder(message.sourceOrigin);
+          respond(state);
+        }
+        break;
+      }
       case 'navigation-result':
         respond(message.observeUntil ? observeResult(message) : resultEvidence(message));
         break;
@@ -2352,6 +3181,13 @@ function attach() {
         break;
       case 'site-monitor':
         checkMonitoring();
+        respond(true);
+        break;
+      case 'site-clear-autofill':
+        if (monitoring?.bindingId === message.bindingId) {
+          clearNativeFill();
+          clearWidgetStep();
+        }
         respond(true);
         break;
       case 'site-route': {

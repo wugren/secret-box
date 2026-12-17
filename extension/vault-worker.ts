@@ -12,6 +12,7 @@ import type {
 } from './protocol';
 import { accountSuggestionText, accountUseKey, HINT_TTL, INPUT_TTL, MINIMUM_GENERATED_PASSWORD_LENGTH,
   sameBinding, sameSiteEpoch, siteEpoch, validLoginCredentials } from './protocol';
+import { updateTarget } from './update-target';
 import { ZoneAccess, ZoneAuthorizationError } from './zone';
 
 type PreparedWrite = { record: ItemContainer; conditions: WriteConditions };
@@ -64,6 +65,7 @@ let lockTimer: ReturnType<typeof setTimeout> | undefined;
 let revision = 0;
 const hints = new Map<string, Hint>();
 const pendingByTab = new Map<number, Pending>();
+const staging = new Set<Extract<VaultCommand, { type: 'submission-stage' }>>();
 const generatedDrafts = new Map<string, GeneratedDraft>();
 const permits = new Map<number, (allowed: boolean) => void>();
 let permitCounter = 0;
@@ -73,7 +75,7 @@ type AccountMetadata = {
   pointer: Awaited<ReturnType<VaultStorage['readPointer']>>;
   items: Awaited<ReturnType<VaultStorage['listPasswordMetadata']>>;
 };
-let accountMetadata: { expiresAt: number; ready: boolean; value: Promise<AccountMetadata> } | undefined;
+let accountMetadata: { expiresAt: number; value: Promise<AccountMetadata> } | undefined;
 
 function reset(connectionInvalid = false) {
   const revokedExpiry = expiresAt;
@@ -84,6 +86,7 @@ function reset(connectionInvalid = false) {
   access = binding ? new ZoneAccess(binding.appOrigin) : undefined;
   expiresAt = 0;
   hints.clear();
+  staging.clear();
   generatedDrafts.clear();
   accountMetadata = undefined;
   for (const id of pendingByTab.keys()) clearTab(id);
@@ -250,18 +253,7 @@ async function matches(current: VaultSession, pending: Pending) {
       previousPasswordMatches: secret.password === previousPassword });
   }
   const ordered = await prioritizeAccounts(entries, pending.epoch);
-  const exact = ordered.filter(({ sourceOrigin }) => !sourceOrigin);
-  const best = bestPerUsername(ordered);
-  const prior = account ? undefined : best.find(({ previousPasswordMatches }) => previousPasswordMatches);
-  if (prior?.sourceOrigin) return prior.passwordMatches ? { weakMatch: prior, choices: [] } : { choices: [prior] };
-  const sameAccount = exact.filter((entry) => entry.account === account);
-  const directMatches = prior && !prior.sourceOrigin ? [prior] : sameAccount;
-  const candidates = directMatches.length || account || pending.usernameEdited ? directMatches : exact;
-  const comparable = directMatches[0] ?? (candidates.length === 1 ? candidates[0] : undefined);
-  const matchedId = comparable?.passwordMatches ? comparable.id : undefined;
-  const weak = best.filter(({ sourceOrigin }) => sourceOrigin);
-  const weakUsername = weak.find((entry) => entry.account === account && entry.passwordMatches);
-  return { matchedId, weakMatch: weakUsername, choices: matchedId ? [] : candidates };
+  return updateTarget(ordered, bestPerUsername(ordered), account, !!pending.usernameEdited, !!pending.currentPassword);
 }
 
 async function needsUnlockForSave(storage: VaultStorage, pending: Pending) {
@@ -286,16 +278,16 @@ async function needsUnlockForSave(storage: VaultStorage, pending: Pending) {
 }
 
 async function classify(pending: Pending): Promise<{ action: 'new' | 'update' | 'unlock' | 'unavailable' | 'none';
-  updates: HintAccount[]; matchedId?: string; weakMatch?: HintAccount }> {
+  updates: HintAccount[]; matchedId?: string; weakMatch?: HintAccount; preferredUpdateId?: string }> {
   if (!session || session.isLocked || Date.now() >= expiresAt) {
     const needsUnlock = await needsUnlockForSave(await authorizedStorage(), pending);
     return { action: needsUnlock ? 'unlock' : 'new', updates: [] };
   }
   const current = await unlockedSession();
-  const { matchedId, choices, weakMatch } = await matches(current, pending);
+  const { matchedId, choices, weakMatch, preferredUpdateId } = await matches(current, pending);
   await verifyCurrentSession(current);
   if (!matchedId && current.loadIssues.length) return { action: 'unavailable', updates: [] };
-  return { action: matchedId ? 'none' : choices.length ? 'update' : 'new', updates: choices, matchedId, weakMatch };
+  return { action: matchedId ? 'none' : choices.length ? 'update' : 'new', updates: choices, matchedId, weakMatch, preferredUpdateId };
 }
 
 function accountChoice({ id, name, account, tag, sourceOrigin }: HintAccount): AccountChoice {
@@ -310,7 +302,6 @@ function siteAccountMetadata() {
   if (accountMetadata && accountMetadata.expiresAt > Date.now()) return accountMetadata.value;
   const lookup = {
     expiresAt: Infinity,
-    ready: false,
     value: authorizedStorage().then(async (storage) => ({
       pointer: await storage.readPointer(),
       items: await storage.listPasswordMetadata(),
@@ -319,7 +310,6 @@ function siteAccountMetadata() {
   accountMetadata = lookup;
   void lookup.value.then(() => {
     lookup.expiresAt = Date.now() + 5_000;
-    lookup.ready = true;
     setTimeout(() => {
       if (accountMetadata === lookup) accountMetadata = undefined;
     }, 5_000);
@@ -408,10 +398,10 @@ async function hintView(hint: Hint): Promise<HintView> {
     return { kind: 'save', action: pending.mode ?? 'new', updates: [], account: pending.credentials.account,
       origin: target.origin, result: pending.result, saveOffer: hint.saveOfferId ? true : undefined };
   }
-  const { action, updates } = await classify(pending);
+  const { action, updates, preferredUpdateId } = await classify(pending);
   checkPending(hint, revision);
   hint.versions = new Map(updates.map(({ id, recordVersion }) => [id, recordVersion]));
-  return { kind: 'save', action, updates: updates.map(accountChoice),
+  return { kind: 'save', action, updates: updates.map(accountChoice), preferredUpdateId,
     canEditPassword: !!session && !session.isLocked && Date.now() < expiresAt,
     account: pending.credentials.account, origin: target.origin, result: pending.result, saveOffer: hint.saveOfferId ? true : undefined };
 }
@@ -426,6 +416,14 @@ function clearPending(id: number) {
   }
   pendingByTab.delete(id);
   for (const [key, hint] of hints) if (hint.target.tabId === id && hint.pending) hints.delete(key);
+}
+
+function expirePending(pending: Pending) {
+  const tabId = pending.target.tabId;
+  if (pendingByTab.get(tabId) !== pending) return;
+  const remaining = pending.expiresAt - Date.now();
+  if (remaining <= 0) clearPending(tabId);
+  else setTimeout(() => expirePending(pending), remaining);
 }
 
 function clearTab(id: number) {
@@ -546,14 +544,14 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
   const expected = revision;
   const beforeCommit = async () => {
     // The storage method has captured its conditional pointer by this point.
-    if (mode === 'new') {
-      const current = await classify(pending);
-      if (current.action !== 'new' || (generated && generatedFor(pending) !== generated) || (weakMatch &&
-          (current.weakMatch?.id !== weakMatch.id || current.weakMatch.recordVersion !== weakMatch.recordVersion))) {
-        throw new VaultError('conflict', '已有账号或保险箱状态已变化，请重新确认');
-      }
+    const current = await classify(pending);
+    if (current.action !== mode || (mode === 'update' && !current.updates.some((choice) =>
+      choice.id === pending.sealed?.record.item_id)) || (weakMatch &&
+      (current.weakMatch?.id !== weakMatch.id || current.weakMatch.recordVersion !== weakMatch.recordVersion))) {
+      throw new VaultError('conflict', '已有账号或保险箱状态已变化，请重新确认');
     }
     await authorizeWrite(hint, expected, !!automatic);
+    if (generated && generatedFor(pending) !== generated) throw new VaultError('conflict', '生成的密码已失效，请重新确认');
   };
   if (pending.mode !== mode || (mode === 'update' && itemId && pending.sealed?.record.item_id !== itemId && pending.result?.state !== 'unknown')) {
     pending.sealed = undefined;
@@ -706,30 +704,37 @@ async function handle(command: VaultCommand): Promise<unknown> {
       setTimeout(() => generatedDrafts.delete(id), expiresAt - Date.now());
       return { id, password };
     }
-    case 'generation-cancel':
-      generatedDrafts.delete(command.generatedId);
-      return null;
     case 'submission-stage': {
       const { target, epoch, submission, stepAccount } = command;
       const { id, submittedAt, input, currentPassword, newPasswordOnly, onlyForFallback } = submission;
       const credentials = stepAccount === undefined ? submission.credentials : { ...submission.credentials, account: stepAccount };
       const expires = submittedAt + (input ? INPUT_TTL : HINT_TTL);
-      if (!sameSiteEpoch(epoch, siteEpoch(policy, target.origin)) || !validLoginCredentials(credentials, currentPassword) ||
-          !Number.isFinite(submittedAt) || Date.now() >= expires ||
-          (pendingByTab.get(target.tabId)?.createdAt ?? 0) > submittedAt) return false;
-      if (input && (!accountMetadata?.ready || Date.now() >= accountMetadata.expiresAt)) {
-        void siteAccountMetadata().catch(() => undefined);
-        return false;
+      const currentAttempt = () => staging.has(command) && sameSiteEpoch(epoch, siteEpoch(policy, target.origin)) &&
+        Date.now() < expires && (pendingByTab.get(target.tabId)?.createdAt ?? 0) <= submittedAt;
+      if (!Number.isFinite(submittedAt) || !validLoginCredentials(credentials, currentPassword) || !currentAttempt()) return false;
+      if (input) {
+        await siteAccountMetadata();
+        if (!currentAttempt()) return false;
       }
       clearPending(target.tabId);
       const pending: Pending = { id, credentials, currentPassword, newPasswordOnly, onlyForFallback, target, epoch,
         accountBeforeStep: submission.usernameStep ? submission.credentials.account : undefined,
         generatedId: submission.generatedId, createdAt: submittedAt, expiresAt: expires };
       pendingByTab.set(target.tabId, pending);
-      setTimeout(() => {
-        if (pendingByTab.get(target.tabId) === pending) clearPending(target.tabId);
-      }, Math.max(0, pending.expiresAt - Date.now()));
+      expirePending(pending);
       return true;
+    }
+    case 'submission-progress': {
+      const { target, epoch, submissionId } = command;
+      const pending = pendingByTab.get(target.tabId);
+      const now = Date.now();
+      if (!pending || pending.id !== submissionId || pending.expiresAt <= now || pending.result ||
+          pending.target.documentId !== target.documentId || pending.target.formId !== target.formId ||
+          !sameSiteEpoch(epoch, pending.epoch) || !sameSiteEpoch(epoch, siteEpoch(policy, target.origin))) return null;
+      // Only the background can report an associated navigation or a verified result.
+      // Multiple redirects must not keep plaintext alive indefinitely.
+      pending.expiresAt = Math.min(pending.createdAt + 5 * 60_000, Math.max(pending.expiresAt, now + HINT_TTL));
+      return pending.expiresAt;
     }
     case 'submission-username': {
       const { target, epoch, submissionId, stepAccount } = command;
@@ -754,7 +759,8 @@ async function handle(command: VaultCommand): Promise<unknown> {
       if (pending.target.origin !== command.target.origin ||
           !sameSiteEpoch(command.epoch, pending.epoch) || !sameSiteEpoch(command.epoch, siteEpoch(policy, command.target.origin))) return null;
       const sameDocument = pending.target.documentId === command.target.documentId;
-      if (command.manual && !sameDocument && command.submissionId !== pending.id) return null;
+      if ((command.submissionId !== undefined && command.submissionId !== pending.id) ||
+          (command.manual && !sameDocument && !command.submissionId)) return null;
       if (!sameDocument && command.outcome === 'login-form') {
         clearTab(command.target.tabId);
         return null;
@@ -774,24 +780,29 @@ async function handle(command: VaultCommand): Promise<unknown> {
       if (pendingByTab.get(command.target.tabId) !== pending || Date.now() >= pending.expiresAt) return null;
       return hintFor({ ...command.target, formId: '' }, command.epoch, pending);
     }
+    case 'submission-matches-saved':
     case 'submission-confirm': {
-      const { target, epoch, submissionId, saveOffer } = command;
+      const { target, epoch, submissionId } = command;
       const pending = pendingByTab.get(target.tabId);
-      if (!pending || (pending.onlyForFallback && !command.manual) || pending.id !== submissionId || pending.expiresAt <= Date.now() ||
-          pending.target.documentId !== target.documentId || pending.target.origin !== target.origin ||
-          !sameSiteEpoch(epoch, pending.epoch) || !sameSiteEpoch(epoch, siteEpoch(policy, target.origin))) return { kind: 'unavailable' };
-      function manualPending() {
-        return !!pending && (!!pending.result || pending.promptEdited ||
-          (saveOffer && Array.from(hints.values()).some((hint) =>
-            hint.pending === pending && !hint.browser && hint.expiresAt > Date.now())));
+      if (!pending || pending.id !== submissionId || pending.expiresAt <= Date.now() ||
+          pending.target.documentId !== target.documentId || pending.target.origin !== target.origin || pending.target.formId !== target.formId ||
+          !sameSiteEpoch(epoch, pending.epoch) || !sameSiteEpoch(epoch, siteEpoch(policy, target.origin))) {
+        return command.type === 'submission-matches-saved' ? false : { kind: 'unavailable' };
       }
-      if ((command.paypalVerifiedReturn || command.saveOffer) && !command.manual) {
-        if (pending.result?.state === 'saved') return { kind: 'duplicate' };
-        if (manualPending()) return { kind: 'manual-pending' };
+      if (command.type === 'submission-matches-saved') {
+        if (pending.onlyForFallback || pending.result || pending.promptEdited || !session || session.isLocked) return false;
+        const { action, weakMatch } = await classify(pending);
+        return pendingByTab.get(target.tabId) === pending && Date.now() < pending.expiresAt &&
+          (action === 'none' || (action === 'new' && !!weakMatch));
       }
+      const { saveOffer } = command;
+      if (pending.onlyForFallback && !command.manual) return { kind: 'unavailable' };
+      if (pending.result?.state === 'saved') return { kind: 'duplicate' };
+      const manualHint = command.activeManualHintId && hints.get(command.activeManualHintId);
+      if (!command.manual && ((manualHint && manualHint.pending === pending && !manualHint.browser && manualHint.expiresAt > Date.now()) ||
+          ((command.paypalVerifiedReturn || saveOffer) && (pending.result || pending.promptEdited)))) return { kind: 'manual-pending' };
       const { action, matchedId, weakMatch } = await classify(pending);
       if (pendingByTab.get(target.tabId) !== pending || Date.now() >= pending.expiresAt) return { kind: 'unavailable' };
-      if (command.saveOffer && manualPending()) return { kind: 'manual-pending' };
       if (action === 'unavailable') return { kind: 'unavailable' };
       if (action === 'none') {
         if (pendingByTab.get(target.tabId) === pending) clearTab(target.tabId);
@@ -802,7 +813,7 @@ async function handle(command: VaultCommand): Promise<unknown> {
       const id = hintFor(target, epoch, pending, undefined, true);
       const generated = generatedFor(pending);
       const automatic = generated ? { generated } : weakMatch ? { weakMatch } : undefined;
-      if (action === 'new' && automatic && command.allowAutomatic && !command.manual) {
+      if (action === 'new' && automatic && command.allowAutomatic && !command.manual && !pending.promptEdited && !pending.result) {
         const result = await save(getHint(id), 'new', undefined, automatic);
         if (result.state === 'saved') {
           if (generated) generatedDrafts.delete(generated.id);
@@ -891,11 +902,23 @@ function invalidate(command: VaultCommand): boolean {
     case 'lock':
       reset();
       return true;
+    case 'generation-cancel':
+      generatedDrafts.delete(command.generatedId);
+      return true;
     case 'pending-dismiss':
+      for (const stage of staging) {
+        if (stage.target.tabId === command.tabId && (!command.submissionId || stage.submission.id === command.submissionId)) {
+          staging.delete(stage);
+        }
+      }
       if (!command.submissionId) clearTab(command.tabId);
       else if (pendingByTab.get(command.tabId)?.id === command.submissionId) clearPending(command.tabId);
       return true;
     case 'site-failed': {
+      for (const stage of staging) {
+        if (stage.target.tabId === command.target.tabId && stage.target.documentId === command.target.documentId &&
+            stage.target.formId === command.target.formId && stage.submission.id === command.submissionId) staging.delete(stage);
+      }
       const pending = pendingByTab.get(command.target.tabId);
       const current = pending?.target;
       if (pending?.id === command.submissionId && current?.documentId === command.target.documentId &&
@@ -938,6 +961,8 @@ self.addEventListener('message', (event: MessageEvent<{ id: number; request: Vau
     return;
   }
   const expected = revision;
+  // A dismissal can arrive while the stage is queued or while its metadata read is pending.
+  if (request.command.type === 'submission-stage') staging.add(request.command);
   async function execute() {
     let result: Result<unknown>;
     try {
@@ -946,6 +971,8 @@ self.addEventListener('message', (event: MessageEvent<{ id: number; request: Vau
       checkRevision(expected);
     } catch (error) {
       result = { error: error instanceof Error ? error.message : '保险箱操作失败' };
+    } finally {
+      if (request.command.type === 'submission-stage') staging.delete(request.command);
     }
     self.postMessage({ id, result });
   }

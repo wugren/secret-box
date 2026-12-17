@@ -3,6 +3,7 @@ import { cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, resolve } from 'node:path';
 import { build } from 'vite';
+import { inspectNativePrompts, nativePromptReader } from './native-password-prompt.mjs';
 
 const root = resolve(import.meta.dirname, '../../..');
 const login = 'https://id1.cloud.huawei.com';
@@ -21,7 +22,7 @@ let extensionDirectory;
 test.describe.configure({ mode: 'parallel' });
 test.beforeAll(async () => {
   extensionDirectory = await mkdtemp(resolve(tmpdir(), 'secret-box-navigation-dv-'));
-  await cp(resolve(root, 'extension/dist'), extensionDirectory, { recursive: true });
+  await cp(resolve(root, process.env.SECRET_BOX_EXTENSION_DIST ?? 'extension/dist'), extensionDirectory, { recursive: true });
   const assets = resolve(extensionDirectory, 'assets');
   const file = (await readdir(assets)).find((name) => /^vault-worker-.*\.js$/u.test(name));
   if (!file) throw new Error('Build the extension before running the browser cases');
@@ -130,6 +131,22 @@ async function response(route, releaseResource) {
   const url = new URL(route.request().url());
   if (url.origin === paypal || url.origin === paypalDeveloper) return paypalResponse(route, url, releaseResource);
   const mode = url.searchParams.get('mode') ?? 'cross';
+  if (url.origin === login && url.pathname === loginPath && mode === 'frame-removal') {
+    return route.fulfill({ contentType: 'text/html', body: '<main><iframe title="Account login" src="' +
+      callback + '/framed-login"></iframe><p role="status">Account panel open</p></main>' });
+  }
+  if (url.origin === callback && url.pathname === '/framed-login') {
+    return route.fulfill({ contentType: 'text/html', body: '<form onsubmit="event.preventDefault()">' + inputs +
+      '<button id="native" type="submit">Log in</button></form>' });
+  }
+  if (url.origin === login && url.pathname === loginPath && mode === 'slow-script') {
+    return route.fulfill({ contentType: 'text/html', body: '<form onsubmit="event.preventDefault();' +
+      'setTimeout(() => location.assign(\'/slow-result\'), 0)">' + inputs + '<button id="native">Log in</button></form>' });
+  }
+  if (url.origin === login && url.pathname === '/slow-result') {
+    await releaseResource;
+    return route.fulfill({ contentType: 'text/html', body: '<main><h1>Account settings</h1></main>' });
+  }
   if (url.origin === login && url.pathname === loginPath) {
     const delay = Number(url.searchParams.get('delay') ?? '0');
     const updateRoute = mode === 'reroute' ? "history.replaceState({},'', '/login-progress');" : '';
@@ -185,7 +202,7 @@ const dv = test.extend({
     try {
       context = await chromium.launchPersistentContext(folder, { headless: true, channel: 'chromium',
         executablePath: process.env.SECRET_BOX_CHROMIUM_EXECUTABLE ?? undefined,
-        args: ['--disable-extensions-except=' + extensionDirectory, '--load-extension=' + extensionDirectory,
+        args: ['--screen-info={1280x900}', '--disable-extensions-except=' + extensionDirectory, '--load-extension=' + extensionDirectory,
           '--host-resolver-rules=MAP id1.cloud.huawei.com ~NOTFOUND, MAP oauth-login1.cloud.huawei.com ~NOTFOUND, MAP developer.huawei.com ~NOTFOUND, MAP other.example.test ~NOTFOUND, MAP www.paypal.com ~NOTFOUND, MAP developer.paypal.com ~NOTFOUND'],
       });
       await context.route('https://**/*', (route) => response(route, held.promise));
@@ -195,18 +212,25 @@ const dv = test.extend({
         const api = chrome.action.openPopup?.bind(chrome.action);
         globalThis.openCalls = 0;
         globalThis.fallbackCalls = 0;
+        globalThis.saveWindowRequests = [];
         globalThis.disableToolbar = true;
         globalThis.disablePopupAssignment = false;
         globalThis.navigationEvents = [];
         const create = chrome.windows.create.bind(chrome.windows);
         chrome.windows.create = async (options) => {
-          if (options.url?.includes('/hint.html#')) globalThis.fallbackCalls++;
-          return create(options);
+          if (!options.url?.startsWith(chrome.runtime.getURL('hint.html?surface=save#'))) return create(options);
+          const positioned = options.left !== undefined || options.top !== undefined;
+          globalThis.saveWindowRequests.push(positioned ? 'positioned' : 'unpositioned');
+          if (globalThis.saveWindowError && positioned) throw new Error(globalThis.saveWindowError);
+          const created = await create(options);
+          if (created?.id !== undefined) globalThis.fallbackCalls++;
+          return created;
         };
         if (api) chrome.action.openPopup = async (options) => {
           if (globalThis.disableToolbar) throw new Error('Fixture: missing toolbar popup capability');
+          const opened = await api(options);
           globalThis.openCalls++;
-          return api(options);
+          return opened;
         };
         const assignPopup = chrome.action.setPopup.bind(chrome.action);
         chrome.action.setPopup = async (options) => {
@@ -268,7 +292,7 @@ const dv = test.extend({
         return page.locator('#login, #native').click();
       }
       const promptUrl = () => worker.evaluate((id) => chrome.action.getPopup({ tabId: id }), tabId);
-      const findPrompt = () => context.pages().find((candidate) => candidate.url().startsWith(extension + '/hint.html#'));
+      const findPrompt = () => context.pages().find((candidate) => candidate.url().startsWith(extension + '/hint.html?surface=save#'));
       const calls = () => worker.evaluate(() => ({ open: globalThis.openCalls, fallback: globalThis.fallbackCalls }));
       async function prompt(text) {
         await expect.poll(async () => {
@@ -455,6 +479,10 @@ dv('DV-003 discards errors and waits through a challenge', async ({ run }) => {
     await run.submit();
     await expect.poll(() => run.page.url()).not.toContain(loginPath);
     await expect.poll(() => run.pending()).toBeUndefined();
+    if (mode === 'restore') {
+      await expect(run.page.locator('input[type=password]')).toBeVisible();
+      await run.page.locator('form').evaluate((form) => form.remove());
+    }
     await run.noPrompt();
     await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
   }
@@ -623,28 +651,416 @@ dv('DV-005 classifies original-site credentials and requires confirmation', asyn
   await run.prompt('更新密码');
 });
 
-dv('DV-006 uses the toolbar API and the compatibility popup only once', async ({ run }) => {
+dv('DV-006 presents one save window independently of toolbar popup availability', async ({ run }) => {
   await run.worker.evaluate(() => { globalThis.disableToolbar = false; });
   await run.load();
   await run.fill('toolbar-fixture', 'test-password-toolbar!');
   await run.submit();
-  await expect.poll(() => run.calls()).toEqual({ open: 1, fallback: 0 });
-  await expect.poll(() => run.worker.evaluate(async () => (await chrome.runtime.getContexts({ contextTypes: ['POPUP'] }))
-    .filter(({ documentUrl }) => documentUrl?.includes('/hint.html#')).length)).toBe(1);
-  const toolbarId = await run.promptUrl();
-  expect(toolbarId).toContain('/hint.html#');
+  const first = await run.prompt('toolbar-fixture');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect(await run.promptUrl()).toBe(run.extension + '/popup.html');
+  await first.getByRole('button', { name: '忽略' }).click();
+  await expect.poll(() => first.isClosed()).toBe(true);
   await run.worker.evaluate(() => { globalThis.disableToolbar = true; });
   await run.load();
   await run.fill('fallback-fixture', 'test-password-fallback!');
   await run.submit();
   await run.prompt('fallback-fixture');
   await sleep(500);
-  expect(await run.calls()).toEqual({ open: 1, fallback: 1 });
+  expect(await run.calls()).toEqual({ open: 0, fallback: 2 });
   await (await run.prompt('fallback-fixture')).getByRole('button', { name: '忽略' }).click();
   await run.worker.evaluate(() => { globalThis.disablePopupAssignment = true; });
   await run.load();
   await run.fill('fallback-without-assignment', 'test-password-fallback!');
   await run.submit();
   await run.prompt('fallback-without-assignment');
-  expect(await run.calls()).toEqual({ open: 1, fallback: 2 });
+  expect(await run.calls()).toEqual({ open: 0, fallback: 3 });
 });
+
+dv('CONFORMANCE T-006 keeps a slow renderer navigation bound to its source and presents once on foreground return', async ({ run }) => {
+  test.setTimeout(45_000);
+  const account = 'slow-navigation-fixture';
+  await run.load('slow-script');
+  await run.fill(account, 'fixture-slow-navigation!');
+  const submitted = run.submit();
+  try {
+    await expect.poll(async () => (await run.pending())?.attempt?.address).toBe(login + '/slow-result');
+    const source = (await run.pending()).source.documentId;
+    const other = await run.context.newPage();
+    await other.goto(developer + '/unrelated');
+    await other.bringToFront();
+    // The source report and navigation start must survive the ten-second recent-event cache.
+    await sleep(10_300);
+    run.releaseResource();
+    await submitted;
+    await expect(run.page.getByRole('heading', { name: 'Account settings' })).toBeVisible();
+    await expect.poll(async () => !!(await run.pending())?.hintId).toBe(true);
+    const confirmed = await run.pending();
+    expect(confirmed.source.documentId).toBe(source);
+    expect(confirmed.destination.documentId).not.toBe(source);
+    expect(confirmed.saveOfferDocumentId).toBe(confirmed.destination.documentId);
+    expect(confirmed.progressDeadline).toBeGreaterThan(confirmed.submittedAt + 120_000);
+    expect(confirmed.progressDeadline).toBeLessThanOrEqual(confirmed.submittedAt + 300_000);
+    expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
+    await run.page.bringToFront();
+    const popup = await run.prompt(account);
+    expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+    await popup.getByRole('button', { name: '忽略' }).click();
+    await expect.poll(() => popup.isClosed()).toBe(true);
+    expect((await run.ask({ type: 'items' })).items.some((item) => item.account === account)).toBe(false);
+  } finally {
+    run.releaseResource();
+    await submitted.catch(() => undefined);
+  }
+});
+
+dv('CONFORMANCE T-007 waits for the parent authentication result after a submitted child frame disappears', async ({ run }) => {
+  const account = 'frame-removal-fixture';
+  await run.load('frame-removal');
+  const child = run.page.frameLocator('iframe[title="Account login"]');
+  await child.locator('#username').fill(account);
+  await child.locator('#password').fill('fixture-child-frame!');
+  await child.locator('#password').press('Enter');
+  await expect.poll(async () => {
+    const attempt = await run.pending();
+    return attempt?.source.origin === callback && attempt.staged && !attempt.input;
+  }).toBe(true);
+  await run.page.locator('iframe').evaluate((frame) => frame.remove());
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
+  await run.page.getByRole('status').evaluate((node) => { node.textContent = 'Login successful'; });
+  const popup = await run.prompt(account);
+  await expect(popup.getByText(callback, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items.some((item) => item.account === account)).toBe(false);
+  await popup.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(popup.getByText('已加密保存')).toBeVisible();
+  const item = (await run.ask({ type: 'items' })).items.find((row) => row.account === account);
+  expect((await run.ask({ type: 'detail', itemId: item.id })).secret.url).toBe(callback);
+});
+
+for (const witness of ['parent', 'top', 'removed-only', 'stale-success', 'sibling', 'revoked-ancestor']) {
+  dv('G07 nested login frame disappears / ' + witness, async ({ run }) => {
+    const account = 'nested-' + witness;
+    const middle = developer + '/nested-parent';
+    const status = '<p role="status">Account panel open</p>';
+    await run.context.route(middle, (route) => route.fulfill({ contentType: 'text/html', body:
+      (witness === 'stale-success' ? '<p role="status">Login successful</p>' : status) +
+      '<iframe title="Account login" src="' + callback + '/framed-login"></iframe>' }));
+    await run.context.route(login + loginPath + '?mode=nested&delay=0', (route) => route.fulfill({ contentType: 'text/html',
+      body: status + '<iframe title="Middle frame" src="' + middle + '"></iframe>' +
+        '<iframe title="Sibling frame" src="' + developer + '/nested-sibling"></iframe>' }));
+    await run.context.route(developer + '/nested-sibling', (route) => route.fulfill({
+      contentType: 'text/html', body: status + '<iframe src="about:blank"></iframe>',
+    }));
+    let settings;
+    if (witness === 'revoked-ancestor') {
+      const extensionId = new URL(run.extension).hostname;
+      settings = await run.context.newPage();
+      await settings.goto('chrome://extensions/?id=' + extensionId);
+      await settings.evaluate(async ({ extensionId, origins }) => {
+        await chrome.developerPrivate.updateExtensionConfiguration({ extensionId, hostAccess: 'ON_SPECIFIC_SITES' });
+        for (const origin of origins) await chrome.developerPrivate.addHostPermission(extensionId, origin + '/*');
+      }, { extensionId, origins: [login, developer, callback, site] });
+    }
+    await run.load('nested');
+    const parent = run.page.frameLocator('iframe[title="Middle frame"]');
+    const child = parent.frameLocator('iframe[title="Account login"]');
+    const sibling = run.page.frameLocator('iframe[title="Sibling frame"]');
+    await child.locator('#username').fill(account);
+    await child.locator('#password').fill('fixture-nested-login!');
+    await child.locator('#password').press('Enter');
+    await expect.poll(() => run.pending()).toMatchObject({ staged: true, input: false, source: { origin: callback } });
+    await parent.locator('iframe[title="Account login"]').evaluate((frame) => frame.remove());
+    await run.noPrompt();
+    if (settings) {
+      await settings.evaluate(async ({ extensionId, origin }) => {
+        await chrome.developerPrivate.removeHostPermission(extensionId, origin + '/*');
+      }, { extensionId: new URL(run.extension).hostname, origin: developer });
+      await expect.poll(() => run.worker.evaluate((origin) => chrome.permissions.contains({ origins: [origin + '/*'] }), developer)).toBe(false);
+      await run.page.bringToFront();
+    }
+    if (witness === 'sibling') await sibling.locator('iframe').evaluate((frame) => frame.remove());
+    const reporter = witness === 'sibling' ? sibling : witness === 'parent' ? parent : run.page;
+    if (!['removed-only', 'stale-success'].includes(witness)) {
+      await reporter.getByRole('status').evaluate((node) => { node.textContent = 'Login successful'; });
+    }
+    if (witness === 'parent' || witness === 'top') {
+      const prompt = await run.prompt(account);
+      await expect(prompt.getByText(callback, { exact: true })).toBeVisible();
+      expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+      await prompt.getByRole('button', { name: '保存登录信息' }).click();
+      await expect(prompt.getByText('已加密保存')).toBeVisible();
+      const item = (await run.ask({ type: 'items' })).items.find((entry) => entry.account === account);
+      expect((await run.ask({ type: 'detail', itemId: item.id })).secret).toMatchObject({ url: callback, password: 'fixture-nested-login!' });
+    } else {
+      await run.noPrompt();
+      expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
+      expect((await run.ask({ type: 'items' })).items.some((entry) => entry.account === account)).toBe(false);
+    }
+  });
+}
+
+dv('CONFORMANCE T-006 rejects browser reload and same-document back after a staged submission', async ({ run }) => {
+  for (const navigation of ['reload', 'back']) {
+    await run.load('native');
+    await run.page.evaluate(() => document.forms[0].addEventListener('submit', (event) => event.preventDefault()));
+    if (navigation === 'back') await run.page.evaluate(() => history.pushState({}, '', '#password'));
+    await run.fill('browser-navigation-' + navigation, 'fixture-manual-navigation!');
+    await run.submit();
+    await expect.poll(async () => {
+      const attempt = await run.pending();
+      return !!attempt?.staged && !attempt.input;
+    }).toBe(true);
+    if (navigation === 'reload') await run.page.reload();
+    else await run.page.goBack();
+    await expect.poll(() => run.pending()).toBeUndefined();
+    await run.noPrompt();
+    await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
+  }
+});
+
+dv('CONFORMANCE T-010 a new-login site preference suppresses new offers and still presents an exact update', async ({ run }) => {
+  await run.load('native');
+  await run.fill('set-site-preference', 'fixture-new-login-preference!');
+  await run.submit();
+  const first = await run.prompt('set-site-preference');
+  await first.getByRole('button', { name: '此站点不再自动询问' }).click();
+  await expect.poll(() => first.isClosed()).toBe(true);
+
+  await run.load('native');
+  await run.fill('suppressed-new-account', 'fixture-new-login-preference!');
+  await run.submit();
+  await expect.poll(async () => !!(await run.pending())?.hintId).toBe(true);
+  await run.noPrompt();
+  expect((await run.ask({ type: 'items' })).items.some((row) => row.account === 'suppressed-new-account')).toBe(false);
+
+  const alice = (await run.ask({ type: 'items' })).items.find((row) => row.account === 'alice');
+  const original = (await run.ask({ type: 'detail', itemId: alice.id })).secret.password;
+  await run.load('native');
+  await run.fill('alice', 'fixture-updated-with-site-preference!');
+  await run.submit();
+  const update = await run.prompt('更新密码');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 2 });
+  expect((await run.ask({ type: 'detail', itemId: alice.id })).secret.password).toBe(original);
+  await update.getByRole('button', { name: '更新密码' }).click();
+  await expect(update.getByText('密码已更新')).toBeVisible();
+  expect((await run.ask({ type: 'detail', itemId: alice.id })).secret.password).toBe('fixture-updated-with-site-preference!');
+});
+
+dv('CONFORMANCE T-010 retries rejected popup coordinates once and saves only after confirmation', async ({ run }) => {
+  await run.worker.evaluate(() => {
+    globalThis.saveWindowError = 'Invalid value for bounds. Bounds must be at least 50% within visible screen space.';
+  });
+  const account = 'popup-placement-fixture';
+  await run.load('native');
+  await run.fill(account, 'fixture-popup-placement!');
+  await run.submit();
+  const popup = await run.prompt(account);
+  expect(await run.worker.evaluate(() => globalThis.saveWindowRequests)).toEqual(['positioned', 'unpositioned']);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items.some((item) => item.account === account)).toBe(false);
+  await popup.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(popup.getByText('已加密保存')).toBeVisible();
+  const saved = (await run.ask({ type: 'items' })).items.filter((item) => item.account === account);
+  expect(saved).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret.url).toBe(login);
+});
+
+dv('CONFORMANCE T-010 does not retry unrelated popup creation errors with different coordinates', async ({ run }) => {
+  await run.worker.evaluate(() => { globalThis.saveWindowError = 'Fixture: could not create browser window'; });
+  const account = 'popup-error-fixture';
+  await run.load('native');
+  await run.fill(account, 'fixture-create-error!');
+  await run.submit();
+  await expect.poll(() => run.worker.evaluate(() => globalThis.saveWindowRequests)).toEqual(['positioned']);
+  await run.noPrompt();
+  expect(await run.worker.evaluate(() => globalThis.saveWindowRequests)).toEqual(['positioned']);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
+  expect((await run.ask({ type: 'items' })).items.some((item) => item.account === account)).toBe(false);
+});
+
+dv('CONFORMANCE T-010 scopes three ignored new-login prompts to that account', async ({ run }) => {
+  test.setTimeout(50_000);
+  const ignoredAccount = 'three-dismissals-fixture';
+  async function loginWith(account, password) {
+    await run.load('native');
+    await run.fill(account, password);
+    await run.submit();
+  }
+  for (let index = 0; index < 3; index++) {
+    await loginWith(ignoredAccount, 'fixture-three-dismissals!');
+    const popup = await run.prompt(ignoredAccount);
+    await popup.getByRole('button', { name: '忽略' }).click();
+    await expect.poll(() => popup.isClosed()).toBe(true);
+  }
+  await loginWith(ignoredAccount, 'fixture-three-dismissals!');
+  await expect.poll(async () => !!(await run.pending())?.hintId).toBe(true);
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 3 });
+  expect((await run.ask({ type: 'items' })).items.some((item) => item.account === ignoredAccount)).toBe(false);
+
+  await loginWith('other-new-fixture', 'fixture-unrelated-new!');
+  const other = await run.prompt('other-new-fixture');
+  await other.getByRole('button', { name: '忽略' }).click();
+  await expect.poll(() => other.isClosed()).toBe(true);
+  await loginWith('alice', 'fixture-after-dismissals!');
+  const update = await run.prompt('更新密码');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 5 });
+  await update.getByRole('button', { name: '更新密码' }).click();
+  await expect(update.getByText('密码已更新')).toBeVisible();
+  const alice = (await run.ask({ type: 'items' })).items.find((item) => item.account === 'alice');
+  expect((await run.ask({ type: 'detail', itemId: alice.id })).secret.password).toBe('fixture-after-dismissals!');
+});
+
+dv('CONFORMANCE T-006 an old commit queued during dismissal cannot discard a later native submission', async ({ run }) => {
+  await run.load('native');
+  await run.page.evaluate(() => document.forms[0].addEventListener('submit', (event) => event.preventDefault()));
+  await run.fill('old-queued-fixture', 'fixture-old-queued!');
+  await run.submit();
+  await expect.poll(async () => (await run.pending())?.input).toBe(false);
+  const old = await run.pending();
+  await run.worker.evaluate((submissionId) => {
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    const gate = Promise.withResolvers();
+    globalThis.releaseDismissal = () => gate.resolve();
+    chrome.runtime.sendMessage = async (...args) => {
+      const reply = await original(...args);
+      const command = args[0]?.command;
+      if (command?.type === 'pending-dismiss' && command.submissionId === submissionId) {
+        globalThis.dismissalWaiting = true;
+        await gate.promise;
+      }
+      return reply;
+    };
+  }, old.id);
+  try {
+    await run.page.goto(developer + '/leave-old-form');
+    await expect.poll(() => run.worker.evaluate(() => globalThis.dismissalWaiting)).toBe(true);
+    await run.page.goto(developer + '/intermediate');
+    await run.load('native');
+    await run.fill('later-native-fixture', 'fixture-later-native!');
+    await run.submit();
+    await expect(run.page.getByRole('heading', { name: 'Welcome to the test account' })).toBeVisible();
+    await expect.poll(async () => {
+      const current = await run.pending();
+      return !!current?.staged && !current.input && current.id !== old.id;
+    }).toBe(true);
+  } finally {
+    await run.worker.evaluate(() => globalThis.releaseDismissal());
+  }
+  const popup = await run.prompt('later-native-fixture');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await popup.getByRole('button', { name: '忽略' }).click();
+  await expect.poll(() => popup.isClosed()).toBe(true);
+  const items = (await run.ask({ type: 'items' })).items;
+  expect(items.some((item) => ['old-queued-fixture', 'later-native-fixture'].includes(item.account))).toBe(false);
+});
+
+for (const outcome of ['success', 'failure', 'cancel']) {
+  dv('CONFORMANCE T-008 native Chrome and Secret Box at verification and ' + outcome, async ({ run }) => {
+    test.setTimeout(60_000);
+    const account = 'challenge-' + outcome + '-fixture';
+    const password = 'fixture-login-password!';
+    const loginForm = '<main><form action="/verification" method="post">' +
+      '<input id="username" name="username" autocomplete="username" required>' +
+      '<input id="password" name="password" type="password" autocomplete="current-password" required>' +
+      '<button>Continue</button></form></main>';
+    const challenge = '<main><h1>Verify your identity</h1><form><label>Code<input name="code" autocomplete="one-time-code" required></label>' +
+      '<button>Verify</button><button type="button" id="cancel">Cancel</button></form><p role="alert"></p></main>' +
+      '<script>const form=document.forms[0];form.onsubmit=async event=>{event.preventDefault();' +
+      'const reply=await fetch("/check-code",{method:"POST",body:form.elements.code.value});' +
+      'if(reply.ok)document.querySelector("main").innerHTML="<h1>Signed in</h1>";' +
+      'else document.querySelector("[role=alert]").textContent="Incorrect verification code";};' +
+      'document.querySelector("#cancel").onclick=()=>{document.querySelector("main").innerHTML="<h1>Authentication cancelled</h1>";};</script>';
+    async function fixture(route) {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== login) return route.abort();
+      if (url.pathname === '/check-code') return route.fulfill({ status: request.postData() === '123456' ? 204 : 422 });
+      if (url.pathname === loginPath) return route.fulfill({ contentType: 'text/html', body: loginForm });
+      if (url.pathname === '/verification' && request.method() === 'POST') return route.fulfill({ contentType: 'text/html', body: challenge });
+      return route.abort();
+    }
+    const native = await chromium.launchPersistentContext('', { headless: !inspectNativePrompts, channel: 'chromium',
+      executablePath: process.env.SECRET_BOX_CHROMIUM_EXECUTABLE, locale: 'en-US',
+      args: ['--screen-info={1280x900}', '--lang=en-US', '--force-renderer-accessibility'] });
+    try {
+      await native.route('https://**/*', fixture);
+      await run.context.route(login + '/**', fixture);
+      const internals = native.pages()[0];
+      await internals.goto('chrome://password-manager-internals/');
+      const reference = await native.newPage();
+      await run.load('native');
+      await reference.goto(run.page.url());
+      const decisions = async () => (await internals.locator('body').innerText()).split('Show password prompt').length - 1;
+      const baseline = await decisions();
+      async function signIn(page) {
+        await page.bringToFront();
+        await page.locator('#username').fill(account);
+        await page.locator('#password').fill(password);
+        await page.getByRole('button', { name: 'Continue' }).click();
+        await expect(page.getByRole('heading', { name: 'Verify your identity' })).toBeVisible();
+      }
+      async function resolveChallenge(page) {
+        await page.bringToFront();
+        if (outcome === 'cancel') {
+          await page.getByRole('button', { name: 'Cancel' }).click();
+          await expect(page.getByRole('heading', { name: 'Authentication cancelled' })).toBeVisible();
+        } else {
+          await page.getByLabel('Code').fill(outcome === 'success' ? '123456' : '000000');
+          const [reply] = await Promise.all([
+            page.waitForResponse((response) => response.url() === login + '/check-code' && response.request().method() === 'POST'),
+            page.getByRole('button', { name: 'Verify', exact: true }).click(),
+          ]);
+          expect(reply.status()).toBe(outcome === 'success' ? 204 : 422);
+          if (outcome === 'success') await expect(page.getByRole('heading', { name: 'Signed in' })).toBeVisible();
+          else await expect(page.getByRole('alert')).toHaveText('Incorrect verification code');
+        }
+      }
+      await signIn(reference);
+      await expect.poll(decisions, { timeout: 10_000 }).toBe(baseline + 1);
+      const nativeAtChallenge = await decisions() - baseline;
+      const readPrompt = inspectNativePrompts && await nativePromptReader(native);
+      if (readPrompt) await expect.poll(readPrompt).toEqual(['save']);
+      await resolveChallenge(reference);
+      const nativeVisibleAfterOutcome = readPrompt ? await readPrompt() : undefined;
+      if (readPrompt) expect(nativeVisibleAfterOutcome).toEqual(['save']);
+      await signIn(run.page);
+      const popup = await run.prompt(account);
+      const save = popup.getByRole('button', { name: '保存登录信息' });
+      await expect(save).toBeVisible();
+      const records = async () => (await run.ask({ type: 'items' })).items.filter((item) => item.account === account);
+      const recordsAtChallenge = (await records()).length;
+      expect(recordsAtChallenge).toBe(0);
+      await resolveChallenge(run.page);
+      if (outcome === 'success') await expect(save).toBeVisible();
+      else {
+        await expect.poll(() => popup.isClosed()).toBe(true);
+        await run.noPrompt();
+      }
+      const visibleAfterOutcome = !popup.isClosed();
+      const recordsAfterOutcome = (await records()).length;
+      expect(recordsAfterOutcome).toBe(0);
+      if (outcome === 'success') {
+        await popup.bringToFront();
+        await save.click();
+        await expect(popup.getByText('已加密保存')).toBeVisible();
+        const saved = await records();
+        expect(saved).toHaveLength(1);
+        const detail = await run.ask({ type: 'detail', itemId: saved[0].id });
+        expect(detail.secret).toMatchObject({ url: login, password });
+      }
+      const nativeAfterOutcome = await decisions() - baseline;
+      expect(nativeAfterOutcome).toBe(nativeAtChallenge);
+      expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+      await test.info().attach('verification-password-decisions', { contentType: 'application/json', body: JSON.stringify({
+        outcome, browser: native.browser().version(), nativeAtChallenge, nativeAfterOutcome, nativeVisibleAfterOutcome,
+        nativeVisibleAtChallenge: readPrompt ? ['save'] : undefined,
+        extensionVisibleAtChallenge: true, extensionVisibleAfterOutcome: visibleAfterOutcome, recordsAtChallenge,
+        recordsAfterOutcome, userConfirmed: outcome === 'success', finalRecords: (await records()).length,
+      }) });
+    } finally {
+      await native.close();
+    }
+  });
+}

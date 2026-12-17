@@ -8,6 +8,11 @@ import './styles.css';
 const hintId = location.hash.slice(1);
 const standalone = window.parent === window && location.search === '?surface=save';
 
+function initialUpdate(view: HintView) {
+  if (view.kind !== 'save') return '';
+  return view.preferredUpdateId ?? (view.account && view.updates.length === 1 ? view.updates[0].id : '');
+}
+
 export function Hint() {
   const [view, setView] = useState<HintView & { tracePresentation?: boolean }>();
   const [result, setResult] = useState<SaveResult>();
@@ -39,7 +44,7 @@ export function Hint() {
         setPresentationExpiresAt(next.presentationExpiresAt);
       }
       setView(next);
-      setSelection(next.kind === 'save' && next.account && next.updates.length === 1 ? next.updates[0].id : '');
+      setSelection(initialUpdate(next));
       setResult(next.kind === 'save' ? next.result : undefined);
       setError('');
       if (next.kind === 'save' && next.action === 'none') void dismiss();
@@ -252,7 +257,7 @@ export function Hint() {
       setAccountEdit(undefined);
       setPasswordEdit(undefined);
       setView(next);
-      setSelection(next.account && next.updates.length === 1 ? next.updates[0].id : '');
+      setSelection(initialUpdate(next));
       setResult(next.result);
       if (next.action === 'none') void dismiss();
     });

@@ -1,4 +1,4 @@
-import { HINT_TTL, INPUT_TTL, navigationAddress, navigationFingerprint } from './protocol';
+import { HINT_TTL, INPUT_TTL, navigationAddress, navigationFingerprint, sameSiteEpoch } from './protocol';
 import type { LoginSignature, SiteEpoch, Target } from './protocol';
 import { isDeclaredAuthorization, isDeclaredReturn, isDeclaredService } from './declared-auth';
 import type { DeclaredAuth } from './declared-auth';
@@ -6,12 +6,15 @@ import type { DeclaredAuth } from './declared-auth';
 type DocumentTarget = Omit<Target, 'formId'>;
 export type NavigationStart = { address?: string; fingerprint?: string; browserTime: number; observedAt: number };
 type ResultLocation = { address: string; fragment: string; parameters: string[] };
+export type RequestOutcome = 'pending' | 'success' | 'failure';
 
 export interface TrackedLogin {
   id: string;
   source: Target;
   epoch: SiteEpoch;
   submittedAt: number;
+  progressDeadline?: number;
+  progressDocumentId?: string;
   staged: boolean;
   input?: boolean;
   navigationOnly?: boolean;
@@ -20,6 +23,7 @@ export interface TrackedLogin {
   onlyForFallback?: boolean;
   frameExit?: boolean;
   frameExitReported?: boolean;
+  frameAncestors?: Pick<Target, 'documentId' | 'frameId' | 'origin'>[];
   siblingFrameIds?: number[];
   uniqueSourceOrigin?: boolean;
   signature?: LoginSignature;
@@ -27,6 +31,9 @@ export interface TrackedLogin {
   scriptSubmit?: boolean;
   sourceAddress?: string;
   parentReload?: boolean;
+  childEntry?: string;
+  widgetSubmission?: boolean;
+  parentPost?: boolean;
   accountHashBeforeStep?: string;
   actions: string[];
   sourceRouteChanged?: boolean;
@@ -50,6 +57,9 @@ export interface TrackedLogin {
   completed?: boolean;
   destinationHttpStatus?: number;
   requestSucceeded?: boolean;
+  ajaxRequests?: { id: string; startedAt?: number; method?: 'GET' | 'POST'; matchesAction: boolean;
+    localPost?: boolean; saveOfferPost: boolean; outcome: RequestOutcome }[];
+  ajaxOverflow?: boolean;
   result?: DocumentTarget;
   generatedPassword?: boolean;
   saveOfferRequestSucceeded?: boolean;
@@ -85,19 +95,34 @@ const restored = chrome.storage.session.get(null).then((entries) => {
 
 export async function trackedLogin(tabId: number) {
   await restored;
+  return activeLogin(tabId);
+}
+
+export function activeLogin(tabId: number) {
   const login = tracked.get(tabId);
   return login && Date.now() < loginExpiresAt(login) ? login : undefined;
 }
 
 export function loginExpiresAt(login: TrackedLogin) {
-  return login.submittedAt + (login.input ? INPUT_TTL : HINT_TTL);
+  return login.progressDeadline ?? login.submittedAt + (login.input ? INPUT_TTL : HINT_TTL);
 }
 
-export async function trackLogin(login: TrackedLogin) {
+export async function trackLogin(login: TrackedLogin, previousInputId?: string) {
   await restored;
   const previous = tracked.get(login.source.tabId);
   if (!login.staged || Date.now() >= loginExpiresAt(login) ||
       (previous?.submittedAt ?? 0) > login.submittedAt) return false;
+  // A form handler can send its request before the trusted submit message
+  // reaches the worker. Transfer only requests belonging to that input draft.
+  if (!login.input && previous?.input && previous.id === previousInputId && !previous.result && !previous.destination &&
+      Date.now() < loginExpiresAt(previous) && sameSiteEpoch(previous.epoch, login.epoch) &&
+      previous.source.documentId === login.source.documentId && previous.source.formId === login.source.formId &&
+      previous.source.frameId === login.source.frameId && previous.source.origin === login.source.origin) {
+    const sameAction = previous.signature?.actionFingerprint === login.signature?.actionFingerprint;
+    login.ajaxRequests = previous.ajaxRequests?.filter((entry) => entry.startedAt !== undefined && entry.startedAt >= login.submittedAt)
+      .map((entry) => ({ ...entry, matchesAction: sameAction && entry.matchesAction, saveOfferPost: sameAction && entry.saveOfferPost }));
+    login.ajaxOverflow = previous.ajaxOverflow;
+  }
   if (!login.input && previous?.input && !previous.result &&
       previous.source.documentId === login.source.documentId && previous.signature?.formId === login.signature?.formId &&
       previous.epoch.revision === login.epoch.revision && login.actions.some((action) => previous.actions.includes(action))) {
@@ -200,6 +225,7 @@ export function linkedTransition(login: TrackedLogin, details: chrome.webNavigat
   start?: NavigationStart) {
   const qualifiers = details.transitionQualifiers;
   if (qualifiers.includes('from_address_bar') || qualifiers.includes('forward_back')) return;
+  if (!['link', 'form_submit', 'auto_subframe', 'manual_subframe'].includes(details.transitionType)) return;
   const from = login.destination ?? login.source;
   if (!start && login.attempt && login.attempt.from !== from.documentId) return;
   const attempt = start ?? login.attempt;
@@ -226,8 +252,8 @@ export function linkedTransition(login: TrackedLogin, details: chrome.webNavigat
       details.frameId === login.source.frameId && attempt && !login.input) {
     if (login.destination ? reported && report?.challenge : login.actions.includes(address)) return 'form';
   }
-  if (reported && !report?.nativeQuery && details.transitionType !== 'reload') return 'script';
+  if (reported && !report?.nativeQuery) return 'script';
   if (!login.destination && !login.input && details.frameId === from.frameId && login.attempt?.from === from.documentId &&
       attempt?.browserTime === login.attempt.browserTime && qualifiers.includes('client_redirect') &&
-      details.transitionType !== 'link' && details.transitionType !== 'reload') return 'script';
+      details.transitionType !== 'link') return 'script';
 }
