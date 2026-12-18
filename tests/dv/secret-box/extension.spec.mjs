@@ -15,7 +15,7 @@ const relatedSource = 'https://login.psl-fixture.test';
 const relatedTarget = 'https://accounts.psl-fixture.test';
 const matchingOrigins = [relatedSource, relatedTarget, 'https://profile.psl-fixture.test', 'https://different.psl-fixture.test',
   'https://profile.psl-fixture.test:444', 'https://second.github.io', 'https://two.alpha.ck', 'https://another.one.alpha.ck', 'https://two.www.ck',
-  'https://entry.realm-rank.test', 'https://empty.realm-rank.test', 'https://unmarked.fixture-user.test'];
+  'https://entry.realm-rank.test', 'https://empty.realm-rank.test', 'https://unmarked.fixture-user.test', 'https://opaque.example.test'];
 const master = 'fixture-master-password';
 let extensionDirectory;
 
@@ -29,6 +29,7 @@ const scriptLoginFields = '<input id="email" name="email" autocomplete="off"><in
   '<input id="pwd" name="password" type="password" autocomplete="new-password">';
 
 function loginHtml(style, outcome) {
+  if (style === 'shadow-probe') return '<button id="other">Learn more</button><textarea id="user"></textarea>';
   const next = outcome === 'fail'
     ? 'document.querySelector("#password").setAttribute("aria-invalid","true");' +
       'document.querySelector("#status").innerHTML = \'<span role="alert">Login failed</span>\''
@@ -308,16 +309,16 @@ async function choose(run, name) {
   await list.getByRole('button', { name: new RegExp(name, 'u') }).click();
 }
 
-browserTest('PARITY-032 prefers exact candidates and copies a successful PSL match without prompting', async ({ run }) => {
+browserTest('PARITY-032 keeps the longest domain match and saves a related-domain login after confirmation', async ({ run }) => {
   await run.unlock();
   await run.load({ style: 'native', origin: relatedTarget });
   await run.page.locator('#password').press('ArrowDown');
-  let hint = await run.waitForHint(accountsTitle, 'related-user');
-  await expect(hint.locator('.hint-accounts strong')).toHaveText(['exact-user', 'related-user']);
-  await expect(hint.getByRole('button', { name: /related-user/ })).toContainText(new URL(relatedSource).host);
+  let hint = await run.waitForHint(accountsTitle, 'exact-user');
+  await expect(hint.locator('.hint-accounts strong')).toHaveText(['exact-user']);
+  await expect(hint.getByText('related-user')).toHaveCount(0);
   await run.control.reload();
   const recommended = run.control.getByRole('region', { name: '当前站点的建议账号' });
-  await expect(recommended.locator('strong')).toHaveText(['Exact site account', 'Related site account']);
+  await expect(recommended.locator('strong')).toHaveText(['Exact site account']);
   await expect(run.control.getByRole('region', { name: '其他密码' })).toContainText('Alice personal');
 
   const target = 'https://profile.psl-fixture.test';
@@ -330,13 +331,16 @@ browserTest('PARITY-032 prefers exact candidates and copies a successful PSL mat
   await expect(run.page.locator('#password')).toHaveValue('fixture-R1!');
   await run.page.locator('#login').click();
   await expect(run.page).toHaveURL(target + '/done');
+  const save = await run.waitForHint(saveTitle, '保存登录信息');
+  expect((await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'related-user')).toHaveLength(1);
+  await save.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(save.getByText('已加密保存')).toBeVisible();
   await expect.poll(async () => (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'related-user')).toHaveLength(2);
   const { items } = await run.ask({ type: 'items' });
   const records = await Promise.all(items.filter(({ account }) => account === 'related-user')
     .map(({ id }) => run.ask({ type: 'detail', itemId: id })));
   expect(records.map(({ secret }) => secret.url).sort()).toEqual([relatedSource, target]);
   expect(records.every(({ secret }) => secret.password === 'fixture-R1!')).toBe(true);
-  await noSave(run);
 });
 
 browserTest('PARITY-033 isolates registered domains and preserves a weak match when the submitted password differs', async ({ run }) => {
@@ -409,6 +413,142 @@ browserTest('PARITY-035 uses HTML context and known usernames to resolve ambiguo
   await expect(save.getByRole('button', { name: '更新密码' })).toBeVisible();
 });
 
+browserTest('H1 hint messages wait for the hint page before posting to the iframe', async ({ run }) => {
+  await run.unlock();
+  const consoleMessages = [];
+  const pageErrors = [];
+  await run.page.addInitScript(() => {
+    window.__hintProbe = { ready: 0, queries: [] };
+    window.addEventListener('message', (event) => {
+      if (event.data?.type === 'secret-box-ready') window.__hintProbe.ready++;
+      else if (event.data?.type === '__hint_probe_query') {
+        window.__hintProbe.queries.push({ ready: window.__hintProbe.ready, revision: event.data.revision });
+      } else if (event.data?.type === 'secret-box-query') {
+        window.parent.postMessage({ type: '__hint_probe_query', revision: event.data.revision }, '*');
+      }
+    });
+  });
+  run.page.on('console', (message) => consoleMessages.push(message.text()));
+  run.page.on('pageerror', (error) => pageErrors.push(error.message));
+  await run.load({ style: 'native' });
+  await run.page.locator('#user').fill('al');
+  await run.page.locator('#user').press('ArrowDown');
+  const hint = await run.waitForHint(accountsTitle, 'alice');
+  await expect(hint.getByRole('button', { name: /bob/u })).toHaveCount(0);
+  await hint.getByRole('button', { name: /alice/u }).click();
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+  await expect.poll(async () => (await run.page.evaluate(() => window.__hintProbe)).queries.length).toBeGreaterThan(0);
+  const probe = await run.page.evaluate(() => window.__hintProbe);
+  expect(probe.ready).toBeGreaterThan(0);
+  expect(probe.queries.filter(({ ready }) => ready === 0)).toEqual([]);
+  await run.page.waitForTimeout(200);
+  expect(consoleMessages.filter((text) => /Failed to execute 'postMessage' on 'DOMWindow'/u.test(text))).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+async function contentScriptContext(cdp) {
+  const extensionContexts = [];
+  cdp.on('Runtime.executionContextCreated', ({ context }) => {
+    if (context.auxData?.type === 'isolated' && context.name === 'Secret Box') extensionContexts.push(context);
+  });
+  await cdp.send('Runtime.enable');
+  await expect.poll(() => extensionContexts.length).toBeGreaterThan(0);
+  return extensionContexts[0].id;
+}
+
+browserTest('SC03 field recheck handles context invalidation while probing the focused element', async ({ run }) => {
+  await run.unlock();
+  // No login candidates yet, so a mutation must recheck the focused element.
+  await run.load({ style: 'shadow-probe' });
+  await run.page.locator('#other').focus();
+  const errors = [];
+  run.page.on('pageerror', (error) => errors.push(error.stack ?? error.message));
+  const cdp = await run.context.newCDPSession(run.page);
+  try {
+    const contextId = await contentScriptContext(cdp);
+    async function evaluate(expression) {
+      const probe = await cdp.send('Runtime.evaluate', { contextId, expression, returnByValue: true });
+      expect(probe.exceptionDetails).toBeUndefined();
+      return probe.result.value;
+    }
+    await evaluate(`{
+      const frame = document.body.appendChild(document.createElement('iframe'));
+      const FrameError = frame.contentWindow.Error;
+      frame.remove();
+      const original = chrome.dom.openOrClosedShadowRoot;
+      const calls = window.shadowCalls = { mutation: 0, visible: 0 };
+      let returning = false;
+      function onVisibility() { returning = document.visibilityState === 'visible'; }
+      window.addEventListener('visibilitychange', onVisibility, true);
+      chrome.dom.openOrClosedShadowRoot = (element) => {
+        if (element === document.activeElement && element.id === 'other' && chrome.runtime.id) {
+          if (returning) {
+            calls.visible++;
+            throw new FrameError('Extension context invalidated.');
+          }
+          calls.mutation++;
+          throw new Error('Extension context invalidated.');
+        }
+        return original.call(chrome.dom, element);
+      };
+      window.restoreProbe = () => {
+        window.removeEventListener('visibilitychange', onVisibility, true);
+        chrome.dom.openOrClosedShadowRoot = original;
+        delete window.shadowCalls;
+        delete window.restoreProbe;
+      };
+      document.body.append(document.createElement('span'));
+    }`);
+    try {
+      await expect.poll(() => evaluate('window.shadowCalls.mutation')).toBeGreaterThan(0);
+      // Disable Playwright's focus override so switching tabs triggers a real visibility change.
+      const client = run.page._connection.toImpl(run.page).delegate._mainFrameSession._client;
+      await client.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+      await run.control.bringToFront();
+      await expect.poll(() => run.page.evaluate(() => document.visibilityState)).toBe('hidden');
+      await run.page.bringToFront();
+      await expect.poll(() => evaluate('window.shadowCalls.visible')).toBeGreaterThan(0);
+    } finally {
+      await evaluate('window.restoreProbe()');
+    }
+  } finally {
+    await cdp.detach();
+  }
+  await run.page.locator('#user').pressSequentially('alice');
+  await expect(run.page.locator('#user')).toHaveValue('alice');
+  expect(errors).toEqual([]);
+});
+
+browserTest('CI01 content script ignores invalidated extension APIs after the extension reloads', async ({ run }) => {
+  await run.unlock();
+  await run.load({ style: 'native' });
+  const pageErrors = [];
+  const consoleErrors = [];
+  run.page.on('pageerror', (error) => pageErrors.push(error.message));
+  run.page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
+  const cdp = await run.context.newCDPSession(run.page);
+  const contextId = await contentScriptContext(cdp);
+  await run.worker.evaluate(() => chrome.runtime.reload()).catch(() => undefined);
+  await expect.poll(async () => {
+    const result = await cdp.send('Runtime.evaluate', {
+      contextId, expression: 'chrome.runtime?.id ?? ""', returnByValue: true });
+    return result.result?.value;
+  }, { timeout: 15_000 }).toBe('');
+  await cdp.detach().catch(() => undefined);
+  await run.page.locator('#other').click();
+  await run.page.locator('#user').click();
+  await run.page.keyboard.type('alice', { delay: 20 });
+  await run.page.locator('#user').press('ArrowDown');
+  await run.page.keyboard.press('Tab');
+  await run.page.keyboard.type('fixture-secret', { delay: 20 });
+  await run.page.keyboard.press('Tab');
+  await run.page.waitForTimeout(500);
+  await expect(run.page.locator('#user')).toHaveValue('alice');
+  await expect(run.page.locator('#password')).toHaveValue('fixture-secret');
+  expect(pageErrors).toEqual([]);
+  expect(consoleErrors.filter((text) => /Extension context invalidated/u.test(text))).toEqual([]);
+});
+
 browserTest('PARITY-036 confirms toolbar fill against the focused subframe origin', async ({ run }) => {
   await run.unlock();
   await run.load({ origin: relatedTarget, style: 'manual-parent' });
@@ -449,7 +589,7 @@ browserTest('PARITY-037 does not use unmarked, search, or OTP inputs as a saved 
   expect((await run.ask({ type: 'detail', itemId: item.id })).secret.password).toBe('fixture-unmarked-password');
 });
 
-browserTest('PARITY-038 ranks the same PSL account for both filling and saving', async ({ run }) => {
+browserTest('PARITY-038 ranks the same PSL account for filling and offers a new login after a related fill', async ({ run }) => {
   await run.unlock();
   const { binding } = await run.ask({ type: 'state' });
   const { items } = await run.ask({ type: 'items' });
@@ -470,8 +610,13 @@ browserTest('PARITY-038 ranks the same PSL account for both filling and saving',
   await ranked.click();
   await expect(run.page.locator('#password')).toHaveValue('fixture-Preferred2!');
   await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, '保存登录信息');
+  expect((await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'ranked-user')).toHaveLength(2);
+  await save.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(save.getByText('已加密保存')).toBeVisible();
   await expect.poll(async () => (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'ranked-user')).toHaveLength(3);
-  await noSave(run);
+  const copy = (await run.ask({ type: 'items' })).items.find(({ name, account }) => name === new URL(origin).host && account === 'ranked-user');
+  expect((await run.ask({ type: 'detail', itemId: copy.id })).secret).toMatchObject({ url: origin, password: 'fixture-Preferred2!' });
 });
 
 browserTest('PARITY-039 preserves an in-form username and uses a marked PSL username only when missing', async ({ run }) => {
@@ -737,19 +882,21 @@ for (const outcome of ['script-clear', 'script-reset', 'clear-before', 'reset-be
   });
 }
 
-browserTest('PARITY-044 prioritizes a known password over an unrelated exact empty username', async ({ run }) => {
+browserTest('PARITY-044 empty username prefers an exact empty-username record from metadata', async ({ run }) => {
   await run.unlock();
   const origin = 'https://empty.realm-rank.test';
   await run.load({ origin, style: 'password-only' });
   await run.page.locator('#password').fill('fixture-Lower1!');
   await run.page.locator('#login').click();
-  await expect.poll(async () => (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'ranked-user')).toHaveLength(3);
+  const save = await run.waitForHint(saveTitle, '更新密码');
+  const exactEmpty = (await run.ask({ type: 'items' })).items.find(({ name }) => name === 'Empty username fixture');
+  await expect(save.locator('select')).toHaveValue(exactEmpty.id);
+  await save.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(() => run.tracked()).toBeUndefined();
   const { items } = await run.ask({ type: 'items' });
-  const exactEmpty = items.find(({ name }) => name === 'Empty username fixture');
-  const copy = items.find(({ name, account }) => name === new URL(origin).host && account === 'ranked-user');
+  expect(items.filter(({ account }) => account === 'ranked-user')).toHaveLength(2);
+  expect(items.filter(({ name }) => name === new URL(origin).host)).toHaveLength(0);
   expect((await run.ask({ type: 'detail', itemId: exactEmpty.id })).secret.password).toBe('fixture-ExactEmpty1!');
-  expect((await run.ask({ type: 'detail', itemId: copy.id })).secret.password).toBe('fixture-Lower1!');
-  await noSave(run);
 });
 
 const appleOrigin = 'https://idmsa.apple.com';
@@ -1243,7 +1390,7 @@ async function blockAppleSaves(run) {
   await run.worker.evaluate((key) => chrome.storage.local.set({ [key]: { blocked: true } }), key);
 }
 
-browserTest('APPLE-04 duplicate, dismissed update and blocked site leave the original item intact', async ({ run }) => {
+browserTest('APPLE-04 repeated submission, dismissed update and blocked site leave the original item intact', async ({ run }) => {
   test.setTimeout(75_000);
   await run.unlock();
   const apple = await appleFixture(run);
@@ -1253,9 +1400,10 @@ browserTest('APPLE-04 duplicate, dismissed update and blocked site leave the ori
   const before = await apple.items();
   await apple.submit(await apple.start('success', true));
   await apple.result();
-  await expect.poll(() => run.worker.evaluate(() => secretBoxLoginTrace.read().events.map(({ code }) => code)))
-    .toContain('credentials-duplicate');
-  await apple.quiet();
+  const repeat = await apple.offer(true);
+  await repeat.getByRole('button', { name: '关闭' }).click();
+  await expect.poll(() => repeat.isClosed()).toBe(true);
+  await noSave(run);
   await apple.submit(await apple.start(), 'typed', 'fixture-replacement');
   await apple.result();
   const hint = await apple.offer(true);
@@ -2417,12 +2565,16 @@ browserTest('DV-003 rejects synthetic and failed submissions; manual fallback st
   await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
 });
 
-browserTest('DV-004 unchanged credentials are suppressed', async ({ run }) => {
+browserTest('DV-004 manually typed saved credentials offer an update instead of a silent duplicate', async ({ run }) => {
   await run.unlock();
   await run.load();
   await run.fill('alice', secretFixtures.alice);
   await run.page.locator('#login').click();
   await expect(run.page.getByRole('link', { name: 'Sign out' })).toBeVisible();
+  const save = await run.waitForHint(saveTitle, '更新密码');
+  await expect(save.getByRole('button', { name: '更新密码' })).toBeVisible();
+  await save.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(async () => (await run.hints(saveTitle)).length).toBe(0);
   await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
   await noSave(run);
   const { items } = await run.ask({ type: 'items' });
@@ -2497,14 +2649,21 @@ browserTest('DV-007 locked classification and conditional writes', async ({ run 
   await run.load();
   await run.fill('alice', secretFixtures.alice);
   await run.page.locator('#login').click();
-  save = await run.waitForHint(saveTitle, '解锁以比较已有账号');
-  await expect(save.getByRole('button', { name: '保存登录信息' })).toHaveCount(0);
+  save = await run.waitForHint(saveTitle, '更新密码');
+  await expect(save.getByText('解锁以比较已有账号')).toHaveCount(0);
+  await expect(save.getByRole('button', { name: '解锁以更新密码' })).toBeVisible();
+  await expect(save.getByRole('button', { name: '更新密码', exact: true })).toHaveCount(0);
   const opened = run.context.waitForEvent('page');
-  await save.getByRole('button', { name: '解锁以比较已有账号' }).click();
+  await save.getByRole('button', { name: '解锁以更新密码' }).click();
   const popup = await opened;
   await popup.locator('input[type=password]').fill(master);
   await popup.getByRole('button', { name: '解锁', exact: true }).click();
   await expect.poll(async () => popup.isClosed()).toBe(true);
+  const resumed = await run.waitForHint(saveTitle, '更新密码');
+  await expect(resumed.getByRole('button', { name: '更新密码' })).toBeEnabled();
+  await resumed.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(async () => (await run.hints(saveTitle)).length).toBe(0);
+  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
   await noSave(run);
   await run.load();
   await run.fill('conflict', 'user-confirmed-password');
@@ -2533,6 +2692,9 @@ browserTest('DV-007 locked classification and conditional writes', async ({ run 
   await run.load();
   await run.fill('unreadable', 'unreadable-fixture-password');
   await run.page.locator('#login').click();
+  save = await run.waitForHint(saveTitle, '保存登录信息');
+  await save.getByRole('button', { name: '忽略' }).click();
+  await expect.poll(async () => (await run.hints(saveTitle)).length).toBe(0);
   await noSave(run);
   await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
   await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
@@ -2729,26 +2891,24 @@ browserTest('AUDIT-002 only successful staging can replace another form', async 
   expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret.password).toBe('accepted-form-value');
 });
 
-browserTest('AUDIT-009 finds an exact duplicate outside the preferred same-name record', async ({ run }) => {
+browserTest('AUDIT-009 manually typed saved credentials offer every exact same-name update candidate', async ({ run }) => {
   await run.unlock();
-  const { binding } = await run.ask({ type: 'state' });
   const before = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'duplicate');
-  const first = before.find(({ name }) => name === 'First duplicate');
-  const second = before.find(({ name }) => name === 'Second duplicate');
-  const useKey = (item) => 'account-used:' + binding.bindingId + ':' + item.id;
-  await run.worker.evaluate((key) => chrome.storage.local.set({ [key]: Date.now() + 1000 }), useKey(first));
   await run.load({ style: 'native' });
   await run.fill('duplicate', 'fixture-D2!');
   await run.page.locator('#login').click();
   await expect(run.page).toHaveURL(loginOrigin + '/done');
-  await expect.poll(() => run.worker.evaluate(async (key) => (await chrome.storage.local.get(key))[key], useKey(second)))
-    .toEqual(expect.any(Number));
-  await noSave(run);
+  const save = await run.waitForHint(saveTitle, '更新密码');
+  await expect(save.locator('select option:not([disabled])')).toHaveCount(2);
+  await expect(save.locator('select')).toHaveValue('');
+  await expect(save.getByRole('button', { name: '更新密码' })).toBeDisabled();
+  await save.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(() => run.tracked()).toBeUndefined();
   const after = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'duplicate');
   expect(after).toEqual(before);
 });
 
-browserTest('AUDIT-009 the old password identifies the exact same-name record to update', async ({ run }) => {
+browserTest('AUDIT-009 change-password offers every exact same-name record without an old-password preference', async ({ run }) => {
   await run.unlock();
   await run.load({ style: 'change' });
   const { items } = await run.ask({ type: 'items' });
@@ -2759,8 +2919,9 @@ browserTest('AUDIT-009 the old password identifies the exact same-name record to
   await run.page.locator('#confirm').fill('selected-change-fixture');
   await run.page.locator('#login').click();
   const hint = await run.waitForHint(saveTitle, '更新密码');
-  await expect(hint.locator('select')).toHaveValue(second.id);
-  await expect(hint.locator('select option:not([disabled])')).toHaveCount(1);
+  await expect(hint.locator('select option:not([disabled])')).toHaveCount(2);
+  await expect(hint.locator('select')).toHaveValue('');
+  await hint.locator('select').selectOption(second.id);
   await hint.getByRole('button', { name: '更新密码' }).click();
   await expect(hint.getByText('密码已更新')).toBeVisible();
   expect((await run.ask({ type: 'detail', itemId: first.id })).secret.password).toBe('fixture-D1!');
@@ -2859,7 +3020,7 @@ browserTest('PARITY-002 an input draft refreshes, clears and expires', async ({ 
   await run.page.locator('#password').evaluate((input) => { input.value = 'fixture-script-refresh'; });
   await expect.poll(async () => (await run.tracked())?.submittedAt).toBeGreaterThan(first.submittedAt);
   await run.page.locator('#password').fill(secretFixtures.alice);
-  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBe(loginOrigin);
   await run.page.locator('#password').fill('fixture-edited-again');
   await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBe(loginOrigin);
   await run.page.locator('#password').clear();
@@ -2927,7 +3088,7 @@ browserTest('G09 saving an account preserves another account’s dismissal count
   expect((await run.ask({ type: 'items' })).items.some((item) => [a, 'site-blocked-account'].includes(item.account))).toBe(false);
 });
 
-browserTest('G11 exact duplicate precedes the old-password match and a fresh password updates only B', async ({ run }) => {
+browserTest('G11 change-password lists exact duplicates and a fresh password updates only the chosen record', async ({ run }) => {
   await run.unlock();
   const pair = (await run.ask({ type: 'items' })).items.filter((item) => item.account === 'duplicate');
   expect(pair).toHaveLength(2);
@@ -2944,11 +3105,17 @@ browserTest('G11 exact duplicate precedes the old-password match and a fresh pas
   const detail = (item) => run.ask({ type: 'detail', itemId: item.id });
   const before = await Promise.all(pair.map(detail));
   await change('fixture-D1!');
-  await noSave(run);
+  const equal = await run.waitForHint(saveTitle, '更新密码');
+  await expect(equal.locator('select option:not([disabled])')).toHaveCount(2);
+  await expect(equal.locator('select')).toHaveValue('');
+  await equal.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(() => run.tracked()).toBeUndefined();
   expect(await Promise.all(pair.map(detail))).toEqual(before);
   await change('new-for-second-account');
   const prompt = await run.waitForHint(saveTitle, '更新密码');
-  await expect(prompt.locator('select')).toHaveValue(second.id);
+  await expect(prompt.locator('select option:not([disabled])')).toHaveCount(2);
+  await expect(prompt.locator('select')).toHaveValue('');
+  await prompt.locator('select').selectOption(second.id);
   await prompt.getByRole('button', { name: '更新密码' }).click();
   await expect(prompt.getByText('密码已更新')).toBeVisible();
   expect(await detail(first)).toEqual(before[pair.indexOf(first)]);
@@ -3852,8 +4019,8 @@ browserTest.describe('Chrome password autofill', () => {
       await seedNativeAccount(run.context, origin, account, password);
       await serveWidget(run, origin);
       const matching = async () => (await run.ask({ type: 'items' })).items.filter((item) => item.account === account);
-      const before = await matching();
-      for (const duplicate of [false, true]) {
+      for (let pass = 0; pass < 2; pass += 1) {
+        const before = await matching();
         await run.load({ origin });
         await expectNativeWidget(run, run.page, account, password);
         if (update) {
@@ -3861,19 +4028,15 @@ browserTest.describe('Chrome password autofill', () => {
           await run.page.locator('#login span').click();
         } else await run.page.locator('#password').press('Enter');
         await expect(run.page.getByText('Signed in')).toBeVisible();
-        if (duplicate) {
-          await noSave(run);
-          expect(run.saveFrames.size).toBe(0);
-        } else {
-          const hint = await run.waitForHint(saveTitle, account);
-          await expectHintCount(run, saveTitle, 1);
-          expect(await matching()).toEqual(before);
-          await hint.getByRole('button', { name: update ? '更新密码' : '保存登录信息' }).click();
-          await expect(hint.getByText(update ? '密码已更新' : '已加密保存')).toBeVisible();
-        }
+        const label = before.length ? '更新密码' : '保存登录信息';
+        const hint = await run.waitForHint(saveTitle, account);
+        await expectHintCount(run, saveTitle, 1);
+        expect(await matching()).toEqual(before);
+        await hint.getByRole('button', { name: label }).click();
+        await expect(hint.getByText(before.length ? '密码已更新' : '已加密保存')).toBeVisible();
         const saved = await matching();
         expect(saved).toHaveLength(1);
-        if (update) expect(saved[0].id).toBe(before[0].id);
+        if (before.length) expect(saved[0].id).toBe(before[0].id);
         expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret).toMatchObject({ url: origin, password });
       }
     }
@@ -4189,11 +4352,14 @@ browserTest('PARITY-006 username-first fills only the current step and preserves
   expect((await run.tracked()).signature.accountHash).toBeUndefined();
 });
 
-browserTest('PARITY-007 change-password uses the confirmed new field and an explicit match', async ({ run }) => {
+browserTest('PARITY-007 change-password uses the confirmed new field and a metadata-selected match', async ({ run }) => {
   await run.unlock();
-  await run.load({ style: 'change-no-user' });
+  const { binding } = await run.ask({ type: 'state' });
   const { items } = await run.ask({ type: 'items' });
   const alice = items.find((item) => item.account === 'alice');
+  await run.worker.evaluate(({ bindingId, id }) => chrome.storage.local.set({ ['account-used:' + bindingId + ':' + id]: Date.now() }),
+    { bindingId: binding.bindingId, id: alice.id });
+  await run.load({ style: 'change-no-user' });
   await run.page.locator('#password').fill(secretFixtures.alice);
   await run.page.locator('#fresh').fill('new-role-fixture');
   await run.page.locator('#confirm').fill('mismatch-fixture');
@@ -4201,8 +4367,8 @@ browserTest('PARITY-007 change-password uses the confirmed new field and an expl
   await run.page.locator('#confirm').fill('new-role-fixture');
   await run.page.locator('#login').click();
   const save = await run.waitForHint(saveTitle, '更新密码');
-  await expect(save.getByRole('button', { name: '更新密码' })).toBeDisabled();
-  await save.locator('select').selectOption(alice.id);
+  await expect(save.locator('select')).toHaveValue(alice.id);
+  await expect(save.getByRole('button', { name: '更新密码' })).toBeEnabled();
   await save.getByRole('button', { name: '更新密码' }).click();
   await expect(save.getByText('密码已更新')).toBeVisible();
   expect((await run.ask({ type: 'detail', itemId: alice.id })).secret.password).toBe('new-role-fixture');
@@ -4275,10 +4441,14 @@ browserTest('C07 review a preferred password-only update and authorize only the 
     await expect(run.page).toHaveURL(loginOrigin + '/done');
   };
   await submit('locked-password');
-  const locked = await run.waitForHint(saveTitle, '解锁以比较已有账号');
-  await expect(locked.locator('select')).toHaveCount(0);
-  await expect(locked.getByRole('button', { name: '更新密码' })).toHaveCount(0);
-  await locked.getByRole('button', { name: '忽略' }).click();
+  const locked = await run.waitForHint(saveTitle, '更新密码');
+  await expect(locked.getByText('解锁以比较已有账号')).toHaveCount(0);
+  await expect(locked.locator('select')).toHaveCount(1);
+  await expect(locked.locator('select option:not([disabled])')).toHaveCount(1);
+  await expect(locked.getByRole('button', { name: '解锁以更新密码' })).toBeVisible();
+  await expect(locked.getByRole('button', { name: '更新密码', exact: true })).toHaveCount(0);
+  await locked.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(async () => (await run.hints(saveTitle)).length).toBe(0);
   await run.unlock();
   const { binding } = await run.ask({ type: 'state' });
   const { items } = await run.ask({ type: 'items' });
@@ -4298,15 +4468,20 @@ browserTest('C07 review a preferred password-only update and authorize only the 
   await submit('chosen-password');
   const update = await run.waitForHint(saveTitle, '更新密码');
   await expectHintCount(run, saveTitle, 1);
+  await expect(update.locator('select option:not([disabled])')).toHaveCount(1);
   await expect(update.locator('select')).toHaveValue(alice.id);
-  await update.locator('select').selectOption(bob.id);
   await update.getByRole('button', { name: '更新密码' }).click();
   await expect(update.getByText('密码已更新')).toBeVisible();
-  expect(await detail(alice)).toEqual(original[0]);
-  expect(await detail(bob)).toMatchObject({ summary: { account: 'bob' }, secret: { password: 'chosen-password' } });
+  expect(await detail(alice)).toMatchObject({ summary: { account: 'alice' }, secret: { password: 'chosen-password' } });
+  expect(await detail(bob)).toEqual(original[1]);
   await submit('chosen-password');
+  const repeated = await run.waitForHint(saveTitle, '更新密码');
+  await expect(repeated.locator('select option:not([disabled])')).toHaveCount(1);
+  await expect(repeated.locator('select')).toHaveValue(alice.id);
+  await repeated.getByRole('button', { name: '保留原密码' }).click();
   await expect.poll(() => run.tracked()).toBeUndefined();
   await noSave(run);
+  const settled = (await run.ask({ type: 'items' })).items;
 
   const fingerprint = createHash('sha256').update(loginOrigin).digest('base64');
   await run.worker.evaluate((key) => chrome.storage.local.set({ [key]: { blocked: true } }),
@@ -4315,8 +4490,7 @@ browserTest('C07 review a preferred password-only update and authorize only the 
   await expect.poll(async () => (await run.tracked())?.hintId).toEqual(expect.any(String));
   await noSave(run);
   const after = (await run.ask({ type: 'items' })).items;
-  expect(after.map(({ id }) => id).sort()).toEqual(items.map(({ id }) => id).sort());
-  expect(after.filter((item) => item.id !== bob.id)).toEqual(items.filter((item) => item.id !== bob.id));
+  expect(after).toEqual(settled);
 });
 
 browserTest('PARITY-020 payment and identity fields do not replace the login credentials', async ({ run }) => {
@@ -4403,18 +4577,19 @@ browserTest('PARITY-022 a result form ignores extra password fields and checks s
   }
 });
 
-browserTest('PARITY-023 exact matches hide manual and automatic save prompts', async ({ run }) => {
+browserTest('PARITY-023 a metadata match keeps an update prompt instead of hiding it', async ({ run }) => {
   await run.unlock();
   await run.load({ style: 'native' });
   await run.fill('alice', 'changed-before-duplicate');
   await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBe(loginOrigin);
   await run.page.locator('#password').fill(secretFixtures.alice);
-  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
-  await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
-
+  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBe(loginOrigin);
   await run.page.locator('#login').click();
   await expect(run.page).toHaveURL(loginOrigin + '/done');
-  await noSave(run);
+  const save = await run.waitForHint(saveTitle, '更新密码');
+  await expect(save.getByRole('button', { name: '更新密码' })).toBeEnabled();
+  await save.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(() => run.tracked()).toBeUndefined();
   const { items } = await run.ask({ type: 'items' });
   expect(items.filter(({ account }) => account === 'alice')).toHaveLength(1);
 });
@@ -5694,13 +5869,18 @@ for (const outcome of ['signed-in', 'otp', 'neutral', 'previous-session', 'failu
     await expect(run.page.locator('form')).toHaveCount(0);
     const matchingItems = async () => (await run.ask({ type: 'items' })).items.filter((item) => item.account === account);
     if (outcome === 'signed-in') {
+      const save = await run.waitForHint(saveTitle, '保存登录信息');
+      expect(await matchingItems()).toHaveLength(1);
+      await save.getByRole('button', { name: '保存登录信息' }).click();
+      await expect(save.getByText('已加密保存')).toBeVisible();
       await expect.poll(matchingItems).toHaveLength(2);
       const copy = (await matchingItems()).find((item) => item.id !== original.id);
       expect((await run.ask({ type: 'detail', itemId: copy.id })).secret).toMatchObject({ url: origin, password: 'fixture-R1!' });
-      await noSave(run);
     } else if (exact) {
-      await expect.poll(() => run.worker.evaluate(async (key) => (await chrome.storage.local.get(key))[key], useKey))
-        .toEqual(expect.any(Number));
+      const save = await run.waitForHint(saveTitle, '更新密码');
+      await expect(save.getByRole('button', { name: '更新密码' })).toBeEnabled();
+      await save.getByRole('button', { name: '保留原密码' }).click();
+      await expect.poll(() => run.tracked()).toBeUndefined();
       await noSave(run);
     } else if (outcome === 'failure') {
       await expect.poll(() => run.tracked()).toBeUndefined();
@@ -5714,3 +5894,274 @@ for (const outcome of ['signed-in', 'otp', 'neutral', 'previous-session', 'failu
     expect((await run.ask({ type: 'detail', itemId: original.id })).secret.password).toBe(exact ? secretFixtures.alice : 'fixture-R1!');
   });
 }
+
+browserTest('MD01 unlocked classification reads metadata without decrypting secrets', async ({ run }) => {
+  test.setTimeout(60_000);
+  await run.unlock();
+  const origin = 'https://opaque.example.test';
+  await run.load({ origin, style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const list = await run.waitForHint(accountsTitle, 'opaque-user');
+  await expect(list.getByRole('button', { name: /opaque-user/u })).toHaveCount(1);
+  await run.fill('opaque-user', 'fixture-submitted-password');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, '更新密码');
+  await expect(save.locator('main')).toContainText('opaque-user');
+  await expect(save.getByRole('button', { name: '更新密码' })).toBeEnabled();
+  await save.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(() => run.tracked()).toBeUndefined();
+});
+
+browserTest('MD02 secrets decrypt only for the chosen fill, detail or confirmed update', async ({ run }) => {
+  test.setTimeout(60_000);
+  await run.unlock();
+  const origin = 'https://opaque.example.test';
+  await run.load({ origin, style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const list = await run.waitForHint(accountsTitle, 'opaque-writable');
+  await list.getByRole('button', { name: /opaque-writable/u }).click();
+  await expect(run.page.locator('#user')).toHaveValue('opaque-writable');
+  await expect(run.page.locator('#password')).toHaveValue('fixture-S2!');
+  const { items } = await run.ask({ type: 'items' });
+  const writable = items.find(({ account }) => account === 'opaque-writable');
+  const detail = await run.ask({ type: 'detail', itemId: writable.id });
+  expect(detail.secret.password).toBe('fixture-S2!');
+  await run.page.locator('#password').fill('');
+  await run.page.locator('#password').press('ArrowDown');
+  const again = await run.waitForHint(accountsTitle, 'opaque-user');
+  await again.getByRole('button', { name: /opaque-user/u }).click();
+  await expect.poll(async () => {
+    const active = await run.frame(accountsTitle);
+    return active ? await active.locator('[role=alert]').innerText().catch(() => '') : '';
+  }).toMatch(/失败|条目/u);
+  await expect(run.page.locator('#password')).toHaveValue('');
+});
+
+browserTest('MD04 ordinary login classifies update or new from metadata without comparing passwords', async ({ run }) => {
+  test.setTimeout(75_000);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await run.fill('alice', secretFixtures.alice);
+  await run.page.locator('#login').click();
+  const exact = await run.waitForHint(saveTitle, '更新密码');
+  await expect(exact.getByRole('button', { name: '更新密码' })).toBeEnabled();
+  await exact.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(() => run.tracked()).toBeUndefined();
+
+  const target = 'https://different.psl-fixture.test';
+  await run.load({ origin: target, style: 'native' });
+  await run.fill('related-user', 'fixture-R1!');
+  await run.page.locator('#login').click();
+  const related = await run.waitForHint(saveTitle, '保存登录信息');
+  expect((await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'related-user')).toHaveLength(1);
+  await related.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(related.getByText('已加密保存')).toBeVisible();
+  await expect.poll(async () => (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'related-user')).toHaveLength(2);
+
+  await run.load({ origin: 'https://empty.realm-rank.test', style: 'password-only' });
+  const emptyItem = (await run.ask({ type: 'items' })).items.find(({ name }) => name === 'Empty username fixture');
+  await run.page.locator('#password').fill('fixture-Lower1!');
+  await run.page.locator('#login').click();
+  const empty = await run.waitForHint(saveTitle, '更新密码');
+  await expect(empty.locator('select')).toHaveValue(emptyItem.id);
+  await empty.getByRole('button', { name: '保留原密码' }).click();
+  expect((await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'ranked-user')).toHaveLength(2);
+});
+
+browserTest('MD05 unchanged extension-filled credentials are treated as already saved', async ({ run }) => {
+  test.setTimeout(75_000);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await choose(run, 'Alice personal');
+  await expect(run.page.locator('#user')).toHaveValue('alice');
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+  await run.page.locator('#login').click();
+  await expect(run.page.getByRole('link', { name: 'Sign out' })).toBeVisible();
+  await noSave(run);
+  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+
+  await run.load({ style: 'password-only' });
+  await run.page.locator('#password').press('ArrowDown');
+  const passwordHint = await run.waitForHint(accountsTitle, 'Alice personal');
+  await passwordHint.getByRole('button', { name: /Alice personal/u }).click();
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+  await run.page.locator('#login').click();
+  await expect(run.page.getByRole('link', { name: 'Sign out' })).toBeVisible();
+  await noSave(run);
+  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+
+  await run.load({ style: 'prefilled' });
+  await run.page.locator('#password').click();
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+  await run.page.locator('#login').click();
+  await expect(run.page.getByRole('link', { name: 'Sign out' })).toBeVisible();
+  await noSave(run);
+  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+
+  await run.load({ style: 'native' });
+  await choose(run, 'Alice personal');
+  await expect(run.page.locator('#user')).toHaveValue('alice');
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+  await run.page.locator('#password').fill('edited-after-fill');
+  await run.page.locator('#login').click();
+  const edited = await run.waitForHint(saveTitle, '更新密码');
+  await expect(edited.getByRole('button', { name: '更新密码', exact: true })).toBeEnabled();
+  await edited.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(() => run.tracked()).toBeUndefined();
+
+  await run.load({ style: 'native' });
+  await choose(run, 'Alice personal');
+  await expect(run.page.locator('#user')).toHaveValue('alice');
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+  await run.page.locator('#password').evaluate((input) => { input.value = 'script-rewritten'; });
+  await run.page.locator('#login').click();
+  const rewritten = await run.waitForHint(saveTitle, '更新密码');
+  await expect(rewritten.getByRole('button', { name: '更新密码', exact: true })).toBeEnabled();
+  await rewritten.getByRole('button', { name: '保留原密码' }).click();
+  expect((await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'alice')).toHaveLength(1);
+});
+
+browserTest('MD06 change-password offers a related-domain same-username record as update candidate', async ({ run }) => {
+  test.setTimeout(60_000);
+  await run.unlock();
+  const { items } = await run.ask({ type: 'items' });
+  const related = items.find(({ account, name }) => account === 'related-user' && name === 'Related site account');
+  await run.load({ origin: relatedTarget, style: 'change' });
+  await run.page.locator('#user').fill('related-user');
+  await run.page.locator('#password').fill('fixture-old-password');
+  await run.page.locator('#fresh').fill('fixture-new-password');
+  await run.page.locator('#confirm').fill('fixture-new-password');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, '更新密码');
+  await expect(save.locator('select')).toHaveValue(related.id);
+  await expect(save.locator('select option:checked')).toContainText('login.psl-fixture.test');
+  await save.getByRole('button', { name: '更新密码' }).click();
+  await expect(save.getByText('密码已更新')).toBeVisible();
+  const updated = await run.ask({ type: 'detail', itemId: related.id });
+  expect(updated.secret).toMatchObject({ url: relatedSource, password: 'fixture-new-password', note: 'fixture note' });
+
+  await run.load({ origin: relatedTarget, style: 'native' });
+  await run.fill('related-user', 'fixture-new-password');
+  await run.page.locator('#login').click();
+  const fresh = await run.waitForHint(saveTitle, '保存登录信息');
+  await expect(fresh.getByRole('button', { name: '保存登录信息' })).toBeVisible();
+  await fresh.getByRole('button', { name: '忽略' }).click();
+});
+
+browserTest('MD07 locked classification matches metadata rules and unlocks only to write the update', async ({ run }) => {
+  test.setTimeout(75_000);
+  await run.load({ style: 'native' });
+  await run.fill('locked-new-account', 'locked-new-password');
+  await run.page.locator('#login').click();
+  let save = await run.waitForHint(saveTitle, 'locked-new-account');
+  await save.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(save.getByText('已加密保存')).toBeVisible();
+
+  await run.load({ style: 'native' });
+  await run.fill('alice', secretFixtures.alice);
+  await run.page.locator('#login').click();
+  save = await run.waitForHint(saveTitle, '更新密码');
+  await expect(save.getByText('解锁以比较已有账号')).toHaveCount(0);
+  await expect(save.getByRole('button', { name: '解锁以更新密码' })).toBeVisible();
+  await expect(save.getByRole('button', { name: '更新密码', exact: true })).toHaveCount(0);
+  const opened = run.context.waitForEvent('page');
+  await save.getByRole('button', { name: '解锁以更新密码' }).click();
+  const popup = await opened;
+  await popup.locator('input[type=password]').fill(master);
+  await popup.getByRole('button', { name: '解锁', exact: true }).click();
+  await expect.poll(async () => popup.isClosed()).toBe(true);
+  const resumed = await run.waitForHint(saveTitle, '更新密码');
+  await expect(resumed.getByRole('button', { name: '更新密码' })).toBeEnabled();
+  const alice = (await run.ask({ type: 'items' })).items.find(({ account }) => account === 'alice');
+  await resumed.locator('select').selectOption(alice.id);
+  await resumed.getByRole('button', { name: '更新密码' }).click();
+  await expect(resumed.getByText('密码已更新')).toBeVisible();
+  expect((await run.ask({ type: 'detail', itemId: alice.id })).secret.password).toBe(secretFixtures.alice);
+});
+
+browserTest('MD08 saving a new login never decrypts existing secrets', async ({ run }) => {
+  test.setTimeout(60_000);
+  await run.unlock();
+  const origin = 'https://opaque.example.test';
+  await run.load({ origin, style: 'native' });
+  await run.fill('opaque-new-account', 'opaque-new-password');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, '保存登录信息');
+  await save.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(save.getByText('已加密保存')).toBeVisible();
+  const { items } = await run.ask({ type: 'items' });
+  const saved = items.find(({ account }) => account === 'opaque-new-account');
+  expect((await run.ask({ type: 'detail', itemId: saved.id })).secret).toMatchObject({ url: origin, password: 'opaque-new-password' });
+  expect(items.find(({ account }) => account === 'opaque-user')).toBeDefined();
+});
+
+browserTest('LD02 suggestions keep only the longest domain match tier', async ({ run }) => {
+  test.setTimeout(60_000);
+  await run.unlock();
+  await run.load({ origin: relatedTarget, style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  let hint = await run.waitForHint(accountsTitle, 'exact-user');
+  await expect(hint.locator('.hint-accounts strong')).toHaveText(['exact-user']);
+  await expect(hint.getByText('related-user')).toHaveCount(0);
+  const exactRecord = (await run.ask({ type: 'items' })).items.find(({ account }) => account === 'exact-user');
+  const state = await run.ask({ type: 'state', captureTarget: true });
+  expect(state.toolbarAccounts).toEqual([exactRecord.id]);
+
+  await run.load({ origin: 'https://profile.psl-fixture.test', style: 'native' });
+  await run.page.waitForTimeout(400);
+  await expect(run.page.locator('#password')).toHaveValue('');
+  await expect(run.page.locator('#user')).toHaveValue('');
+  await run.page.locator('#password').press('ArrowDown');
+  hint = await run.waitForHint(accountsTitle, 'related-user');
+  const relatedButton = hint.getByRole('button', { name: /related-user/u });
+  await expect(relatedButton).toHaveCount(1);
+  await expect(relatedButton).toContainText('login.psl-fixture.test');
+});
+
+browserTest('LD03 save classification keeps Chrome rules instead of the suggestion longest-match filter', async ({ run }) => {
+  test.setTimeout(60_000);
+  await run.unlock();
+  await run.load({ origin: relatedTarget, style: 'native' });
+  await run.fill('related-user', 'ordinary-related-login');
+  await run.page.locator('#login').click();
+  const fresh = await run.waitForHint(saveTitle, '保存登录信息');
+  expect((await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'related-user')).toHaveLength(1);
+  await fresh.getByRole('button', { name: '忽略' }).click();
+  await expect.poll(() => run.tracked()).toBeUndefined();
+
+  const related = (await run.ask({ type: 'items' })).items.find(({ account, name }) => account === 'related-user' && name === 'Related site account');
+  await run.load({ origin: relatedTarget, style: 'change' });
+  await run.page.locator('#user').fill('related-user');
+  await run.page.locator('#password').fill('fixture-old-password');
+  await run.page.locator('#fresh').fill('fixture-change-password');
+  await run.page.locator('#confirm').fill('fixture-change-password');
+  await run.page.locator('#login').click();
+  const change = await run.waitForHint(saveTitle, '更新密码');
+  await expect(change.locator('select')).toHaveValue(related.id);
+  await change.getByRole('button', { name: '保留原密码' }).click();
+
+  await run.load({ origin: 'https://different.psl-fixture.test', style: 'password-only' });
+  await run.page.locator('#password').fill('only-related-password');
+  await run.page.locator('#login').click();
+  const emptyRelated = await run.waitForHint(saveTitle, '保存登录信息');
+  await expect(emptyRelated.getByRole('button', { name: '保存登录信息' })).toBeVisible();
+  await emptyRelated.getByRole('button', { name: '忽略' }).click();
+});
+
+browserTest('LD04 prepared usernames follow the longest-match filter', async ({ run }) => {
+  test.setTimeout(60_000);
+  await run.unlock();
+  await run.load({ origin: relatedTarget, style: 'native' });
+  await run.page.locator('form').evaluate((form) => {
+    form.outerHTML = '<form method="post" action="/done">' +
+      '<input id="first" name="entry_a" value="related-user">' +
+      '<input id="second" name="workspace" value="other-value">' +
+      '<input id="password" type="password" autocomplete="current-password" required>' +
+      '<button id="login">Log in</button></form>';
+  });
+  await run.page.locator('#password').fill('prepared-filter-fixture');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'other-value');
+  await expect(save.locator('main')).not.toContainText('related-user');
+  await save.getByRole('button', { name: '忽略' }).click();
+});

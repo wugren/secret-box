@@ -1,26 +1,23 @@
-type Match = { id: string; account: string; sourceOrigin?: string; passwordMatches: boolean; previousPasswordMatches: boolean };
+type MatchTarget = { id: string; account: string; sourceOrigin?: string };
 
-// Both lists are in suggestion priority order. Only the best record per name
-// may supply a weak match, but an exact duplicate can occur anywhere.
-export function updateTarget<T extends Match>(ordered: T[], best: T[], account: string,
-  usernameEdited: boolean, changingPassword: boolean): {
-    matchedId?: string; weakMatch?: T; choices: T[]; preferredUpdateId?: string;
-  } {
-  const exact = ordered.filter(({ sourceOrigin }) => !sourceOrigin);
-  const sameAccount = exact.filter((entry) => entry.account === account);
-  const inferAccount = !account && !usernameEdited;
-  const knownPassword = inferAccount ? exact.filter((entry) => entry.previousPasswordMatches) : [];
-  if (inferAccount && !knownPassword.length) {
-    const prior = best.find((entry) => entry.sourceOrigin && entry.previousPasswordMatches);
-    if (prior) return prior.passwordMatches ? { weakMatch: prior, choices: [] } : { choices: [prior] };
+// Chromium 158 GetMatchForUpdating without password comparison: an exact-origin
+// record with the submitted username is an update candidate; a related-domain
+// (public-suffix) record only qualifies for password-change submissions. An
+// empty, unedited username falls back to an exact empty-username record, then
+// the first candidate in priority order. `ordered` is ordered by exact origin
+// first, then recent use, update time and username.
+export function updateTarget<T extends MatchTarget>(ordered: T[], account: string, usernameEdited: boolean,
+  changingPassword: boolean): { choices: T[]; preferredUpdateId?: string } {
+  if (!account && !usernameEdited) {
+    const exact = ordered.filter((entry) => !entry.sourceOrigin);
+    const empty = exact.find((entry) => entry.account === '');
+    const chosen = empty ?? exact[0];
+    return chosen ? { choices: [chosen], preferredUpdateId: chosen.id } : { choices: [] };
   }
-  const direct = knownPassword.length ? knownPassword : sameAccount;
-  const fallback = inferAccount && !direct.length;
-  const candidates = fallback ? exact : direct;
-  const preferred = fallback ? exact[0] : undefined;
-  const duplicate = preferred ? (preferred.passwordMatches ? preferred : undefined) : direct.find((entry) => entry.passwordMatches);
-  if (duplicate) return { matchedId: duplicate.id, choices: [] };
-  const previous = changingPassword ? candidates.filter((entry) => entry.previousPasswordMatches) : [];
-  const weakMatch = best.find((entry) => entry.sourceOrigin && entry.account === account && entry.passwordMatches);
-  return { weakMatch, choices: previous.length ? previous : candidates, preferredUpdateId: preferred?.id };
+  const usernameMatch = ordered.find((entry) => entry.account === account);
+  if (!usernameMatch) return { choices: [] };
+  if (usernameMatch.sourceOrigin) {
+    return changingPassword ? { choices: [usernameMatch], preferredUpdateId: usernameMatch.id } : { choices: [] };
+  }
+  return { choices: ordered.filter((entry) => !entry.sourceOrigin && entry.account === account) };
 }

@@ -886,7 +886,7 @@ async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omi
       }
       if (confirmation.kind !== 'hint') {
         if (!offerLocation && confirmation.kind === 'duplicate' && confirmation.itemId) void markAccountUsed(login.epoch, confirmation.itemId);
-        const code = confirmation.kind === 'copied' ? 'credentials-copied' : confirmation.kind === 'generated' ? 'generated-password-saved' :
+        const code = confirmation.kind === 'generated' ? 'generated-password-saved' :
           confirmation.kind === 'duplicate' ? 'credentials-duplicate' : 'confirmation-unavailable';
         recordLoginTrace(result.tabId, code);
         return await discardLogin(login, saved);
@@ -1372,6 +1372,7 @@ async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chro
     const staged = await vault<boolean>({ type: 'submission-stage', target: submitted.source, epoch: submitted.epoch, stepAccount,
       submission: { id: message.id, submittedAt: message.submittedAt, credentials: message.credentials, usernameStep: submitted.usernameStep,
         generatedId: typeof message.generatedId === 'string' && message.generatedId.length === 36 ? message.generatedId : undefined,
+        filledItemId: typeof message.filledItemId === 'string' && message.filledItemId.length === 36 ? message.filledItemId : undefined,
         actions: submitted.actions, input: submitted.input, currentPassword: message.currentPassword,
         newPasswordOnly: message.newPasswordOnly === true,
         onlyForFallback: submitted.onlyForFallback } }, saved.binding).catch((error: unknown) => {

@@ -60,6 +60,12 @@ MODULE_SUITES: dict[str, dict[str, list[list[str]]]] = {
         "integration": [],
         "all": [["npm", "run", "build"]],
     },
+    "extension": {
+        "unit": [["node", "--test", "tests/unit/shadow-root.test.mjs"]],
+        "dv": [[sys.executable, "tests/dv/secret-box/run.py", "extension", "--grep", "SC03 |CI01 "]],
+        "integration": [],
+        "all": [["node", "--test", "tests/unit/shadow-root.test.mjs"]],
+    },
     # PIKG metadata and packaging; doctor validates app.json/pikg.json and the web payload.
     "packaging": {
         "unit": [["npm", "run", "pikg:doctor"]],

@@ -242,8 +242,7 @@ export function Hint() {
   const saved = result?.state === 'saved';
   const unknown = result?.state === 'unknown';
   const updates = saveView?.action === 'update';
-  const needsUnlock = saveView?.action === 'unlock';
-  const unavailable = saveView?.action === 'unavailable';
+  const lockedUpdate = updates && !saveView?.canEditPassword;
   function submit(mode: SaveMode) {
     const itemId = mode === 'update' ? selection : undefined;
     void act(() => save(mode, itemId));
@@ -331,12 +330,11 @@ export function Hint() {
             </option>)}
           </select>
         </label>}
-        {needsUnlock && !unknown && <button className="link" disabled={busy}
+        {lockedUpdate && !unknown && <button className="link" disabled={busy}
           onClick={verifyClick(() => void act(async () => {
             await ask({ type: 'hint-unlock', hintId });
             if (window.parent === window) window.close();
-          }))}>解锁以比较已有账号</button>}
-        {unavailable && !unknown && <p role="status" className="notice error">部分保险箱条目暂时无法读取。</p>}
+          }))}>解锁以更新密码</button>}
         <div className="actions">
           {saveView.action === 'new' && !result && <button className="link" disabled={busy}
             onClick={verifyClick(() => void dismiss('never'))}>此站点不再自动询问</button>}
@@ -347,9 +345,7 @@ export function Hint() {
             onClick={verifyClick(() => { if (result.retry) submit(result.retry); })}>
               {result.retry === 'update' ? '重试更新' : '重试保存'}
             </button> :
-            unavailable ? <button className="button primary" disabled={busy}
-              onClick={verifyClick(() => void act(refresh))}>重试读取</button> :
-            !needsUnlock && <button className="button primary"
+            !lockedUpdate && <button className="button primary"
               disabled={busy || accountEdit !== undefined || (updates && !selection)}
               onClick={verifyClick(() => submit(updates ? 'update' : 'new'))}>
               {updates ? '更新密码' : '保存登录信息'}

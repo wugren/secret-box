@@ -321,7 +321,17 @@ export function unownedRegion(control: Element): Element | ShadowRoot | null {
 }
 
 export function shadowRootOf(element: Element): ShadowRoot | null {
-  return element.shadowRoot ?? (element instanceof HTMLElement ? chrome.dom?.openOrClosedShadowRoot(element) ?? null : null);
+  if (element.shadowRoot) return element.shadowRoot;
+  if (!(element instanceof HTMLElement)) return null;
+  try {
+    if (!chrome.runtime?.id) return null;
+    return chrome.dom?.openOrClosedShadowRoot(element) ?? null;
+  } catch (error) {
+    // Errors from another frame need not inherit from this window's Error.
+    if (typeof error === 'object' && error !== null && 'message' in error &&
+        error.message === 'Extension context invalidated.') return null;
+    throw error;
+  }
 }
 
 export function focusedElement(root: Document | ShadowRoot): Element | null {

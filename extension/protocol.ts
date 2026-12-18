@@ -55,7 +55,7 @@ export type LoginSignature = { action?: string; actionFingerprint?: string; form
 export type LoginSubmission = { id: string; submittedAt: number; credentials: Credentials;
   actions: string[]; input?: boolean; previousInputId?: string; navigationOnly?: boolean;
   currentPassword?: string; newPasswordOnly?: boolean; signature?: LoginSignature; onlyForFallback?: boolean;
-  usernameStep?: 'marked'; generatedId?: string; scriptSubmit?: boolean; childEntry?: string; widgetSubmission?: boolean };
+  usernameStep?: 'marked'; generatedId?: string; filledItemId?: string; scriptSubmit?: boolean; childEntry?: string; widgetSubmission?: boolean };
 export type PromptEdit = Partial<Credentials>;
 export type LoginOutcome = 'authenticated' | 'login-form' | 'submitted';
 export type SaveOfferState = 'ready' | 'waiting' | 'failed' | 'retry';
@@ -89,7 +89,7 @@ export const loginPageTraceCodes = [
 ] as const;
 export type LoginPageTraceCode = typeof loginPageTraceCodes[number];
 export type SubmissionConfirmation = { kind: 'hint'; id: string } |
-  { kind: 'duplicate' | 'copied' | 'generated'; itemId?: string } | { kind: 'unavailable' | 'manual-pending' };
+  { kind: 'duplicate' | 'generated'; itemId?: string } | { kind: 'unavailable' | 'manual-pending' };
 
 export function navigationAddress(value: string) {
   try {
@@ -162,7 +162,7 @@ export type HintState = { type: 'secret-box-state'; revision: number; hasSuggest
 
 export type HintView =
   | { kind: 'accounts'; accounts: RankedAccountChoice[]; canGenerate?: boolean }
-  | { kind: 'save'; account: string; origin: string; action: 'new' | 'update' | 'unlock' | 'unavailable' | 'none';
+  | { kind: 'save'; account: string; origin: string; action: 'new' | 'update' | 'none';
       updates: AccountChoice[]; preferredUpdateId?: string; canEditPassword?: boolean; result?: SaveResult; trackDismissal?: boolean; saveOffer?: true;
       presentationExpiresAt?: number };
 

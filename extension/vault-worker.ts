@@ -2,10 +2,10 @@ import { newUuid, sealRecord, verifyPublicKeyFingerprint } from '../shared/vault
 import { VaultError } from '../shared/vault/errors';
 import { buildSecret, buildSummary } from '../shared/vault/items';
 import { VaultSession } from '../shared/vault/session';
-import { itemIdFromBinding } from '../shared/vault/storage';
 import type { VaultStorage, WriteConditions } from '../shared/vault/storage';
 import type { ItemContainer, PasswordInput } from '../shared/vault/types';
 import { originOf, passwordOriginMatch } from './credential-origin';
+import { selectLongestOriginMatches } from './origin-match';
 import type {
   AccountChoice, AutomaticFillChoice, Binding, Credentials, FillDecision, HintView, PasswordDetail, PopupItems, RankedAccountChoice, Result, SaveMode, SaveResult, SiteEpoch, Target,
   VaultCommand, VaultPolicy, VaultRequest, VaultSessionReset,
@@ -19,14 +19,14 @@ type PreparedWrite = { record: ItemContainer; conditions: WriteConditions };
 type HintAccount = AutomaticFillChoice;
 type GeneratedDraft = { id: string; target: Target; epoch: SiteEpoch; account: string; password: string;
   expiresAt: number; prepared: PreparedWrite };
-type AutomaticSave = { weakMatch: HintAccount } | { generated: GeneratedDraft };
+type AutomaticSave = { generated: GeneratedDraft };
 
 interface Pending {
   id: string;
   target: Target;
   credentials: Credentials;
   currentPassword?: string;
-  newPasswordOnly?: boolean;
+  filledItemId?: string;
   onlyForFallback?: boolean;
   succeeded?: boolean;
   usernameEdited?: boolean;
@@ -178,18 +178,6 @@ async function verifyCurrentSession(current: VaultSession) {
   if (current !== session || current.isLocked) throw new Error('保险箱已锁定');
 }
 
-function passwordItems(current: VaultSession) {
-  return current.summaries.filter((item) => item.type === 'password' && !item.deleted);
-}
-
-async function readDetail(current: VaultSession, id: string): Promise<Omit<PasswordDetail, 'recordVersion'>> {
-  const summary = passwordItems(current).find((item) => item.id === id);
-  if (!summary) throw new Error('条目已变化，请重新选择');
-  const secret = await current.openSecret(id, { cache: false });
-  if (secret.type !== 'password') throw new Error('所选条目不是密码');
-  return { summary, secret };
-}
-
 async function prioritizeAccounts<T extends HintAccount>(accounts: T[], epoch: SiteEpoch): Promise<T[]> {
   if (accounts.length < 2) return accounts;
   const keys = accounts.map(({ id }) => accountUseKey(epoch.bindingId, id));
@@ -234,60 +222,43 @@ async function suggestionAccounts(accounts: HintAccount[], epoch: SiteEpoch) {
   })];
 }
 
-async function matches(current: VaultSession, pending: Pending) {
-  await current.loadList({ cleanup: false });
+async function currentSiteMetadata() {
+  let { pointer, items } = await siteAccountMetadata();
+  const currentPointer = await (await authorizedStorage()).readPointer();
+  if (pointer?.objId !== currentPointer?.objId || pointer?.version !== currentPointer?.version) {
+    accountMetadata = undefined;
+    ({ pointer, items } = await siteAccountMetadata());
+    if (pointer?.objId !== currentPointer?.objId || pointer?.version !== currentPointer?.version) {
+      throw new VaultError('conflict', '保险箱状态已变化，请重新打开账号建议');
+    }
+  }
+  return items;
+}
+
+async function matches(pending: Pending): Promise<{ matchedId?: string; choices: HintAccount[]; preferredUpdateId?: string }> {
   const account = pending.credentials.account.trim();
-  const previousPassword = pending.newPasswordOnly ? undefined : pending.currentPassword ?? pending.credentials.password;
-  const entries: (HintAccount & { passwordMatches: boolean; previousPasswordMatches: boolean })[] = [];
-  for (const summary of passwordItems(current)) {
-    if (account && account !== summary.account) continue;
-    const recordVersion = current.recordVersion(summary.id);
-    if (!recordVersion) continue;
-    const { secret } = await readDetail(current, summary.id);
-    const source = originOf(secret.url);
+  const entries: HintAccount[] = [];
+  for (const { metadata, recordVersion } of await currentSiteMetadata()) {
+    const source = originOf(metadata.url);
     const originMatch = passwordOriginMatch(pending.target.origin, source);
     if (!source || !originMatch || (originMatch === 'psl' && !siteEpoch(policy, source))) continue;
-    const { id, name, account: username, tag } = summary;
-    entries.push({ id, name, account: username, tag, recordVersion, updatedAt: summary.updated_at,
-      sourceOrigin: originMatch === 'psl' ? source : undefined, passwordMatches: secret.password === pending.credentials.password,
-      previousPasswordMatches: secret.password === previousPassword });
+    entries.push({ id: metadata.id, name: metadata.name, account: metadata.account, tag: metadata.tag, recordVersion,
+      updatedAt: metadata.updated_at, sourceOrigin: originMatch === 'psl' ? source : undefined });
   }
   const ordered = await prioritizeAccounts(entries, pending.epoch);
-  return updateTarget(ordered, bestPerUsername(ordered), account, !!pending.usernameEdited, !!pending.currentPassword);
+  if (pending.filledItemId) {
+    const filled = ordered.find((entry) => entry.id === pending.filledItemId && !entry.sourceOrigin &&
+      (entry.account === account || !account));
+    if (filled) return { matchedId: filled.id, choices: [] as HintAccount[] };
+  }
+  return updateTarget(ordered, account, !!pending.usernameEdited, !!pending.currentPassword);
 }
 
-async function needsUnlockForSave(storage: VaultStorage, pending: Pending) {
-  if (!pending.credentials.account.trim()) return true;
-  const pointer = await storage.readPointer();
-  if (!pointer) return true;
-  const bindings = await storage.listItemBindings(pointer.value.generation);
-  for (const item of bindings) {
-    const stored = await storage.readContainer(pointer.value.generation, itemIdFromBinding(item), item.version).catch((error: unknown) => {
-      if (error instanceof VaultError && ['not_found', 'invalid_envelope'].includes(error.code)) return undefined;
-      throw error;
-    });
-    if (!stored) return true;
-    const { value } = stored;
-    if (value.container_version !== 2) return true;
-    const { metadata } = value;
-    if (!metadata.deleted && metadata.account === pending.credentials.account.trim() &&
-        passwordOriginMatch(pending.target.origin, originOf(metadata.url))) return true;
-  }
-  const current = await storage.readPointer();
-  return current?.version !== pointer.version || current.objId !== pointer.objId;
-}
-
-async function classify(pending: Pending): Promise<{ action: 'new' | 'update' | 'unlock' | 'unavailable' | 'none';
-  updates: HintAccount[]; matchedId?: string; weakMatch?: HintAccount; preferredUpdateId?: string }> {
-  if (!session || session.isLocked || Date.now() >= expiresAt) {
-    const needsUnlock = await needsUnlockForSave(await authorizedStorage(), pending);
-    return { action: needsUnlock ? 'unlock' : 'new', updates: [] };
-  }
-  const current = await unlockedSession();
-  const { matchedId, choices, weakMatch, preferredUpdateId } = await matches(current, pending);
-  await verifyCurrentSession(current);
-  if (!matchedId && current.loadIssues.length) return { action: 'unavailable', updates: [] };
-  return { action: matchedId ? 'none' : choices.length ? 'update' : 'new', updates: choices, matchedId, weakMatch, preferredUpdateId };
+async function classify(pending: Pending): Promise<{ action: 'new' | 'update' | 'none';
+  updates: HintAccount[]; matchedId?: string; preferredUpdateId?: string }> {
+  const { matchedId, choices, preferredUpdateId } = await matches(pending);
+  if (matchedId) return { action: 'none', updates: [] };
+  return { action: choices.length ? 'update' : 'new', updates: choices, preferredUpdateId };
 }
 
 function accountChoice({ id, name, account, tag, sourceOrigin }: HintAccount): AccountChoice {
@@ -347,44 +318,19 @@ function hintFor(target: Target, epoch: SiteEpoch, pending?: Pending, focusId?: 
 async function siteAccounts(origin: string, automatic = false): Promise<HintAccount[]> {
   const unlocked = session && !session.isLocked && Date.now() < expiresAt;
   if (automatic && !unlocked) return [];
-  function choiceFor(summary: AccountChoice & { updated_at: string }, recordVersion: string, url: string): HintAccount | null {
-    const source = originOf(url);
-    if (!source) return null;
+  const candidates: Array<{ item: HintAccount; source: string }> = [];
+  for (const { metadata, recordVersion } of await currentSiteMetadata()) {
+    const source = originOf(metadata.url);
+    if (!source) continue;
     const match = passwordOriginMatch(origin, source);
-    if (!match || (match === 'psl' && (automatic || !siteEpoch(policy, source)))) return null;
-    return { ...accountChoice({ ...summary, recordVersion }), recordVersion, updatedAt: summary.updated_at,
-      sourceOrigin: match === 'psl' ? source : undefined };
+    if (!match || (match === 'psl' && (automatic || !siteEpoch(policy, source)))) continue;
+    candidates.push({
+      item: { id: metadata.id, name: metadata.name, account: metadata.account, tag: metadata.tag, recordVersion,
+        updatedAt: metadata.updated_at, sourceOrigin: match === 'psl' ? source : undefined },
+      source,
+    });
   }
-  let { pointer, items } = await siteAccountMetadata();
-  const currentPointer = await (await authorizedStorage()).readPointer();
-  if (pointer?.objId !== currentPointer?.objId || pointer?.version !== currentPointer?.version) {
-    accountMetadata = undefined;
-    ({ pointer, items } = await siteAccountMetadata());
-    if (pointer?.objId !== currentPointer?.objId || pointer?.version !== currentPointer?.version) {
-      throw new VaultError('conflict', '保险箱状态已变化，请重新打开账号建议');
-    }
-  }
-  const accounts = items.flatMap(({ metadata, recordVersion }) => {
-    const choice = choiceFor(metadata, recordVersion, metadata.url);
-    return choice ? [choice] : [];
-  });
-  if (unlocked) {
-    const current = await unlockedSession();
-    await current.loadList({ cleanup: false });
-    if (automatic && current.loadIssues.length) return [];
-    const listed = new Set(items.map(({ metadata }) => metadata.id));
-    for (const summary of passwordItems(current)) {
-      if (listed.has(summary.id)) continue;
-      const recordVersion = current.recordVersion(summary.id);
-      const { secret } = await readDetail(current, summary.id);
-      const choice = recordVersion && choiceFor(summary, recordVersion, secret.url);
-      if (choice) accounts.push(choice);
-    }
-    await verifyCurrentSession(current);
-    return accounts;
-  }
-  await authorizedStorage();
-  return accounts;
+  return selectLongestOriginMatches(origin, candidates);
 }
 
 async function hintView(hint: Hint): Promise<HintView> {
@@ -412,6 +358,7 @@ function clearPending(id: number) {
     pending.credentials.password = '';
     pending.credentials.account = '';
     pending.currentPassword = undefined;
+    pending.filledItemId = undefined;
     pending.sealed = undefined;
   }
   pendingByTab.delete(id);
@@ -454,11 +401,10 @@ async function authorizeWrite(hint: Hint, expected: number, automatic: boolean) 
   checkPending(hint, expected);
 }
 
-async function prepareNew(storage: VaultStorage, pending: Pick<Pending, 'target' | 'credentials'>,
-  account = pending.credentials.account): Promise<PreparedWrite> {
+async function prepareNew(storage: VaultStorage, pending: Pick<Pending, 'target' | 'credentials'>): Promise<PreparedWrite> {
   const { keyring } = await readKeyring(storage);
   const input: PasswordInput = {
-    type: 'password', name: new URL(pending.target.origin).hostname, account,
+    type: 'password', name: new URL(pending.target.origin).hostname, account: pending.credentials.account,
     password: pending.credentials.password, url: pending.target.origin, note: '', tag: '',
   };
   return {
@@ -518,13 +464,13 @@ async function writePrepared(storage: VaultStorage, prepared: PreparedWrite, pen
 
 async function prepareUpdate(pending: Pending, choice: HintAccount): Promise<PreparedWrite> {
   const current = await unlockedSession();
+  await current.loadList({ cleanup: false });
   const { summary, secret } = await current.readCurrentItem(choice.id, choice.recordVersion);
   if (summary.deleted || secret.type !== 'password' || summary.account !== choice.account) throw new Error('条目已修改，请重新确认');
   const source = originOf(secret.url);
   if (source !== pending.target.origin &&
-      !(source && choice.sourceOrigin === source && siteEpoch(policy, source) && secret.password === pending.currentPassword &&
+      !(source && choice.sourceOrigin === source && siteEpoch(policy, source) && !!pending.currentPassword &&
         passwordOriginMatch(pending.target.origin, source) === 'psl')) throw new Error('条目已修改，请重新确认');
-  if (secret.password === pending.credentials.password) throw new Error('凭据已保存，无需再次写入');
   return current.prepareUpdate(summary.id, {
     type: 'password', name: summary.name, tag: summary.tag, account: pending.credentials.account || choice.account,
     password: pending.credentials.password, url: secret.url, note: secret.note,
@@ -534,8 +480,7 @@ async function prepareUpdate(pending: Pending, choice: HintAccount): Promise<Pre
 async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: AutomaticSave): Promise<SaveResult> {
   const pending = hint.pending;
   if (!pending) throw new Error('没有可保存的登录信息');
-  const weakMatch = automatic && 'weakMatch' in automatic ? automatic.weakMatch : undefined;
-  const generated = automatic && 'generated' in automatic ? automatic.generated : undefined;
+  const generated = automatic?.generated;
   if (pending.result?.state === 'saved') return pending.result;
   if (pending.result?.state === 'unknown' && pending.mode !== mode) {
     throw new Error('请先核对上次提交结果');
@@ -546,8 +491,7 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
     // The storage method has captured its conditional pointer by this point.
     const current = await classify(pending);
     if (current.action !== mode || (mode === 'update' && !current.updates.some((choice) =>
-      choice.id === pending.sealed?.record.item_id)) || (weakMatch &&
-      (current.weakMatch?.id !== weakMatch.id || current.weakMatch.recordVersion !== weakMatch.recordVersion))) {
+      choice.id === pending.sealed?.record.item_id))) {
       throw new VaultError('conflict', '已有账号或保险箱状态已变化，请重新确认');
     }
     await authorizeWrite(hint, expected, !!automatic);
@@ -559,17 +503,16 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
   pending.mode = mode;
   try {
     checkPending(hint, expected);
+    accountMetadata = undefined;
     const storage = await authorizedStorage();
     let prepared = pending.sealed;
     if (!prepared) {
       const { action, updates } = await classify(pending);
-      if (action === 'unlock') throw new Error('请先解锁保险箱');
-      if (action === 'unavailable') throw new Error('部分保险箱条目暂时无法读取，请重试');
       if (action === 'none') throw new Error('凭据已保存，无需再次写入');
       if (mode === 'new') {
         if (action !== 'new') throw new Error('账号已存在，请重新确认');
         prepared = generated && generated.account === pending.credentials.account
-          ? generated.prepared : await prepareNew(storage, pending, weakMatch?.account);
+          ? generated.prepared : await prepareNew(storage, pending);
       } else {
         const choice = updates.find(({ id }) => id === itemId);
         if (!choice || hint.versions?.get(choice.id) !== choice.recordVersion) throw new Error('条目已修改，请重新确认');
@@ -581,6 +524,7 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
     pending.result = await writePrepared(storage, prepared, pending, beforeCommit, mode);
     accountMetadata = undefined;
   } catch (error) {
+    accountMetadata = undefined;
     const unknown = error instanceof VaultError && error.code === 'uncertain_state';
     const retry = pending.result?.state === 'unknown';
     pending.result = unknown || retry
@@ -611,11 +555,10 @@ async function handle(command: VaultCommand): Promise<unknown> {
     case 'state': {
       const pending = command.tabId === undefined ? undefined : pendingByTab.get(command.tabId);
       if (!pending || pending.expiresAt <= Date.now()) return { expiresAt };
-      const current = session;
       const credentials = pending.credentials;
-      const duplicate = !pending.result && current && !current.isLocked && Date.now() < expiresAt &&
+      const duplicate = !pending.result && Date.now() < expiresAt &&
         (await classify(pending).catch(() => undefined))?.action === 'none' &&
-        current === session && !current.isLocked && Date.now() < expiresAt && pending.credentials === credentials;
+        Date.now() < expiresAt && pending.credentials === credentials;
       const pendingTab = !duplicate && pendingByTab.get(pending.target.tabId) === pending &&
         pending.expiresAt > Date.now() && pending.result?.state !== 'saved'
         ? { tabId: pending.target.tabId, origin: pending.target.origin } : undefined;
@@ -706,9 +649,12 @@ async function handle(command: VaultCommand): Promise<unknown> {
     }
     case 'submission-stage': {
       const { target, epoch, submission, stepAccount } = command;
-      const { id, submittedAt, input, currentPassword, newPasswordOnly, onlyForFallback } = submission;
+      const { id, submittedAt, input, currentPassword, onlyForFallback } = submission;
       const credentials = stepAccount === undefined ? submission.credentials : { ...submission.credentials, account: stepAccount };
       const expires = submittedAt + (input ? INPUT_TTL : HINT_TTL);
+      const filledItemId = typeof submission.filledItemId === 'string' &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(submission.filledItemId)
+        ? submission.filledItemId : undefined;
       const currentAttempt = () => staging.has(command) && sameSiteEpoch(epoch, siteEpoch(policy, target.origin)) &&
         Date.now() < expires && (pendingByTab.get(target.tabId)?.createdAt ?? 0) <= submittedAt;
       if (!Number.isFinite(submittedAt) || !validLoginCredentials(credentials, currentPassword) || !currentAttempt()) return false;
@@ -717,7 +663,7 @@ async function handle(command: VaultCommand): Promise<unknown> {
         if (!currentAttempt()) return false;
       }
       clearPending(target.tabId);
-      const pending: Pending = { id, credentials, currentPassword, newPasswordOnly, onlyForFallback, target, epoch,
+      const pending: Pending = { id, credentials, currentPassword, filledItemId, onlyForFallback, target, epoch,
         accountBeforeStep: submission.usernameStep ? submission.credentials.account : undefined,
         generatedId: submission.generatedId, createdAt: submittedAt, expiresAt: expires };
       pendingByTab.set(target.tabId, pending);
@@ -790,10 +736,9 @@ async function handle(command: VaultCommand): Promise<unknown> {
         return command.type === 'submission-matches-saved' ? false : { kind: 'unavailable' };
       }
       if (command.type === 'submission-matches-saved') {
-        if (pending.onlyForFallback || pending.result || pending.promptEdited || !session || session.isLocked) return false;
-        const { action, weakMatch } = await classify(pending);
-        return pendingByTab.get(target.tabId) === pending && Date.now() < pending.expiresAt &&
-          (action === 'none' || (action === 'new' && !!weakMatch));
+        if (pending.onlyForFallback || pending.result || pending.promptEdited) return false;
+        const { action } = await classify(pending);
+        return pendingByTab.get(target.tabId) === pending && Date.now() < pending.expiresAt && action === 'none';
       }
       const { saveOffer } = command;
       if (pending.onlyForFallback && !command.manual) return { kind: 'unavailable' };
@@ -801,9 +746,8 @@ async function handle(command: VaultCommand): Promise<unknown> {
       const manualHint = command.activeManualHintId && hints.get(command.activeManualHintId);
       if (!command.manual && ((manualHint && manualHint.pending === pending && !manualHint.browser && manualHint.expiresAt > Date.now()) ||
           ((command.paypalVerifiedReturn || saveOffer) && (pending.result || pending.promptEdited)))) return { kind: 'manual-pending' };
-      const { action, matchedId, weakMatch } = await classify(pending);
+      const { action, matchedId } = await classify(pending);
       if (pendingByTab.get(target.tabId) !== pending || Date.now() >= pending.expiresAt) return { kind: 'unavailable' };
-      if (action === 'unavailable') return { kind: 'unavailable' };
       if (action === 'none') {
         if (pendingByTab.get(target.tabId) === pending) clearTab(target.tabId);
         return { kind: 'duplicate', itemId: matchedId };
@@ -812,12 +756,11 @@ async function handle(command: VaultCommand): Promise<unknown> {
       pending.succeeded = true;
       const id = hintFor(target, epoch, pending, undefined, true);
       const generated = generatedFor(pending);
-      const automatic = generated ? { generated } : weakMatch ? { weakMatch } : undefined;
-      if (action === 'new' && automatic && command.allowAutomatic && !command.manual && !pending.promptEdited && !pending.result) {
-        const result = await save(getHint(id), 'new', undefined, automatic);
+      if (action === 'new' && generated && command.allowAutomatic && !command.manual && !pending.promptEdited && !pending.result) {
+        const result = await save(getHint(id), 'new', undefined, { generated });
         if (result.state === 'saved') {
-          if (generated) generatedDrafts.delete(generated.id);
-          return { kind: generated ? 'generated' : 'copied' };
+          generatedDrafts.delete(generated.id);
+          return { kind: 'generated' };
         }
       }
       return { kind: 'hint', id };

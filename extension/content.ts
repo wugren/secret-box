@@ -40,6 +40,7 @@ interface Hint {
   shadow: ShadowRoot;
   iframe: HTMLIFrameElement;
   epoch: SiteEpoch;
+  ready?: boolean;
   heldUntil?: number;
   target?: LoginTarget;
   anchor?: HTMLInputElement;
@@ -328,6 +329,7 @@ function controlForm(element: Element) {
 }
 
 function attach() {
+  if (!chrome.runtime?.id) return;
   function directLoginFrame() {
     return window.parent !== window && window.top === window.parent && !!window.frameElement &&
       parent.location.origin === location.origin;
@@ -473,6 +475,9 @@ function attach() {
   let userEdited = new WeakSet<HTMLInputElement>();
   let editValues = new WeakMap<HTMLInputElement, string>();
   let filledValues = new WeakMap<HTMLInputElement, string>();
+  const savedFills = new WeakMap<Element | ShadowRoot, {
+    itemId: string; account: string; password: string; accountField: HTMLInputElement | null; passwordField: HTMLInputElement;
+  }>();
   let fillObservations = new WeakMap<HTMLInputElement, 'recorded' | 'ineligible'>();
   type FillStep = 'username' | 'password';
   type NativeFill = {
@@ -658,8 +663,14 @@ function attach() {
     current.host.style.setProperty('top', `${top}px`, 'important');
   }
 
+  function postHintMessage(current: Hint, message: HintQuery | { type: 'secret-box-focus'; hintId: string; last: boolean } |
+    { type: 'secret-box-refresh'; hintId: string }) {
+    if (!current.ready) return;
+    current.iframe.contentWindow?.postMessage(message, extensionOrigin);
+  }
+
   function sendQuery(current: Hint) {
-    if (current.query) current.iframe.contentWindow?.postMessage(current.query, extensionOrigin);
+    if (current.query) postHintMessage(current, current.query);
   }
 
   function queryHint(current: Hint, prefix: string) {
@@ -672,7 +683,7 @@ function attach() {
 
   function display(id: string, epoch: SiteEpoch, target: LoginTarget, anchor: HTMLInputElement,
     prefix: string, expiresAt: number) {
-    if (!document.documentElement) return;
+    if (!chrome.runtime?.id || !document.documentElement) return;
     if (hint?.id === id) return;
     close();
     const host = document.createElement('div');
@@ -686,7 +697,6 @@ function attach() {
       color-scheme:light;`;
     host.style.setProperty('visibility', 'hidden', 'important');
     const current: Hint = { id, host, shadow, iframe, epoch, target, anchor, expiresAt };
-    iframe.addEventListener('load', () => { if (hint === current) sendQuery(current); });
     shadow.appendChild(iframe);
     document.documentElement.appendChild(host);
     hint = current;
@@ -2448,7 +2458,7 @@ function attach() {
           input.value.length <= maximumSuggestionLength && caretAtEnd(input) && unchanged(hint.target)) {
         event.preventDefault();
         hint.iframe.focus();
-        hint.iframe.contentWindow?.postMessage({ type: 'secret-box-focus', hintId: hint.id, last: event.key === 'ArrowUp' }, extensionOrigin);
+        postHintMessage(hint, { type: 'secret-box-focus', hintId: hint.id, last: event.key === 'ArrowUp' });
       } else void suggest(input, 'arrow').catch(() => undefined);
     } else if ((event.key === 'Tab' || (!input && event.key === ' ')) &&
         !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey) {
@@ -2675,9 +2685,18 @@ function attach() {
     const generatedId = generated?.password === credentials.password && generated.password === passwordField.value &&
       generated.route === routeRevision && (!target.confirmation || target.confirmation.value === generated.password)
       ? generated.id : undefined;
+    const saved = savedFills.get(target.region);
+    const savedAccount = saved && (target.account
+      ? credentials.account === saved.account && target.account.value === saved.account &&
+        (saved.accountField === target.account || saved.accountField === null)
+      : credentials.account === saved.account || credentials.account === '');
+    const filledItemId = saved && savedAccount && saved.passwordField === passwordField &&
+      saved.passwordField.value === saved.password && credentials.password === saved.password
+      ? saved.itemId : undefined;
     const staged = ask<boolean>({ type: fromInput ? 'site-input' : 'site-submit', formId: target.id, id, submittedAt, credentials,
       previousInputId: !input && submission?.input && submission.target.id === target.id ? submission.id : undefined,
       actions, currentPassword, newPasswordOnly: !!target.newPassword && !target.password, epoch, navigationOnly, usernameStep, generatedId,
+      filledItemId,
       scriptSubmit: submitter instanceof HTMLAnchorElement, childEntry, widgetSubmission: !!binding,
       onlyForFallback: target.onlyForFallback || credentials.password.length <= 1,
       signature: {
@@ -2741,6 +2760,7 @@ function attach() {
     const current = hint;
     if (!current || event.source !== current.iframe.contentWindow || event.origin !== extensionOrigin) return;
     if (event.data?.type === 'secret-box-ready') {
+      current.ready = true;
       sendQuery(current);
     } else if (event.data?.type === 'secret-box-unavailable') {
       close();
@@ -2889,6 +2909,8 @@ function attach() {
       if (field?.isConnected && target.url === location.href) notifyFieldEdited(field);
     }
     if (automaticFill === current && unchanged(target) && target.password.value === credentials.password) {
+      savedFills.set(target.region, { itemId: message.itemId, account: credentials.account, password: credentials.password,
+        accountField: account, passwordField: target.password });
       track(target.password, 'autofill');
       refreshInputCandidate(locateInput(target.password, 'saving'), target.password);
     }
@@ -2911,7 +2933,7 @@ function attach() {
   }
 
   async function fill(formId: string, credentials: Credentials, expiresAt: number, hintId?: string,
-    grantId?: string): Promise<boolean> {
+    grantId?: string, itemId?: string): Promise<boolean> {
     const target = hintId ? hintTarget(formId, hintId) : toolbarTarget;
     if (!target || target.id !== formId || filling || (hintId && !hint?.hasSuggestions)) return false;
     automaticFill = undefined;
@@ -2948,6 +2970,10 @@ function attach() {
         }
       }
       if (!valid() || fields.some(([field, value]) => field && field.value !== value)) return false;
+      if (password && itemId) {
+        savedFills.set(target.region, { itemId, account: credentials.account, password: credentials.password,
+          accountField: account, passwordField: password });
+      }
       if (hintId && password && current?.anchor?.type === 'password') acceptedPasswordFields.set(target.region, password);
       const filled = password ?? account;
       if (filled) {
@@ -3070,7 +3096,7 @@ function attach() {
           break;
         }
         void (message.automatic ? fillAutomatically(message)
-          : fill(message.formId, message.credentials, message.expiresAt, message.hintId, message.grantId))
+          : fill(message.formId, message.credentials, message.expiresAt, message.hintId, message.grantId, message.itemId))
           .then(respond, () => respond(false));
         return true;
       case 'generation-target': {
@@ -3137,7 +3163,7 @@ function attach() {
         if (hint?.id === message.hintId) {
           if (hint.anchor?.isConnected && !hint.shadow.activeElement) hint.anchor.focus();
           hint.heldUntil = undefined;
-          hint.iframe.contentWindow?.postMessage({ type: 'secret-box-refresh', hintId: hint.id }, extensionOrigin);
+          postHintMessage(hint, { type: 'secret-box-refresh', hintId: hint.id });
         }
         respond(hint?.id === message.hintId);
         break;

@@ -50,6 +50,8 @@ async function setup() {
     ['Empty username fixture', '', 'fixture-ExactEmpty1!', 'https://empty.realm-rank.test'],
     ['Toolbar rotating record', 'rotating-user', 'fixture-Old1!', 'https://change.fixture.test'],
     ['PayPal Developer record', 'paypal-attribution@example.test', 'valid-fixture-password', 'https://developer.paypal.com'],
+    ['Opaque secret account', 'opaque-user', 'fixture-S1!', 'https://opaque.example.test'],
+    ['Opaque writable account', 'opaque-writable', 'fixture-S2!', 'https://opaque.example.test'],
   ];
   function latest(id: string) {
     const record = records.get(id)?.at(-1);
@@ -69,7 +71,12 @@ async function setup() {
     const id = account === 'unreadable' ? unreadableId : account === 'rotating-user' ? rotatingId : newUuid();
     const summary = buildSummary(id, input);
     if (name === 'Preferred ranked match') summary.updated_at = '2026-01-01T00:00:00.000Z';
-    append(await sealRecord(keyring, summary, buildSecret(input)));
+    const record = await sealRecord(keyring, summary, buildSecret(input));
+    if (name === 'Opaque secret account' && record.container_version === 2) {
+      const ciphertext = record.secret.ciphertext;
+      record.secret = { ...record.secret, ciphertext: (ciphertext[0] === 'A' ? 'B' : 'A') + ciphertext.slice(1) };
+    }
+    append(record);
   }
   let conflictExercised = false;
   let toolbarReads = 0;
@@ -160,6 +167,10 @@ export class ZoneAccess {
         return async (...args: unknown[]) => {
           if (unreadable && property === 'readContainer' && args[1] === unreadableId) {
             throw new VaultError('not_found', 'fixture record temporarily unavailable');
+          }
+          if (unreadable && property === 'listPasswordMetadata') {
+            const rows = await data.then((fixture) => fixture.listPasswordMetadata());
+            return rows.filter((row) => row.metadata.id !== unreadableId);
           }
           const fixture = await data;
           const method = fixture[property as keyof typeof fixture] as (...values: unknown[]) => unknown;
