@@ -61,10 +61,10 @@ MODULE_SUITES: dict[str, dict[str, list[list[str]]]] = {
         "all": [["npm", "run", "build"]],
     },
     "extension": {
-        "unit": [["node", "--test", "tests/unit/shadow-root.test.mjs"]],
-        "dv": [[sys.executable, "tests/dv/secret-box/run.py", "extension", "--grep", "SC03 |CI01 "]],
+        "unit": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs"]],
+        "dv": [[sys.executable, "tests/dv/secret-box/run.py", "extension-all", "--grep", "SC03 |CI01 |H01 |DV-008 |RT02 |H1 |A0[124] manage passwords|Compact prompt|Save panel T0[12356]|popup access"]],
         "integration": [],
-        "all": [["node", "--test", "tests/unit/shadow-root.test.mjs"]],
+        "all": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs"]],
     },
     # PIKG metadata and packaging; doctor validates app.json/pikg.json and the web payload.
     "packaging": {

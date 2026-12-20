@@ -42,7 +42,7 @@ function fixtureToken(subject) {
   ].join('.');
 }
 
-async function openApp(page, session, pointerStatus) {
+async function openApp(page, session, pointerStatus, pointerReady) {
   const bucketCalls = [];
   const bucketRequests = [];
   await page.route('**/*', async (route) => {
@@ -70,6 +70,7 @@ async function openApp(page, session, pointerStatus) {
       return route.fulfill({ json: { ...reply, sys: [sys[0]] } });
     }
     if (url.pathname === pointerPath) {
+      await pointerReady;
       return route.fulfill({ json: pointer });
     }
     if (url.pathname === '/') {
@@ -90,22 +91,37 @@ const pointerHead = {
   authorized: true,
 };
 
+async function expectItemRecovery(page) {
+  await page.getByRole('button', { name: 'Recover an item' }).click();
+  await expect(page.getByRole('dialog', { name: 'Recover an item' })).toBeVisible();
+}
+
 test('a desktop account session opens setup for a missing pointer', async ({ page }) => {
   const { bucketCalls, bucketRequests } = await openApp(page, identity, 'no_such_key');
   await expect(page.getByRole('heading', { name: 'Create vault' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Sign in to BuckyOS' })).toHaveCount(0);
   expect(bucketCalls).toEqual([pointerHead]);
   expect(bucketRequests).toEqual([]);
+  await expectItemRecovery(page);
 });
 
 test('a desktop account session opens the master-password prompt for an existing pointer', async ({ page }) => {
-  const { bucketCalls, bucketRequests } = await openApp(page, identity, 'present');
+  const pending = Promise.withResolvers();
+  const { bucketCalls, bucketRequests } = await openApp(page, identity, 'present', pending.promise);
+  const recovery = page.getByRole('button', { name: 'Recover an item' });
+  await expect(page.getByText('Checking identity and vault status…')).toBeVisible();
+  await expect(recovery).toHaveCount(0);
+  pending.resolve();
   await expect(page.getByPlaceholder('Enter master password')).toBeVisible();
+  await expect(recovery).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Unlock vault' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Sign in to BuckyOS' })).toHaveCount(0);
   await expect(page.locator('.notice.error')).toHaveCount(0);
   expect(bucketCalls).toEqual([pointerHead]);
   expect(bucketRequests).toEqual([{ method: 'GET', path: pointerPath }]);
+  await page.getByPlaceholder('Enter master password').fill('fixture-password');
+  await page.getByRole('button', { name: 'Unlock vault' }).click();
+  await expect.poll(() => bucketCalls[1]).toEqual(pointerHead);
 });
 
 test('a missing bucket surfaces a storage failure instead of setup', async ({ page }) => {
@@ -123,5 +139,6 @@ for (const [label, session] of [['anonymous', null], ['external', external]]) {
     await expect(page.getByLabel('Master password', { exact: true })).toHaveCount(0);
     expect(bucketCalls).toEqual([]);
     expect(bucketRequests).toEqual([]);
+    await expectItemRecovery(page);
   });
 }

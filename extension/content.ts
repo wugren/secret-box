@@ -4,6 +4,7 @@ import { activeInput, authenticationVisible, focusedElement, formExited, hasAuto
   visibleLoginPasswords, visibleLoginUsernames, visibleText, visibleVerificationInputs } from './login-fields';
 import type { CredentialFields, ParseMode } from './login-fields';
 import { isPayPalAccountDashboard, isPayPalAccountLogin, isPayPalAuthenticationPage, readDeclaredAuth } from './declared-auth';
+import { savePanelUrl } from './save-panel';
 import { ask, HINT_TTL, INPUT_TTL, isPayPalDeveloperDashboard, MINIMUM_GENERATED_PASSWORD_LENGTH, navigationAddress, navigationFingerprint,
   paypalAccountFingerprint, sameSiteEpoch, textFingerprint, USERNAME_TTL,
   validLoginCredentials, validPreviousUsername } from './protocol';
@@ -47,6 +48,15 @@ interface Hint {
   query?: HintQuery;
   hasSuggestions?: boolean;
   expiresAt?: number;
+}
+
+interface SavePanel {
+  id: string;
+  host: HTMLDivElement;
+  iframe: HTMLIFrameElement;
+  height: number;
+  timer: number;
+  ready: (shown: boolean) => void;
 }
 
 interface Submission {
@@ -328,8 +338,80 @@ function controlForm(element: Element) {
   return element.closest('form');
 }
 
+function runtimeCall<T>(call: (runtime: typeof chrome.runtime, id: string) => T): T | undefined {
+  try {
+    const runtime = chrome.runtime;
+    const id = runtime?.id;
+    if (!id) return;
+    return call(runtime, id);
+  } catch (error) {
+    // A reload can invalidate the context after the ID check, even across frames.
+    if (typeof error === 'object' && error !== null && 'message' in error &&
+        error.message === 'Extension context invalidated.') return;
+    throw error;
+  }
+}
+
+function panelMounted({ host, iframe }: SavePanel) {
+  return host.parentElement === document.documentElement && iframe.isConnected && !!iframe.contentWindow;
+}
+
+function panelVisible(panel: SavePanel) {
+  const { host, iframe, height } = panel;
+  if (!height || document.visibilityState !== 'visible' || !panelMounted(panel)) return false;
+  const viewport = document.compatMode === 'BackCompat' ? document.body : document.documentElement;
+  const rect = host.getBoundingClientRect();
+  if (!viewport || rect.width < 1 || rect.height < 1 ||
+      Math.abs(rect.top - 16) > 1 || Math.abs(viewport.clientWidth - rect.right - 16) > 1 ||
+      Math.abs(rect.width - Math.min(360, viewport.clientWidth - 32)) > 1 ||
+      Math.abs(rect.height - Math.min(height, viewport.clientHeight - 32)) > 1) return false;
+  for (const element of [document.documentElement, host, iframe]) {
+    const style = getComputedStyle(element);
+    if (element.inert || style.visibility !== 'visible' || style.opacity !== '1' ||
+        style.filter !== 'none' || style.clipPath !== 'none' || style.maskImage !== 'none') return false;
+  }
+  // Closed shadow descendants are retargeted to the host in the outer document.
+  const frame = iframe.getBoundingClientRect();
+  for (const x of [0.1, 0.5, 0.9]) {
+    for (const y of [0.1, 0.5, 0.9]) {
+      if (document.elementFromPoint(frame.left + x * frame.width, frame.top + y * frame.height) !== host) return false;
+    }
+  }
+  return true;
+}
+
+async function checkPanelVisibility(panel: SavePanel) {
+  // Some browsers conservatively mark animated elements as obscured.
+  await Promise.all(panel.iframe.getAnimations().map((animation) => animation.finished));
+  if (!panelVisible(panel)) return false;
+  // Hit testing alone misses overlays with pointer-events:none. Take a fresh
+  // browser visibility sample for each action, then recheck the live host.
+  if (!('trackVisibility' in IntersectionObserver.prototype)) return true;
+  const visible = await new Promise<boolean>((resolve) => {
+    const options = { trackVisibility: true, delay: 100, threshold: 1 };
+    const observer = new IntersectionObserver(([entry]) => {
+      finish(entry.intersectionRatio >= 0.999 && 'isVisible' in entry && entry.isVisible === true);
+    }, options);
+    const timer = setTimeout(() => finish(false), 700);
+    function finish(result: boolean) {
+      clearTimeout(timer);
+      observer.disconnect();
+      resolve(result);
+    }
+    observer.observe(panel.iframe);
+  });
+  return visible && panelVisible(panel);
+}
+
 function attach() {
-  if (!chrome.runtime?.id) return;
+  const baseURL = runtimeCall((runtime) => {
+    const url = runtime.getURL('');
+    runtime.onMessage.addListener(onMessage);
+    return url;
+  });
+  if (!baseURL) return;
+  const extensionOrigin = baseURL.replace(/\/$/u, '');
+
   function directLoginFrame() {
     return window.parent !== window && window.top === window.parent && !!window.frameElement &&
       parent.location.origin === location.origin;
@@ -485,11 +567,11 @@ function attach() {
     nonce: string; digest: string; expiresAt: number; timer: number;
   };
   const nativeFills = new Map<FillStep, NativeFill>();
-  const extensionOrigin = chrome.runtime.getURL('').replace(/\/$/u, '');
   let toolbarTarget: LoginTarget | undefined;
   let toolbarField: { id: string; input: HTMLInputElement; field: ManualFillField; url: string; route: number; expiresAt: number } | undefined;
   const acceptedPasswordFields = new WeakMap<Element | ShadowRoot, HTMLInputElement>();
   let hint: Hint | undefined;
+  let savePanel: SavePanel | undefined;
   let submission: Submission | undefined;
   let stagedSubmission: Submission | undefined;
   const stagingSubmissions = new Set<Submission>();
@@ -619,6 +701,65 @@ function attach() {
       (input.selectionStart === input.selectionEnd && input.selectionEnd === input.value.length);
   }
 
+  function closeSavePanel(panel: SavePanel) {
+    if (savePanel !== panel) return;
+    savePanel = undefined;
+    clearTimeout(panel.timer);
+    panel.host.remove();
+    panel.ready(false);
+  }
+
+  async function showSavePanel(hintId: string, panelId: string): Promise<boolean> {
+    if (window !== window.top || !document.documentElement || document.visibilityState !== 'visible') return false;
+    if (savePanel?.id === panelId) return panelVisible(savePanel);
+    if (savePanel) closeSavePanel(savePanel);
+    const host = document.createElement('div');
+    host.style.cssText = `all:initial!important;position:fixed!important;display:block!important;
+      z-index:2147483647!important;top:16px!important;right:16px!important;
+      width:min(360px, 100% - 32px)!important;max-height:calc(100% - 32px)!important;
+      height:1px!important;visibility:hidden!important;`;
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const iframe = document.createElement('iframe');
+    iframe.title = '密匣保存登录信息';
+    iframe.src = savePanelUrl(hintId, panelId);
+    iframe.style.cssText = `display:block;width:100%;height:100%;border:0;border-radius:14px;
+      background:white;color-scheme:light;box-shadow:0 0 0 1px #1f243014,0 10px 32px #1f243030;`;
+    shadow.appendChild(iframe);
+    return new Promise<boolean>((ready) => {
+      const panel: SavePanel = { id: panelId, host, iframe, height: 0, ready,
+        timer: window.setTimeout(() => closeSavePanel(panel), 3000) };
+      savePanel = panel;
+      document.documentElement.appendChild(host);
+    });
+  }
+
+  window.addEventListener('message', (event) => {
+    const panel = savePanel;
+    if (!panel || !event.isTrusted || event.origin !== extensionOrigin ||
+        event.source !== panel.iframe.contentWindow) return;
+    if (event.data?.type === 'secret-box-panel-close') {
+      closeSavePanel(panel);
+      return;
+    }
+    const height = event.data?.height;
+    if (event.data?.type !== 'secret-box-panel-size' || !Number.isSafeInteger(height) || height <= 0) return;
+    const first = !panel.height;
+    panel.height = height;
+    panel.host.style.setProperty('height', `${height}px`, 'important');
+    if (!first) return;
+    panel.host.style.setProperty('visibility', 'visible', 'important');
+    if (!panelVisible(panel)) {
+      closeSavePanel(panel);
+      return;
+    }
+    clearTimeout(panel.timer);
+    panel.ready(true);
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      panel.iframe.animate([{ transform: 'translateX(10px)' }, { transform: 'none' }],
+        { duration: 160, easing: 'ease-out' });
+    }
+  }, true);
+
   function close(release = true) {
     focusing = undefined;
     filling = undefined;
@@ -683,15 +824,16 @@ function attach() {
 
   function display(id: string, epoch: SiteEpoch, target: LoginTarget, anchor: HTMLInputElement,
     prefix: string, expiresAt: number) {
-    if (!chrome.runtime?.id || !document.documentElement) return;
-    if (hint?.id === id) return;
+    if (!document.documentElement || hint?.id === id) return;
+    const hintURL = runtimeCall((runtime) => runtime.getURL('hint.html'));
+    if (!hintURL) return;
     close();
     const host = document.createElement('div');
     host.style.cssText = 'all:initial!important;position:fixed!important;z-index:2147483647!important;display:block!important;';
     const shadow = host.attachShadow({ mode: 'closed' });
     const iframe = document.createElement('iframe');
     iframe.title = '密匣账号列表';
-    iframe.src = `${chrome.runtime.getURL('hint.html')}#${id}`;
+    iframe.src = `${hintURL}#${id}`;
     iframe.style.cssText = `display:block;width:318px;max-width:calc(100vw - 24px);
       height:92px;border:0;border-radius:14px;background:white;box-shadow:0 12px 36px #1f243034;
       color-scheme:light;`;
@@ -2813,6 +2955,7 @@ function attach() {
   window.addEventListener('popstate', routeChanged);
   navigation?.addEventListener('currententrychange', routeChanged);
   window.addEventListener('pagehide', () => {
+    if (savePanel) closeSavePanel(savePanel);
     clearNativeFill();
     ++monitorRequest;
     flushFormResets();
@@ -3048,9 +3191,26 @@ function attach() {
     return -1;
   }
 
-  chrome.runtime.onMessage.addListener((message: PageCommand, sender, respond) => {
-    if (sender.id !== chrome.runtime.id || sender.tab || !message) return false;
+  function onMessage(message: PageCommand, sender: chrome.runtime.MessageSender, respond: (value: unknown) => void) {
+    if (sender.tab || !message || !runtimeCall((_, id) => sender.id === id)) return false;
     switch (message.type) {
+      case 'save-panel-show':
+        void showSavePanel(message.hintId, message.panelId).then(respond, () => respond(false));
+        return true;
+      case 'save-panel-check':
+        if (!savePanel || savePanel.id !== message.panelId) respond(false);
+        else if (!message.visible) respond(panelMounted(savePanel));
+        else {
+          void checkPanelVisibility(savePanel).then(respond, () => respond(false));
+          return true;
+        }
+        break;
+      case 'save-panel-close':
+        if (savePanel?.id === message.panelId) {
+          closeSavePanel(savePanel);
+          respond(true);
+        } else respond(false);
+        break;
       case 'focused-frame': {
         const active = focusedElement(document);
         const child = active instanceof HTMLIFrameElement || active instanceof HTMLFrameElement ? active.contentWindow : null;
@@ -3242,7 +3402,7 @@ function attach() {
       }
     }
     return false;
-  });
+  }
 
   checkMonitoring();
 }

@@ -191,7 +191,10 @@ export function parseRecord(value: unknown): ItemContainer {
   return { format: row.format, container_version: 1, ...common, key_wrap, summary, secret };
 }
 
-async function deriveRecipient(password: string, kdf: VaultKdf): Promise<CryptoKeyPair> {
+const articleKeys = new WeakMap<CryptoKey, CryptoKey>();
+const articlePurpose = 'secret-box/article-marker/v1';
+
+async function deriveRecipient(password: string, kdf: VaultKdf, withArticleKey: boolean): Promise<CryptoKeyPair> {
   const [{ iterations, output_bytes }, argon] = kdf.stages;
   const salt = bufferOf(fromBase64(kdf.salt));
   const encoded = encoder.encode(password);
@@ -204,12 +207,41 @@ async function deriveRecipient(password: string, kdf: VaultKdf): Promise<CryptoK
     seed = await argon2idAsync(intermediate, new Uint8Array(salt), {
       version: argon.version, m: argon.memory_kib, t: argon.iterations, p: argon.parallelism, dkLen: argon.output_bytes,
     });
-    return await kem.deriveKeyPair(seed);
+    const pair = await kem.deriveKeyPair(seed);
+    if (withArticleKey) {
+      try {
+        const material = await crypto.subtle.importKey('raw', seed as Uint8Array<ArrayBuffer>, 'HKDF', false, ['deriveKey']);
+        articleKeys.set(pair.privateKey, await crypto.subtle.deriveKey(
+          { name: 'HKDF', hash: 'SHA-256', salt, info: encoder.encode(articlePurpose) }, material,
+          { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign', 'verify'],
+        ));
+      } catch {
+        // Marker support is optional. A missing key leaves v1 records unidentified.
+      }
+    }
+    return pair;
   } finally {
     encoded.fill(0);
     intermediate?.fill(0);
     seed?.fill(0);
   }
+}
+
+function markerData(record: ItemContainer): Uint8Array<ArrayBuffer> {
+  return encoder.encode(canonicalJson({ purpose: articlePurpose, record }));
+}
+
+export async function articleMarker(recipient: CryptoKey, record: ItemContainer): Promise<string> {
+  const key = articleKeys.get(recipient);
+  if (!key) throw new VaultError('locked', '文章识别密钥不可用');
+  return toBase64(new Uint8Array(await crypto.subtle.sign('HMAC', key, markerData(record))));
+}
+
+export async function verifyArticleMarker(recipient: CryptoKey, record: ItemContainer, marker: string): Promise<boolean> {
+  const key = articleKeys.get(recipient);
+  if (!key) return false;
+  const signature = fromBase64(fixedBytes(marker, 32));
+  return crypto.subtle.verify('HMAC', key, bufferOf(signature), markerData(record));
 }
 
 async function describePublicKey(key: CryptoKey): Promise<GenerationDescriptor['public_key']> {
@@ -218,9 +250,9 @@ async function describePublicKey(key: CryptoKey): Promise<GenerationDescriptor['
   return { algorithm: 'X25519', value: toBase64(new Uint8Array(bytes)), fingerprint_sha256: toBase64(new Uint8Array(fingerprint)) };
 }
 
-export async function createKeyring(password: string, vaultId: string, generation: string): Promise<{ keyring: Keyring; recipient: CryptoKey }> {
+export async function createKeyring(password: string, vaultId: string, generation: string, withArticleKey = false): Promise<{ keyring: Keyring; recipient: CryptoKey }> {
   const kdf = kdfForSalt(toBase64(randomBytes(16)));
-  const pair = await deriveRecipient(password, kdf);
+  const pair = await deriveRecipient(password, kdf, withArticleKey);
   const keyring: Keyring = {
     format: 'secret-vault-keyring',
     keyring_version: 1,
@@ -233,8 +265,8 @@ export async function createKeyring(password: string, vaultId: string, generatio
   return { keyring, recipient: pair.privateKey };
 }
 
-export async function unlockRecipient(password: string, descriptor: GenerationDescriptor): Promise<CryptoKey> {
-  const pair = await deriveRecipient(password, descriptor.kdf);
+export async function unlockRecipient(password: string, descriptor: GenerationDescriptor, withArticleKey = false): Promise<CryptoKey> {
+  const pair = await deriveRecipient(password, descriptor.kdf, withArticleKey);
   const actual = await describePublicKey(pair.publicKey);
   if (actual.value !== descriptor.public_key.value || actual.fingerprint_sha256 !== descriptor.public_key.fingerprint_sha256) {
     throw new VaultError('unlock_failed', '主密码错误或代际公钥损坏');

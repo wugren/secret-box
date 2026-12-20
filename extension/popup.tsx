@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { matchesQuery } from '../shared/vault/item-search';
-import { ask } from './protocol';
-import type { Duration, ManualFillField, PasswordDetail, PopupItems, PopupState, Target, VaultSessionReset } from './protocol';
+import { ask as send } from './protocol';
+import type { Duration, ExtensionRequest, ManualFillField, PasswordDetail, PopupItems, PopupState, Target, VaultSessionReset } from './protocol';
 import { appOriginOf } from './origins';
 import './styles.css';
 
@@ -13,13 +13,14 @@ const fillId = params.get('fill') ?? undefined;
 const connectionDraftKey = 'buckyosConnectionDraft';
 const offscreenUrl = chrome.runtime.getURL('offscreen.html');
 const connectionCheckInterval = 10_000;
-const emptyState: PopupState = { binding: null, expiresAt: 0 };
+// Only a successful state response with binding: null confirms an unbound vault.
+const emptyState: Omit<PopupState, 'binding'> & { binding?: PopupState['binding'] } = { expiresAt: 0 };
 
 function Popup() {
   const [state, setState] = useState(emptyState);
   const [toolbarTarget, setToolbarTarget] = useState<PopupState['toolbarTarget']>();
   const [toolbarAccounts, setToolbarAccounts] = useState<PopupState['toolbarAccounts']>();
-  const [loading, setLoading] = useState(true);
+  const panel = useRef<{ panelToken?: string } | null>(hintId ? {} : null);
   const [originDraft, setOriginDraft] = useState(() => hintId ? null : localStorage.getItem(connectionDraftKey));
   const [settings, setSettings] = useState(false);
   const [password, setPassword] = useState('');
@@ -29,7 +30,6 @@ function Popup() {
   const [detail, setDetail] = useState<PasswordDetail>();
   const [manualFill, setManualFill] = useState<{ target: Target; field: ManualFillField; itemId: string; source: string;
     recordVersion: string }>();
-  const [unlockFor, setUnlockFor] = useState<{ itemId?: string } | null>(null);
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -37,23 +37,29 @@ function Popup() {
   const [notice, setNotice] = useState('');
   const viewRevision = useRef(0);
   const reloadRevision = useRef(0);
-  const unlocked = state.expiresAt > Date.now();
+  const unlocked = state.expiresAt > 0;
+  const [fillExpired, setFillExpired] = useState(false);
   const binding = state.binding;
   const origin = originDraft ?? binding?.appOrigin ?? '';
 
+  function ask<T>(message: ExtensionRequest) {
+    const request = panel.current?.panelToken ? { ...message, ...panel.current } : message;
+    return send<T>(request);
+  }
+
   function clearSensitive() {
     viewRevision.current += 1;
+    reloadRevision.current += 1;
     setDetail(undefined);
     setManualFill(undefined);
     setVisible(false);
-    setItems((current) => current?.locked ? current : undefined);
+    setItems(undefined);
+    setQuery('');
+    setToolbarAccounts(undefined);
   }
 
   function clearBindingView() {
     clearSensitive();
-    setItems(undefined);
-    setQuery('');
-    setUnlockFor(null);
     setPassword('');
   }
 
@@ -63,25 +69,73 @@ function Popup() {
   }
 
   async function reload(captureTarget = false) {
+    if (!panel.current) return;
     const revision = ++reloadRevision.current;
     const next = await ask<PopupState>({ type: 'state', captureTarget });
     if (revision !== reloadRevision.current) return;
     if (captureTarget) {
-      setToolbarTarget(next.toolbarTarget);
+      setToolbarTarget((current) => current ?? next.toolbarTarget);
       setToolbarAccounts(next.toolbarAccounts);
     }
-    setState(next);
+    setState({ binding: next.binding, expiresAt: next.expiresAt, pendingSite: next.pendingSite });
   }
 
   useEffect(() => {
     document.body.classList.add(hintId ? 'unlock-window' : 'toolbar-popup');
-    void reload(!hintId).catch((reason: unknown) => {
+    let port: chrome.runtime.Port | undefined;
+    let timeout: number | undefined;
+    function disconnected() {
+      window.clearTimeout(timeout);
+      panel.current = null;
+      port?.disconnect();
+      clearBindingView();
+      setState(emptyState);
+      setError('面板连接已断开，请重新打开密匣');
+    }
+    async function start() {
+      if (!hintId) {
+        await ask({ type: 'prepare-panel' });
+        const connection = chrome.runtime.connect({ name: 'vault-panel' });
+        port = connection;
+        panel.current = await new Promise<{ panelToken?: string }>((resolve, reject) => {
+          function lost() {
+            disconnected();
+            reject(new Error('面板连接已断开，请重新打开密匣'));
+          }
+          // The service worker also receives this port, so losing offscreen alone
+          // need not fire onDisconnect. Only offscreen answers a ping.
+          function ping() {
+            window.clearTimeout(timeout);
+            try {
+              connection.postMessage('ping');
+              timeout = window.setTimeout(lost, 5000);
+            } catch {
+              lost();
+            }
+          }
+          timeout = window.setTimeout(lost, 5000);
+          connection.onDisconnect.addListener(ping);
+          connection.onMessage.addListener((message) => {
+            if (message?.type !== 'ready') return;
+            window.clearTimeout(timeout);
+            timeout = window.setTimeout(ping, 3000);
+            resolve({ panelToken: message.panelToken });
+          });
+        });
+      }
+      await reload(!hintId);
+    }
+    void start().catch((reason: unknown) => {
       setError(reason instanceof Error ? reason.message : '无法读取密匣状态');
-    }).finally(() => setLoading(false));
+    });
+    return () => {
+      window.clearTimeout(timeout);
+      port?.disconnect();
+    };
   }, []);
 
   useEffect(() => {
-    if (!binding || hintId || settings) return;
+    if (!binding || !unlocked || hintId || settings) return;
     let canceled = false;
     let reading = false;
     function refreshItems() {
@@ -91,36 +145,31 @@ function Popup() {
       void ask<PopupItems>({ type: 'items' }).then((next) => {
         if (canceled || revision !== viewRevision.current) return;
         setConnectionError('');
-        if (next.locked && unlocked) {
+        if (next.locked) {
           clearSensitive();
           setState((current) => ({ ...current, expiresAt: 0 }));
-        }
-        setItems(next);
-        if (!next.locked && !unlocked) void reload().catch(() => undefined);
+        } else setItems(next);
       }).catch((reason: unknown) => {
         if (canceled || revision !== viewRevision.current) return;
         clearSensitive();
-        setItems(undefined);
+        setState((current) => ({ ...current, expiresAt: 0 }));
         setConnectionError(reason instanceof Error ? reason.message : '无法读取密码列表');
-        void reload().catch(() => undefined);
       }).finally(() => { reading = false; });
     }
     refreshItems();
     window.addEventListener('focus', refreshItems);
-    const timer = unlocked ? undefined : window.setInterval(refreshItems, connectionCheckInterval);
     return () => {
       canceled = true;
       window.removeEventListener('focus', refreshItems);
-      window.clearInterval(timer);
     };
   }, [unlocked, state.expiresAt, binding?.bindingId, binding?.appOrigin, binding?.userId, settings]);
 
   useEffect(() => {
-    if (!unlocked) return;
+    setFillExpired(state.expiresAt <= Date.now());
+    if (!unlocked || hintId) return;
     const timer = setTimeout(() => {
-      clearSensitive();
-      setState((current) => ({ ...current, expiresAt: 0 }));
-      void reload().catch(() => undefined);
+      setFillExpired(true);
+      setManualFill(undefined);
     }, Math.max(0, state.expiresAt - Date.now()));
     return () => clearTimeout(timer);
   }, [unlocked, state.expiresAt]);
@@ -130,7 +179,6 @@ function Popup() {
     let canceled = false;
     let checking = false;
     function clearConnection(message: string) {
-      reloadRevision.current += 1;
       clearBindingView();
       setState((current) => ({ ...current, expiresAt: 0 }));
       setConnectionError(message);
@@ -138,6 +186,11 @@ function Popup() {
     function sessionReset(message: VaultSessionReset, sender: chrome.runtime.MessageSender) {
       if (message?.channel !== 'vault-session-reset' || sender.id !== chrome.runtime.id ||
           sender.url !== offscreenUrl || sender.tab || message.bindingId !== binding?.bindingId) return;
+      if (message.webOnly) {
+        setFillExpired(true);
+        setManualFill(undefined);
+        return;
+      }
       if (message.connectionInvalid) clearConnection('BuckyOS 登录已失效或账号已切换，请重新登录或连接。');
       else {
         clearSensitive();
@@ -172,14 +225,16 @@ function Popup() {
 
   useEffect(() => {
     function sync(changes: Record<string, chrome.storage.StorageChange>, area: string) {
-      if (area !== 'local' || (!changes.binding && !changes.revision)) return;
+      if (!panel.current || area !== 'local' || (!changes.binding && !changes.revision)) return;
       setToolbarTarget(undefined);
       if (changes.binding) {
         clearBindingView();
         setConnectionError('');
-        setState((current) => ({ ...current, binding: null, expiresAt: 0 }));
+        setState(emptyState);
+        setSettings(false);
+        setError('');
       }
-      void reload().catch(() => undefined);
+      void reload().catch(() => setError('无法读取密匣状态，请重新打开密匣'));
     }
     chrome.storage.onChanged.addListener(sync);
     return () => chrome.storage.onChanged.removeListener(sync);
@@ -202,17 +257,12 @@ function Popup() {
   function unlock(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const key = password;
-    const selected = unlockFor?.itemId;
     const revision = viewRevision.current;
     setPassword('');
     void run(async () => {
-      const next = await ask<{ expiresAt: number }>({ type: 'unlock', password: key, duration, hintId, fillId });
+      await ask({ type: 'unlock', password: key, duration, hintId, fillId });
       if (hintId) window.close();
-      else if (revision === viewRevision.current) {
-        setState((current) => ({ ...current, expiresAt: next.expiresAt }));
-        setUnlockFor(null);
-        if (selected) await openDetail(selected, next.expiresAt);
-      }
+      else if (revision === viewRevision.current) await reload(true);
     });
   }
 
@@ -231,44 +281,38 @@ function Popup() {
     });
   }
 
-  async function openDetail(id: string, expiresAt = state.expiresAt) {
-    if (expiresAt <= Date.now()) {
-      setUnlockFor({ itemId: id });
-      return;
-    }
+  async function openDetail(id: string) {
     setVisible(false);
     setManualFill(undefined);
-    const next = await currentDetail(id, expiresAt);
+    const next = await currentDetail(id);
     if (next) setDetail(next);
   }
 
-  async function currentDetail(id: string, expiresAt: number) {
-    if (expiresAt <= Date.now()) throw new Error('保险箱已锁定，请重新解锁');
+  async function currentDetail(id: string) {
+    if (!unlocked) throw new Error('保险箱已锁定，请重新解锁');
     const revision = viewRevision.current;
     try {
       const next = await ask<PasswordDetail>({ type: 'detail', itemId: id });
-      if (revision === viewRevision.current && expiresAt > Date.now()) return next;
+      if (revision === viewRevision.current) return next;
     } catch (reason) {
-      if (revision === viewRevision.current) clearSensitive();
+      if (revision === viewRevision.current) {
+        setDetail(undefined);
+        setVisible(false);
+        setManualFill(undefined);
+      }
       throw reason;
     }
   }
 
   async function copyDetail(id: string, field: 'account' | 'password') {
-    const current = await currentDetail(id, state.expiresAt);
+    const current = await currentDetail(id);
     if (!current) return;
     setDetail(current);
     await navigator.clipboard.writeText(field === 'account' ? current.summary.account : current.secret.password);
     setNotice(field === 'account' ? '已复制账号' : '已复制密码');
   }
 
-  const search = query.trim().toLowerCase();
-  const displayedItems = items?.locked === !unlocked ? items : undefined;
-  const filtered: { id: string; name: string; account?: string }[] = displayedItems?.locked
-    ? displayedItems.items.filter((item) =>
-      [item.name, item.account, item.tag].some((field) => field?.toLowerCase().includes(search)),
-    )
-    : displayedItems?.items.filter((item) => matchesQuery(item, query)) ?? [];
+  const filtered = unlocked && items && !items.locked ? items.items.filter((item) => matchesQuery(item, query)) : [];
   const sourceOrigin = (() => {
     try {
       const url = new URL(detail?.secret.url ?? '');
@@ -277,7 +321,7 @@ function Popup() {
       return undefined;
     }
   })();
-  const canFill = !!sourceOrigin && sourceOrigin === toolbarTarget?.origin;
+  const canFill = !fillExpired && !!sourceOrigin && sourceOrigin === toolbarTarget?.origin;
   const filteredById = new Map(filtered.map((item) => [item.id, item]));
   const recommended = (toolbarAccounts ?? []).flatMap((id) => {
     const item = filteredById.get(id);
@@ -319,7 +363,7 @@ function Popup() {
 
   return <main className="popup">
     <header className="popup-header">
-      <span className="brand-mark" aria-hidden="true">密</span>
+      <img className="brand-mark" src="./icons/128.png" alt="" />
       <div className="identity"><h1>密匣</h1>
         {binding && <p title={`${binding.label} · ${binding.zoneHost}`}>{binding.label} · {binding.zoneHost}</p>}
       </div>
@@ -328,7 +372,7 @@ function Popup() {
     {error && <p role="alert" className="notice error">{error}</p>}
     {connectionError && connectionError !== error && <p role="alert" className="notice error">{connectionError}</p>}
     {notice && <p role="status" className="notice success">{notice}</p>}
-    {loading ? <p role="status" className="muted">正在读取密匣状态…</p> : <>
+    {binding === undefined ? !error && <p role="status" className="muted">正在读取密匣状态…</p> : <>
       {!hintId && (!binding || settings) && <form className="panel" onSubmit={bind}>
         <h2>{binding ? '连接保险箱' : '连接 BuckyOS 密匣'}</h2>
         <p className="muted">BuckyOS 节点示例：<code>https://xxx.web3.buckyos.ai</code></p>
@@ -342,7 +386,7 @@ function Popup() {
           <button className="button primary" disabled={busy || !origin}>连接保险箱</button>
         </div>
       </form>}
-      {binding && (hintId || unlockFor) && !settings && <form className="unlock-form panel" onSubmit={unlock}>
+      {binding && (hintId || !unlocked) && !settings && <form className="unlock-form panel" onSubmit={unlock}>
         <h2>解锁保险箱</h2>
         <label className="field">保险箱主密码
           <input type="password" autoFocus autoComplete="off" value={password} required
@@ -355,10 +399,6 @@ function Popup() {
           </select>
         </label>
         <button className="button primary full" disabled={busy || !password}>解锁</button>
-        {!hintId && <button className="link" type="button" disabled={busy} onClick={() => {
-          setUnlockFor(null);
-          setPassword('');
-        }}>← 返回密码列表</button>}
       </form>}
       {hintId && !binding && <p className="notice error">请先从工具栏连接密匣。</p>}
       {!hintId && binding && <>
@@ -367,7 +407,7 @@ function Popup() {
             await ask({ type: 'open-pending' });
             window.close();
           })}>查看待保存的登录信息</button>}
-        {!settings && !unlockFor && (unlocked && detail ? <section className="panel detail">
+        {!settings && unlocked && (detail ? <section className="panel detail">
           <button className="link" onClick={() => { setDetail(undefined); setVisible(false); setManualFill(undefined); }}>← 返回密码列表</button>
           <h2>{detail.summary.name}</h2>
           <label className="field">账号
@@ -381,7 +421,7 @@ function Popup() {
               <button className="button small" disabled={busy} onClick={() => {
                 if (visible) setVisible(false);
                 else void run(async () => {
-                  const current = await currentDetail(detail.summary.id, state.expiresAt);
+                  const current = await currentDetail(detail.summary.id);
                   if (!current) return;
                   setDetail(current);
                   setVisible(true);
@@ -397,7 +437,7 @@ function Popup() {
             await ask({ type: 'toolbar-fill', itemId: detail.summary.id, target: toolbarTarget });
             window.close();
           })}>填充到当前站点</button>
-          {toolbarTarget && sourceOrigin && (manualFill?.itemId === detail.summary.id ? <section className="notice" role="group" aria-label="跨站填充确认">
+          {!fillExpired && toolbarTarget && sourceOrigin && (manualFill?.itemId === detail.summary.id ? <section className="notice" role="group" aria-label="跨站填充确认">
             <p>将 {manualFill.source} 的{manualFill.field === 'account' ? '账号' : '密码'}填入 {manualFill.target.origin}？</p>
             <button className="button" disabled={busy} onClick={() => void run(() => fillField(manualFill))}>确认填充</button>
             <button className="button" disabled={busy} onClick={() => setManualFill(undefined)}>取消</button>
@@ -411,7 +451,7 @@ function Popup() {
           <h2>密码</h2>
           <input className="search" type="search" aria-label="搜索密码" placeholder="搜索名称、账号或标签" value={query}
             onChange={(event) => setQuery(event.target.value)} />
-          {filtered.length ? <>
+          {!items ? <p className="muted" role="status">正在读取密码列表…</p> : filtered.length ? <>
             {passwordRows(recommended, '当前站点的建议账号')}
             {passwordRows(otherPasswords, recommended.length ? '其他密码' : undefined)}
           </> : <p className="muted">{query.trim() ? '没有匹配的密码。' : '没有可显示的密码。'}</p>}
@@ -427,20 +467,19 @@ function Popup() {
       </>}
     </>}
     {binding && <footer className="actions footer">
-      <button className="button" disabled={busy} onClick={() => void run(() => openApp(binding.appOrigin))}>打开网页 App ↗</button>
+      <button className="button" disabled={busy} onClick={() => void run(() =>
+        ask({ type: 'open-app', bindingId: binding.bindingId ?? '' }))}>打开网页 App ↗</button>
       {!hintId && <button className="button" disabled={busy} onClick={() => {
-        setUnlockFor(null);
         setPassword('');
         setDetail(undefined);
         setVisible(false);
         setSettings((current) => !current);
       }}>{settings ? '返回' : '设置'}</button>}
-      {!unlocked && !hintId && !settings && !unlockFor &&
-        <button className="button" disabled={busy} onClick={() => setUnlockFor({})}>解锁</button>}
       {unlocked && !hintId && <button className="button" disabled={busy} onClick={() => void run(async () => {
-        await ask({ type: 'lock' });
         clearSensitive();
+        setSettings(false);
         setState((current) => ({ ...current, expiresAt: 0 }));
+        await ask({ type: 'lock' });
         await reload();
       })}>锁定</button>}
     </footer>}

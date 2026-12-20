@@ -62,9 +62,7 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
           <div className="orbit orbit-1" />
           <div className="orbit orbit-2" />
           <div className="orbit orbit-3" />
-          <div className="lock-core">
-            <Icon name="shield" />
-          </div>
+          <img className="lock-core" src="./secret-box.svg" alt="" />
         </div>
         <div className="brand-lock">
           <h1>{t('密匣')}</h1>
@@ -76,7 +74,7 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
         <div className="lock-card">
           <div className="lock-head">
             <div className="mini-logo">
-              <Icon name="shield" /> {t('加密保险箱')}
+              <img src="./secret-box.svg" alt="" /> {t('加密保险箱')}
             </div>
             <h2>{isSetup ? t('创建保险箱') : t('欢迎回来')}</h2>
             <p>
@@ -186,7 +184,9 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
 
           <div className="lock-foot">
             <span>{isAccount ? identity.show_name || identity.did : 'BuckyOS Secret Box'}</span>
-            <button className="btn ghost" type="button" onClick={onRecover}>{t('恢复单条记录')}</button>
+            {mode !== 'checking' && (!isAccount || isSetup) && (
+              <button className="btn ghost" type="button" onClick={onRecover}>{t('恢复单条记录')}</button>
+            )}
           </div>
         </div>
       </div>

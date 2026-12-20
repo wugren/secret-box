@@ -2,13 +2,14 @@ import { newUuid, sealRecord, verifyPublicKeyFingerprint } from '../shared/vault
 import { VaultError } from '../shared/vault/errors';
 import { buildSecret, buildSummary } from '../shared/vault/items';
 import { VaultSession } from '../shared/vault/session';
+import { PanelAccess } from './panel-access';
 import type { VaultStorage, WriteConditions } from '../shared/vault/storage';
 import type { ItemContainer, PasswordInput } from '../shared/vault/types';
 import { originOf, passwordOriginMatch } from './credential-origin';
 import { selectLongestOriginMatches } from './origin-match';
 import type {
   AccountChoice, AutomaticFillChoice, Binding, Credentials, FillDecision, HintView, PasswordDetail, PopupItems, RankedAccountChoice, Result, SaveMode, SaveResult, SiteEpoch, Target,
-  VaultCommand, VaultPolicy, VaultRequest, VaultSessionReset,
+  PanelLifecycle, VaultCommand, VaultPolicy, VaultRequest, VaultSessionReset,
 } from './protocol';
 import { accountSuggestionText, accountUseKey, HINT_TTL, INPUT_TTL, MINIMUM_GENERATED_PASSWORD_LENGTH,
   sameBinding, sameSiteEpoch, siteEpoch, validLoginCredentials } from './protocol';
@@ -60,7 +61,10 @@ let binding: Binding | null = null;
 let policy: VaultPolicy = { revision: -1, binding: null };
 let access: ZoneAccess | undefined;
 let session: VaultSession | undefined;
+const panels = new PanelAccess();
 let expiresAt = 0;
+let webExpired = false;
+let webRevision = 0;
 let lockTimer: ReturnType<typeof setTimeout> | undefined;
 let revision = 0;
 const hints = new Map<string, Hint>();
@@ -77,14 +81,25 @@ type AccountMetadata = {
 };
 let accountMetadata: { expiresAt: number; value: Promise<AccountMetadata> } | undefined;
 
-function reset(connectionInvalid = false) {
-  const revokedExpiry = expiresAt;
-  revision++;
+function lockSession() {
   clearTimeout(lockTimer);
   session?.lock();
   session = undefined;
-  access = binding ? new ZoneAccess(binding.appOrigin) : undefined;
   expiresAt = 0;
+  webExpired = false;
+  panels.reset();
+}
+
+function reset(connectionInvalid = false, webOnly = false) {
+  const revokedExpiry = expiresAt;
+  webRevision++;
+  if (webOnly) {
+    webExpired = true;
+  } else {
+    revision++;
+    lockSession();
+    access = binding ? new ZoneAccess(binding.appOrigin) : undefined;
+  }
   hints.clear();
   staging.clear();
   generatedDrafts.clear();
@@ -96,9 +111,29 @@ function reset(connectionInvalid = false) {
   accountUseRequests.clear();
   if (binding && (revokedExpiry || connectionInvalid)) {
     self.postMessage({
-      channel: 'vault-session-reset', bindingId: binding.bindingId, connectionInvalid,
+      channel: 'vault-session-reset', bindingId: binding.bindingId, connectionInvalid, webOnly,
     } satisfies VaultSessionReset);
   }
+}
+
+function expireSession() {
+  if (expiresAt && !webExpired && Date.now() >= expiresAt) reset(false, panels.retained);
+}
+
+function scheduleLock() {
+  clearTimeout(lockTimer);
+  expireSession();
+  if (expiresAt && !webExpired) lockTimer = setTimeout(scheduleLock, Math.max(0, expiresAt - Date.now()));
+}
+
+function canRead(panelId?: string) {
+  return panels.allows(panelId, expiresAt, webExpired ? expiresAt : Date.now());
+}
+
+function sessionExpiry(panelId?: string) {
+  expireSession();
+  if (!webExpired) panels.admit(panelId, expiresAt, Date.now());
+  return canRead(panelId) ? expiresAt : 0;
 }
 
 function setBinding(next: Binding | null) {
@@ -123,7 +158,7 @@ function applyPolicy(next: VaultPolicy) {
 }
 
 function checkRevision(expected: number) {
-  if (expiresAt && Date.now() >= expiresAt) reset();
+  expireSession();
   if (revision !== expected) throw new Error('操作已失效，请重新开始');
 }
 
@@ -156,11 +191,12 @@ async function readKeyring(storage: VaultStorage) {
   return { pointer, keyring };
 }
 
-async function unlockedSession(): Promise<VaultSession> {
-  if (expiresAt && Date.now() >= expiresAt) reset();
+async function unlockedSession(panelId?: string): Promise<VaultSession> {
+  expireSession();
   const current = session;
-  if (!current || current.isLocked) throw new Error('请先解锁保险箱');
+  if (!current || current.isLocked || !canRead(panelId)) throw new Error('请先解锁保险箱');
   await verifyCurrentSession(current);
+  if (!canRead(panelId)) throw new Error('保险箱已锁定');
   return current;
 }
 
@@ -316,7 +352,7 @@ function hintFor(target: Target, epoch: SiteEpoch, pending?: Pending, focusId?: 
 }
 
 async function siteAccounts(origin: string, automatic = false): Promise<HintAccount[]> {
-  const unlocked = session && !session.isLocked && Date.now() < expiresAt;
+  const unlocked = session && !session.isLocked && canRead();
   if (automatic && !unlocked) return [];
   const candidates: Array<{ item: HintAccount; source: string }> = [];
   for (const { metadata, recordVersion } of await currentSiteMetadata()) {
@@ -348,7 +384,7 @@ async function hintView(hint: Hint): Promise<HintView> {
   checkPending(hint, revision);
   hint.versions = new Map(updates.map(({ id, recordVersion }) => [id, recordVersion]));
   return { kind: 'save', action, updates: updates.map(accountChoice), preferredUpdateId,
-    canEditPassword: !!session && !session.isLocked && Date.now() < expiresAt,
+    canEditPassword: !!session && !session.isLocked && canRead(),
     account: pending.credentials.account, origin: target.origin, result: pending.result, saveOffer: hint.saveOfferId ? true : undefined };
 }
 
@@ -539,7 +575,7 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
   return pending.result;
 }
 
-async function handle(command: VaultCommand): Promise<unknown> {
+async function handle(command: VaultCommand, panelId?: string): Promise<unknown> {
   switch (command.type) {
     case 'bind': {
       const next = new ZoneAccess(command.appOrigin);
@@ -553,21 +589,32 @@ async function handle(command: VaultCommand): Promise<unknown> {
       return account;
     }
     case 'state': {
+      const expiry = sessionExpiry(panelId);
       const pending = command.tabId === undefined ? undefined : pendingByTab.get(command.tabId);
-      if (!pending || pending.expiresAt <= Date.now()) return { expiresAt };
+      if (!pending || pending.expiresAt <= Date.now()) return { expiresAt: expiry };
       const credentials = pending.credentials;
-      const duplicate = !pending.result && Date.now() < expiresAt &&
+      const duplicate = !pending.result && canRead() &&
         (await classify(pending).catch(() => undefined))?.action === 'none' &&
-        Date.now() < expiresAt && pending.credentials === credentials;
+        canRead() && pending.credentials === credentials;
       const pendingTab = !duplicate && pendingByTab.get(pending.target.tabId) === pending &&
         pending.expiresAt > Date.now() && pending.result?.state !== 'saved'
         ? { tabId: pending.target.tabId, origin: pending.target.origin } : undefined;
-      return { expiresAt, pendingTab };
+      return { expiresAt: expiry, pendingTab };
+    }
+    case 'prepare-app-launch': {
+      if (!binding || !access) throw new Error('请先连接密匣');
+      const expected = revision;
+      try {
+        return await access.prepareAppLaunch(binding);
+      } catch (error) {
+        if (expected === revision && error instanceof ZoneAuthorizationError) reset(true);
+        throw error;
+      }
     }
     case 'check-connection':
       if (session && !session.isLocked) await verifyCurrentSession(session);
       else await authorizedStorage();
-      return { expiresAt };
+      return { expiresAt: sessionExpiry(panelId) };
     case 'lock': reset(); return null;
     case 'unlock': {
       if (![5, 15, 30, 60].includes(command.duration)) throw new Error('请选择有效的解锁时长');
@@ -587,37 +634,33 @@ async function handle(command: VaultCommand): Promise<unknown> {
       session?.lock();
       session = next;
       expiresAt = Date.now() + command.duration * 60_000;
-      clearTimeout(lockTimer);
-      lockTimer = setTimeout(reset, command.duration * 60_000);
+      webExpired = false;
+      panels.reset();
+      panels.admit(panelId, expiresAt, Date.now());
+      scheduleLock();
       return { expiresAt };
     }
     case 'items': {
-      if (expiresAt && Date.now() >= expiresAt) reset();
-      if (session && !session.isLocked) {
-        const current = await unlockedSession();
-        const summaries = await current.loadList({ cleanup: false });
-        await verifyCurrentSession(current);
-        return { locked: false, items: summaries.filter((item) => item.type === 'password' && !item.deleted) } satisfies PopupItems;
-      }
-      const expected = revision;
-      const storage = await authorizedStorage();
-      const items = await storage.listLockedPasswordItems();
-      await authorizedStorage();
-      checkRevision(expected);
-      return { locked: true, items } satisfies PopupItems;
+      if (!canRead(panelId)) return { locked: true, items: [] } satisfies PopupItems;
+      const current = await unlockedSession(panelId);
+      const summaries = await current.loadList({ cleanup: false });
+      await verifyCurrentSession(current);
+      if (!canRead(panelId)) throw new Error('保险箱已锁定');
+      return { locked: false, items: summaries.filter((item) => item.type === 'password' && !item.deleted) } satisfies PopupItems;
     }
     case 'detail': {
-      const current = await unlockedSession();
+      const current = await unlockedSession(panelId);
       const { summary, secret, recordVersion } = await current.readCurrentItem(command.itemId);
       if (summary.deleted || secret.type !== 'password') throw new Error('条目已变化，请重新选择');
       await verifyCurrentSession(current);
+      if (!canRead(panelId)) throw new Error('保险箱已锁定');
       return { summary, secret, recordVersion } satisfies PasswordDetail;
     }
     case 'prepare-accounts':
       if (!sameSiteEpoch(command.epoch, siteEpoch(policy, command.origin))) return [];
       return [...new Set((await siteAccounts(command.origin)).map(({ account }) => account.toLowerCase()).filter(Boolean))];
     case 'toolbar-accounts':
-      return sameSiteEpoch(command.epoch, siteEpoch(policy, command.origin))
+      return canRead(panelId) && sameSiteEpoch(command.epoch, siteEpoch(policy, command.origin))
         ? (await suggestionAccounts(await siteAccounts(command.origin), command.epoch)).map(({ id }) => id) : [];
     case 'auto-fill-accounts':
       return sameSiteEpoch(command.epoch, siteEpoch(policy, command.origin))
@@ -809,7 +852,7 @@ async function handle(command: VaultCommand): Promise<unknown> {
         if (!hint || !choice || choice.id !== command.itemId || hint.target.tabId !== command.target.tabId ||
             hint.target.documentId !== command.target.documentId || hint.target.origin !== command.target.origin ||
             hint.target.formId !== command.target.formId) throw new Error('账号提示已变化，请重新选择');
-        if (!session || session.isLocked) {
+        if (!session || session.isLocked || !canRead()) {
           if (command.resume) throw new Error('保险箱已锁定，请重新选择账号');
           hint.selectedAccount = choice;
           return { kind: 'locked' } satisfies FillDecision;
@@ -827,6 +870,7 @@ async function handle(command: VaultCommand): Promise<unknown> {
       const manual = source && command.manual?.sourceOrigin === source;
       if (source !== command.target.origin && !related && !manual) throw new Error('条目网址与当前站点不匹配');
       await verifyCurrentSession(current);
+      if (!canRead()) throw new Error('保险箱已锁定，请重新操作');
       if (command.hintId) getHint(command.hintId);
       const credentials = { account: summary.account, password: secret.password };
       if (command.manual) {
@@ -879,8 +923,18 @@ function invalidate(command: VaultCommand): boolean {
 }
 
 let queue = Promise.resolve();
-self.addEventListener('message', (event: MessageEvent<{ id: number; request: VaultRequest } |
+self.addEventListener('message', (event: MessageEvent<{ id: number; request: VaultRequest } | PanelLifecycle |
   { permit: number; allowed: boolean } | { accountUseRequest: number; uses: Record<string, unknown> }>) => {
+  if ('panel' in event.data) {
+    const { panel, documentId } = event.data;
+    if (panel === 'open') panels.open(documentId);
+    else {
+      panels.close(documentId);
+      expireSession();
+      if (webExpired && !panels.retained) lockSession();
+    }
+    return;
+  }
   if ('accountUseRequest' in event.data) {
     accountUseRequests.get(event.data.accountUseRequest)?.(event.data.uses);
     accountUseRequests.delete(event.data.accountUseRequest);
@@ -898,20 +952,23 @@ self.addEventListener('message', (event: MessageEvent<{ id: number; request: Vau
     self.postMessage({ id, result: { error: error instanceof Error ? error.message : '密匣授权状态已变化' } });
     return;
   }
-  if (expiresAt && Date.now() >= expiresAt) reset();
+  expireSession();
   if (invalidate(request.command)) {
     self.postMessage({ id, result: { value: null } });
     return;
   }
   const expected = revision;
+  const expectedWeb = webRevision;
   // A dismissal can arrive while the stage is queued or while its metadata read is pending.
   if (request.command.type === 'submission-stage') staging.add(request.command);
   async function execute() {
     let result: Result<unknown>;
     try {
       checkRevision(expected);
-      result = { value: await handle(request.command) };
+      if (!request.panelId && expectedWeb !== webRevision) throw new Error('操作已失效，请重新开始');
+      result = { value: await handle(request.command, request.panelId) };
       checkRevision(expected);
+      if (!request.panelId && expectedWeb !== webRevision) throw new Error('操作已失效，请重新开始');
     } catch (error) {
       result = { error: error instanceof Error ? error.message : '保险箱操作失败' };
     } finally {

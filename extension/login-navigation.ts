@@ -2,6 +2,7 @@ import { HINT_TTL, INPUT_TTL, navigationAddress, navigationFingerprint, sameSite
 import type { LoginSignature, SiteEpoch, Target } from './protocol';
 import { isDeclaredAuthorization, isDeclaredReturn, isDeclaredService } from './declared-auth';
 import type { DeclaredAuth } from './declared-auth';
+import type { PanelOwner } from './save-panel';
 
 type DocumentTarget = Omit<Target, 'formId'>;
 export type NavigationStart = { address?: string; fingerprint?: string; browserTime: number; observedAt: number };
@@ -71,6 +72,7 @@ export interface TrackedLogin {
   saveOfferUsed?: boolean;
   saveOfferWindowRequested?: boolean;
   savePromptWindow?: { id: number; hintId: string };
+  savePanel?: PanelOwner & { ready?: boolean };
   manualSaveHintId?: string;
   hintId?: string;
   presented?: boolean;

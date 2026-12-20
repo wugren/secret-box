@@ -5,6 +5,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { build } from 'vite';
 import { createHash } from 'node:crypto';
 import { inspectNativePrompts, nativePromptReader } from './native-password-prompt.mjs';
+import { registerPopupCases } from './popup-access.mjs';
 
 const root = resolve(import.meta.dirname, '../../..');
 const loginOrigin = 'https://id1.cloud.huawei.com';
@@ -206,6 +207,8 @@ const browserTest = test.extend({
       const page = await context.newPage();
       const saveFrames = new Set();
       const browserSave = (candidate) => candidate.url().startsWith(extension + '/hint.html?surface=save#');
+      const panelSave = (candidate) => candidate.url().startsWith(extension + '/hint.html?surface=panel&');
+      page.on('framenavigated', (frame) => { if (panelSave(frame)) saveFrames.add(frame); });
       context.on('page', (candidate) => {
         const recordSave = () => { if (browserSave(candidate)) saveFrames.add(candidate); };
         candidate.on('domcontentloaded', recordSave);
@@ -238,7 +241,7 @@ const browserTest = test.extend({
       }
       async function hints(title, visibleOnly = true) {
         if (title === saveTitle) {
-          const prompts = context.pages().filter(browserSave);
+          const prompts = [...context.pages().filter(browserSave), ...page.frames().filter(panelSave)];
           prompts.forEach((candidate) => saveFrames.add(candidate));
           return prompts;
         }
@@ -285,8 +288,12 @@ const browserTest = test.extend({
   },
 });
 
+registerPopupCases(browserTest, { appOrigin, master, secretFixtures });
+
 const saveTitle = '密匣保存提示';
 const accountsTitle = '密匣账号列表';
+const saveClosed = (hint) => hint.isDetached ? hint.isDetached() : hint.isClosed();
+const closeSave = (hint) => hint.getByRole('button', { name: '关闭' }).click();
 async function expectHintCount(run, title, count) {
   for (const delay of [0, 100, 350]) {
     if (delay) await new Promise((resolveDelay) => setTimeout(resolveDelay, delay));
@@ -517,6 +524,53 @@ browserTest('SC03 field recheck handles context invalidation while probing the f
   await run.page.locator('#user').pressSequentially('alice');
   await expect(run.page.locator('#user')).toHaveValue('alice');
   expect(errors).toEqual([]);
+});
+
+browserTest('RT02 invalidation during startup or hint URL lookup leaves the page usable', async ({ run }) => {
+  await run.unlock();
+  await run.load({ style: 'native' });
+  const errors = [];
+  run.page.on('pageerror', (error) => errors.push(error.message));
+  const cdp = await run.context.newCDPSession(run.page);
+  try {
+    const contextId = await contentScriptContext(cdp);
+    async function evaluate(expression) {
+      const result = await cdp.send('Runtime.evaluate', { contextId, expression, returnByValue: true });
+      if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description);
+      return result.result.value;
+    }
+    await evaluate(`{
+      const original = chrome.runtime.getURL;
+      window.urlCalls = [];
+      chrome.runtime.getURL = (path) => {
+        window.urlCalls.push(path);
+        throw new Error('Extension context invalidated.');
+      };
+      window.restoreURL = () => {
+        chrome.runtime.getURL = original;
+        delete window.urlCalls;
+        delete window.restoreURL;
+      };
+    }`);
+    try {
+      await run.page.locator('#user').fill('al');
+      await run.page.locator('#user').press('ArrowDown');
+      await expect.poll(() => evaluate('window.urlCalls')).toContain('hint.html');
+      // Re-run the actual bundle in the extension world with a still-readable runtime ID.
+      const content = await readFile(resolve(extensionDirectory, 'content.js'), 'utf8');
+      await evaluate(`delete window.secretBoxContent;\n${content}`);
+      expect(await evaluate('window.urlCalls')).toContain('');
+      expect(await evaluate(`Array.from(document.querySelectorAll('div')).some(host =>
+        chrome.dom.openOrClosedShadowRoot(host)?.querySelector('iframe[title="密匣账号列表"]'))`)).toBe(false);
+      await run.page.locator('#user').pressSequentially('ice');
+      await expect(run.page.locator('#user')).toHaveValue('alice');
+      expect(errors).toEqual([]);
+    } finally {
+      await evaluate('window.restoreURL()');
+    }
+  } finally {
+    await cdp.detach();
+  }
 });
 
 browserTest('CI01 content script ignores invalidated extension APIs after the extension reloads', async ({ run }) => {
@@ -1092,7 +1146,7 @@ async function appleFixture(run, explicitSubmit = false, site = widgetSite) {
     const secret = await detail();
     expect(secret.url).toBe(appleOrigin);
     expect(secret.password === applePassword).toBe(true);
-    await hint.close();
+    await closeSave(hint);
     return detail;
   }
   return { start, submit, result, quiet, offer, save, accessibility, reminders, items, initial };
@@ -1148,7 +1202,7 @@ for (const [name, site, html] of [
     const fixture = await widgetResult(run, html, site);
     await expect(run.page.getByText('Sign out')).not.toBeVisible();
     const detail = await fixture.save();
-    await resultTrace(run, ['login-attempt-consumed', 'parent-post', 'result-confirmed', 'popup-rendered']);
+    await resultTrace(run, ['login-attempt-consumed', 'parent-post', 'result-confirmed', 'save-panel-opened']);
     if (name === 'closed menu') {
       await expect(run.page.getByRole('button', { name: 'Menu' })).toHaveAttribute('aria-expanded', 'false');
       await expect(run.page.locator('nav[hidden] a')).toHaveText('Sign out');
@@ -1167,7 +1221,7 @@ for (const [name, site, html] of [
     expect(updated.password === replacement).toBe(true);
     const ids = (items) => items.filter((item) => item.account === appleUser).map((item) => item.id);
     expect(ids(await fixture.items())).toEqual(ids(before));
-    await hint.close();
+    await closeSave(hint);
     await run.page.reload();
     await noSave(run);
     expect(run.saveFrames.size).toBe(1);
@@ -1241,7 +1295,7 @@ browserTest('RE03 confirmation rechecks the inferred result before writing', asy
   const hint = await fixture.offer();
   await run.page.evaluate((html) => { document.body.innerHTML = html; }, verificationStep);
   await hint.getByRole('button', { name: '保存登录信息' }).click();
-  await expect.poll(async () => hint.isClosed() || await hint.getByText(/已变化|已失效/).isVisible().catch(() => false)).toBe(true);
+  await expect.poll(async () => saveClosed(hint) || await hint.getByText(/已变化|已失效/).isVisible().catch(() => false)).toBe(true);
   expect(await fixture.items()).toEqual(fixture.initial);
 });
 
@@ -1402,13 +1456,13 @@ browserTest('APPLE-04 repeated submission, dismissed update and blocked site lea
   await apple.result();
   const repeat = await apple.offer(true);
   await repeat.getByRole('button', { name: '关闭' }).click();
-  await expect.poll(() => repeat.isClosed()).toBe(true);
+  await expect.poll(() => saveClosed(repeat)).toBe(true);
   await noSave(run);
   await apple.submit(await apple.start(), 'typed', 'fixture-replacement');
   await apple.result();
   const hint = await apple.offer(true);
   await hint.getByRole('button', { name: '关闭' }).click();
-  await expect.poll(() => hint.isClosed()).toBe(true);
+  await expect.poll(() => saveClosed(hint)).toBe(true);
   await blockAppleSaves(run);
   // "Never save" applies to new logins, independently of the existing-account update above.
   await apple.submit(await apple.start(), 'typed', 'fixture-replacement', 'another-fixture@example.test');
@@ -1459,7 +1513,7 @@ for (const [id, gesture] of [['AD06', 'click'], ['AD06', 'enter'], ['MA02', 'cli
     const updated = await detail();
     expect(updated.url).toBe(appleOrigin);
     expect(updated.password === replacement).toBe(true);
-    await hint.close();
+    await closeSave(hint);
     expect(run.saveFrames.size).toBe(1);
   });
 }
@@ -1566,6 +1620,7 @@ function checkAppleTrace(events) {
     'result-waiting-document', 'result-waiting-verification', 'result-waiting-login-form',
     'result-waiting-child', 'result-observation-expired', 'result-failed', 'result-interrupted', 'candidate-expired',
     'popup-window-requested', 'popup-window-opened', 'popup-view-started', 'popup-rendered',
+    'save-panel-requested', 'save-panel-opened', 'save-panel-inactive',
     'save-prompt-suppressed', 'submission-discarded',
   ]);
   expect(events[0].code).toBe('trace-started');
@@ -2366,6 +2421,7 @@ browserTest('PARITY-050 moves an unfinished frame result to the verified parent 
         globalThis.fixtureConfirmationRequests = 0;
         globalThis.fixtureManualRequestSeen = false;
         chrome.tabs.sendMessage = (tabId, message, ...args) => {
+          if (mode === 'pending-window' && message.type === 'save-panel-show') return Promise.resolve(false);
           if (holdOldValidation && !fixtureOldResultHeld && message.type === 'navigation-result' &&
               message.frameExit && !message.observeUntil) {
             globalThis.fixtureOldResultHeld = true;
@@ -2700,6 +2756,209 @@ browserTest('DV-007 locked classification and conditional writes', async ({ run 
   await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
 });
 
+const vaultSite = 'https://secret-box.vault.example.test';
+const vaultAppId = 'secret-box.wugren100.bns.did';
+const launchInstance = vaultAppId + '@installer';
+
+function launchSession(appid) {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const identity = { kind: 'account', user_id: 'fixture-account', did: 'did:bns:fixture-account',
+    user_type: 'admin', show_name: 'Fixture', zone_host: 'vault.example.test', restricted: false, auth_method: 'password' };
+  const claims = { sub: identity.user_id, appid, iss: 'verify-hub', exp: Math.floor(Date.now() / 1000) + 600 };
+  return { identity, session_token: encode({ alg: 'EdDSA' }) + '.' + encode(claims) + '.fixture' };
+}
+
+async function launchGateway(run, mode = 'ready') {
+  const webRoot = resolve(root, 'web/dist');
+  const node = launchSession('control-panel');
+  const app = launchSession(vaultAppId);
+  const calls = [];
+  const callback = vaultSite + '/sso_callback?nonce=4321&redirect_url=' + encodeURIComponent(vaultSite + '/');
+  let callbacks = 0;
+  let resume;
+  const pending = new Promise(resolvePending => { resume = resolvePending; });
+  await run.control.evaluate(() => {
+    const channel = new BroadcastChannel('fixture-launch');
+    channel.onmessage = async ({ data: { url, options } }) => {
+      try {
+        const response = await fetch(url, options);
+        channel.postMessage({ body: await response.text(), status: response.status });
+      } catch {
+        channel.postMessage({ error: true });
+      }
+    };
+  });
+  await run.context.route(appOrigin + '/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === '/sso_refresh') return mode === 'expired' ? route.fulfill({ status: 401 }) : route.fulfill({ json: node });
+    if (path !== '/kapi/control-panel') return route.fulfill({ status: 404 });
+    const { method, params, sys } = request.postDataJSON();
+    expect(sys[1]).toBe(node.session_token);
+    calls.push({ method, params });
+    if (mode === 'offline') return route.abort();
+    if (mode === 'hold' && method === 'auth.prepare_app_launch') await pending;
+    const result = method === 'apps.list'
+      ? { apps: [{ app_id: vaultAppId, app_instance_id: launchInstance, web_hosts: ['secret-box'] }] }
+      : mode === 'access_denied' ? { status: mode }
+      : { status: 'ready', callback_url: mode === 'invalid' ? callback.replace(vaultSite, appOrigin) : callback };
+    return route.fulfill({ json: { result, sys: [sys[0]] } });
+  });
+  const setAppSession = () => run.context.addCookies([{
+    name: 'app-session', value: 'ok', url: vaultSite, httpOnly: true, secure: true, sameSite: 'None',
+  }]);
+  if (mode === 'direct') await setAppSession();
+  await run.context.route(vaultSite + '/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    expect(url.href).not.toContain(node.session_token);
+    expect(url.href).not.toContain(master);
+    if (url.pathname === '/sso_callback') {
+      expect(url.href).toBe(callback);
+      expect(++callbacks).toBe(1);
+      // Playwright only routes the first hop of a server redirect. Start a fresh navigation
+      // after simulating the gateway's one-time callback and host-only cookie.
+      await setAppSession();
+      return route.fulfill({ contentType: 'text/html', body: '<script>location.replace("/")</script>' });
+    }
+    if (url.pathname === '/') return route.fulfill({ path: resolve(webRoot, 'index.html') });
+    if (/^\/assets\/[\w.-]+\.(js|css)$/.test(url.pathname)) {
+      return route.fulfill({ path: resolve(webRoot, url.pathname.slice(1)) });
+    }
+    if (url.pathname === '/1.0/identifiers/self') return route.fulfill({ json: { hostname: 'vault.example.test' } });
+    if (url.pathname === '/sso_refresh') {
+      const cookies = await run.context.cookies(vaultSite);
+      if (!cookies.some(cookie => cookie.name === 'app-session' && cookie.value === 'ok')) return route.fulfill({ status: 401 });
+      return route.fulfill({ json: app });
+    }
+    if (url.pathname === '/kapi/nfs-server/') {
+      const { sys, params } = request.postDataJSON();
+      expect(sys[1]).toBe(app.session_token);
+      expect(params.bucket_id).toBe('user/' + vaultAppId + '/fixture-account/secret_box');
+      return route.fulfill({ json: { sys: [sys[0]], result: { binding: { version: 1, etag: 'etag', obj_id: 'object' } } } });
+    }
+    if (url.pathname.startsWith('/bucket/v1/') && url.pathname.endsWith('/current.json')) {
+      return route.fulfill({ json: { format: 'secret-vault-pointer', pointer_version: 1,
+        generation: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', updated_at: '2026-01-01T00:00:00.000Z' } });
+    }
+    return route.fulfill({ status: 404 });
+  });
+  return { calls, resume, callbacks: () => callbacks, nodeToken: node.session_token };
+}
+
+async function expectSecretBoxTab(run, button, mode = 'ready') {
+  const gateway = await launchGateway(run, mode);
+  const opened = run.context.waitForEvent('page', { timeout: 12000 });
+  await button.click();
+  const page = await Promise.race([
+    opened,
+    run.control.getByRole('alert').first().waitFor({ state: 'visible', timeout: 12000 }).then(async () => {
+      throw new Error(await run.control.getByRole('alert').first().innerText());
+    }),
+  ]);
+  await expect(page).toHaveURL(vaultSite + '/');
+  await expect(page).toHaveTitle(/BuckyOS Secret Box/);
+  await expect(page.locator('#masterPwd')).toBeVisible();
+  await expect(page.locator('#masterPwd')).toHaveValue('');
+  await expect(page.getByRole('button', { name: /Unlock vault|解锁保险箱/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Sign in to BuckyOS|登录 BuckyOS/ })).toHaveCount(0);
+  expect(gateway.calls).toEqual(mode === 'direct' ? [] : [{ method: 'apps.list', params: {} },
+    { method: 'auth.prepare_app_launch', params: { app_instance_id: launchInstance, redirect_url: vaultSite + '/' } }]);
+  expect(gateway.callbacks()).toBe(mode === 'direct' ? 0 : 1);
+  const stored = await run.worker.evaluate(async () => JSON.stringify([
+    await chrome.storage.local.get(null), await chrome.storage.session.get(null),
+  ]));
+  for (const secret of [gateway.nodeToken, master, 'nonce=4321']) expect(stored).not.toContain(secret);
+}
+
+async function popupLaunchButton(run) {
+  await run.control.bringToFront();
+  await run.control.reload();
+  const button = run.control.getByRole('button', { name: /打开网页 App/ });
+  await expect(button).toBeEnabled();
+  return button;
+}
+
+browserTest('A01 manage passwords S01 opens the signed-in vault from the account hint', async ({ run }) => {
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const list = await run.waitForHint(accountsTitle, '管理密码');
+  await expectSecretBoxTab(run, list.getByRole('button', { name: '管理密码' }));
+  await expect.poll(() => run.hints(accountsTitle)).toHaveLength(0);
+});
+
+browserTest('A02 manage passwords S02 requires the master password even with an unlocked extension', async ({ run }) => {
+  await run.unlock();
+  await expectSecretBoxTab(run, await popupLaunchButton(run));
+});
+
+browserTest('S07 direct app binding reuses its own login without delegation', async ({ run }) => {
+  await run.ask({ type: 'bind', appOrigin: vaultSite });
+  await expectSecretBoxTab(run, await popupLaunchButton(run), 'direct');
+});
+
+for (const [mode, error] of [['expired', /重新登录/], ['access_denied', /无权/], ['offline', /无法连接/], ['invalid', /回调无效/]]) {
+  browserTest('S05 launch errors stay in the popup / ' + mode, async ({ run }) => {
+    const button = await popupLaunchButton(run);
+    await launchGateway(run, mode);
+    const before = run.context.pages().length;
+    await button.click();
+    await expect(run.control.getByRole('alert').first()).toContainText(error);
+    expect(run.context.pages()).toHaveLength(before);
+  });
+}
+
+browserTest('S06 changing binding during launch discards the pending callback', async ({ run }) => {
+  const gateway = await launchGateway(run, 'hold');
+  const before = run.context.pages().length;
+  const { binding } = await run.ask({ type: 'state' });
+  const request = run.ask({ type: 'open-app', bindingId: binding.bindingId }).catch(error => error.message);
+  try {
+    await expect.poll(() => gateway.calls.length).toBe(2);
+    await run.ask({ type: 'unbind' });
+  } finally {
+    gateway.resume();
+  }
+  expect(await request).toMatch(/变化|失效/);
+  expect(run.context.pages()).toHaveLength(before);
+  expect(gateway.callbacks()).toBe(0);
+});
+
+browserTest('A04 manage passwords S06 rejects an expired account hint without opening a tab', async ({ run }) => {
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const first = await run.waitForHint(accountsTitle, '管理密码');
+  const oldId = new URL(first.url()).hash.slice(1);
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const current = await run.waitForHint(accountsTitle, '管理密码');
+  expect(new URL(current.url()).hash.slice(1)).not.toBe(oldId);
+  const tabs = await run.worker.evaluate(async () => (await chrome.tabs.query({})).map(tab => tab.id));
+  const reply = await current.evaluate(hintId => chrome.runtime.sendMessage({ type: 'hint-manage', hintId }), oldId);
+  expect(reply.error).toContain('提示已失效');
+  expect(await run.worker.evaluate(async () => (await chrome.tabs.query({})).map(tab => tab.id))).toEqual(tabs);
+});
+
+browserTest('H01 H02 hovering keeps the account list compact and clicking fills the selected account', async ({ run }) => {
+  await run.unlock();
+  await run.load({ style: 'native' });
+  const password = run.page.locator('#password');
+  await password.press('ArrowDown');
+  const list = await run.waitForHint(accountsTitle, 'Alice personal');
+  const alice = list.getByRole('button', { name: /Alice personal/u });
+  const bob = list.getByRole('button', { name: /Bob work/u });
+  const height = await list.evaluate(() => innerHeight);
+  for (const target of [alice, bob, list.locator('header')]) {
+    await target.hover();
+    await expect(list.locator('.account-preview')).toHaveCount(0);
+    expect(await list.evaluate(() => innerHeight)).toBe(height);
+  }
+  await bob.hover();
+  await bob.click();
+  await expect(run.page.locator('#user')).toHaveValue('bob');
+  await expect(password).toHaveValue(secretFixtures.bob);
+});
+
 browserTest('DV-008 click, filter, keyboard selection and no submit', async ({ run }) => {
   await run.unlock();
   await run.load({ style: 'native' });
@@ -2719,6 +2978,8 @@ browserTest('DV-008 click, filter, keyboard selection and no submit', async ({ r
   await expect(list.getByRole('button', { name: /Bob work/u })).toHaveCount(1);
   await expect(list.getByText('Alice personal')).toHaveCount(0);
   await run.page.locator('#user').press('ArrowDown');
+  // H03: keyboard focus still previews the selected account with a masked password.
+  await expect(list.locator('.account-preview dd')).toHaveText(['bob', '••••••••']);
   await list.getByRole('button', { name: /Bob work/u }).press('Enter');
   await expect(run.page.locator('#user')).toHaveValue('bob');
   await expect(run.page.locator('#password')).toHaveValue(secretFixtures.bob);

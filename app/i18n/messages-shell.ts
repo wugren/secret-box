@@ -1,5 +1,7 @@
 // Translation order: zh-TW, en, ja, ko, fr, de, es, ru, ar.
 export const shellMessages = {
+  '待识别条目': ['待辨識項目', 'Unidentified items', '未識別の項目', '미확인 항목', 'Éléments non identifiés', 'Nicht identifizierte Einträge', 'Elementos sin identificar', 'Неопознанные записи', 'عناصر غير محددة'],
+  '解锁条目': ['解鎖項目', 'Unlock item', '項目のロックを解除', '항목 잠금 해제', 'Déverrouiller l’élément', 'Eintrag entsperren', 'Desbloquear elemento', 'Разблокировать запись', 'فتح قفل العنصر'],
   '新建密码': ['新增密碼', 'New password', 'パスワードを追加', '새 비밀번호', 'Nouveau mot de passe', 'Neues Passwort', 'Nueva contraseña', 'Новый пароль', 'كلمة مرور جديدة'],
   '新建文章': ['新增文章', 'New article', '記事を作成', '새 문서', 'Nouvel article', 'Neuer Artikel', 'Nuevo artículo', 'Новая статья', 'مقالة جديدة'],
   '搜索文章标题、标签…': ['搜尋文章標題、標籤…', 'Search article titles or tags…', '記事タイトルやタグを検索…', '문서 제목 또는 태그 검색…', 'Rechercher un titre ou un tag…', 'Artikeltitel oder Tags suchen…', 'Buscar títulos o etiquetas…', 'Поиск по заголовкам и тегам…', 'ابحث في عناوين المقالات أو وسومها…'],

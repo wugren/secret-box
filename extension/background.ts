@@ -1,6 +1,6 @@
 import type {
   AccountUseTimes, AutomaticFillChoice, Binding, ExtensionRequest, FillDecision, HintView, ManualFill, ManualFillField, NavigationEvidence, PageCommand, PopupState,
-  Result, SaveOfferState, SavePromptDismissal, SaveResult, SiteEpoch, SiteRequest, SubmissionConfirmation, Target,
+  Result, SaveOfferState, SavePanelCommand, SavePromptDismissal, SaveResult, SiteEpoch, SiteRequest, SubmissionConfirmation, Target,
   VaultCommand, VaultPolicy, VaultRequest, VaultSessionReset, WritePermission,
 } from './protocol';
 import { accountUseKey, HINT_TTL, isPayPalDeveloperDashboard, loginPageTraceCodes, navigationAddress, navigationFingerprint,
@@ -9,11 +9,14 @@ import { accountUseKey, HINT_TTL, isPayPalDeveloperDashboard, loginPageTraceCode
 import { activeLogin, forgetExpiredLogin, forgetLogin, linkedDeclaredTransition, linkedTransition, loginExpiresAt, loginTabs, manualPendingInSource, onlyRemovedQuery,
   rememberLogin, resultLocation, trackedLogin, trackLogin } from './login-navigation';
 import type { NavigationStart, RequestOutcome, TrackedLogin } from './login-navigation';
-import { appOriginOf, sitePermission } from './origins';
+import { appOriginOf, passwordManagementUrl, sitePermission } from './origins';
+import { checkedAppCallback } from './app-launch';
 import { observeScriptValues } from './script-values';
 import { loginTraceUntil, readLoginTrace, recordLoginTrace, startLoginTrace, stopLoginTrace, tracedLoginTab } from './login-trace';
 import { isPayPalAccountDashboard, isPayPalAccountLogin, isPayPalAuthenticationPage, isPayPalDeveloperLogin, readDeclaredAuth } from './declared-auth';
 import { passwordOriginMatch } from './credential-origin';
+import { matchesPanelSender } from './save-panel';
+import type { PanelOwner } from './save-panel';
 
 type HintTarget = { target: Target; epoch: SiteEpoch; submissionId?: string; selectedItemId?: string; save: boolean; browser?: boolean };
 type SiteTarget = Omit<Target, 'formId' | 'documentId'> & { documentId?: string };
@@ -242,14 +245,14 @@ async function ensureOffscreen() {
   return opening;
 }
 
-async function vault<T = unknown>(command: VaultCommand, binding: Binding | null, expectedSite?: SiteAccess): Promise<T> {
+async function vault<T = unknown>(command: VaultCommand, binding: Binding | null, expectedSite?: SiteAccess, panelId?: string): Promise<T> {
   await ensureOffscreen();
   const policy = await profile();
   if (!sameBinding(binding, policy.binding)) throw new Error('密匣绑定已变化，请重新操作');
   if (expectedSite && !sameSiteEpoch(expectedSite.epoch, (await siteAccess(policy, expectedSite))?.epoch ?? null)) {
     throw new Error('站点授权已变化，请重新操作');
   }
-  const reply = await within(chrome.runtime.sendMessage({ channel: 'vault', policy, command } satisfies VaultRequest) as Promise<Result<T> | undefined>,
+  const reply = await within(chrome.runtime.sendMessage({ channel: 'vault', policy, command, panelId } satisfies VaultRequest) as Promise<Result<T> | undefined>,
     95_000, '密钥操作超时，请重试');
   if (!reply) throw new Error('密钥工作进程不可用，请重试');
   if (reply.error !== undefined) throw new Error(reply.error);
@@ -473,8 +476,25 @@ async function closeSavePromptWindow(windowId: number, hintId: string) {
   if (await ownedSavePromptWindow(windowId, hintId)) await chrome.windows.remove(windowId).catch(() => undefined);
 }
 
-function withdrawSavePrompt(login: TrackedLogin, hintId = login.savePromptWindow?.hintId) {
+function promptHintId(login: TrackedLogin) {
+  return login.savePanel?.hintId ?? login.savePromptWindow?.hintId;
+}
+
+async function panelCommand(tabId: number, panel: PanelOwner, command: SavePanelCommand) {
+  const timeout = command.type === 'save-panel-show' ? 3500 : command.type === 'save-panel-check' ? 1000 : 500;
+  const reply = chrome.tabs.sendMessage(tabId, command, { documentId: panel.documentId });
+  return await within(reply, timeout, '保存面板响应超时').catch(() => false) === true;
+}
+
+async function closeSavePanel(login: TrackedLogin, panel: PanelOwner) {
+  // Revoke before sending close. A late iframe or response cannot claim a replacement.
+  if (login.savePanel === panel) login.savePanel = undefined;
+  await panelCommand(login.source.tabId, panel, { type: 'save-panel-close', panelId: panel.panelId });
+}
+
+function withdrawSavePrompt(login: TrackedLogin, hintId = promptHintId(login)) {
   if (!hintId) return;
+  if (login.savePanel?.hintId === hintId) void closeSavePanel(login, login.savePanel);
   const window = login.savePromptWindow;
   if (window?.hintId === hintId) login.savePromptWindow = undefined;
   void chrome.runtime.sendMessage({ type: 'save-prompt-withdrawn', hintId }).catch(() => undefined);
@@ -484,7 +504,7 @@ function withdrawSavePrompt(login: TrackedLogin, hintId = login.savePromptWindow
 async function discardLogin(login: TrackedLogin, saved?: VaultPolicy, completedHintId?: string) {
   const { tabId } = login.source;
   if (!await forgetLogin(tabId, login)) return;
-  if (!completedHintId || login.savePromptWindow?.hintId !== completedHintId) withdrawSavePrompt(login);
+  if (!completedHintId || promptHintId(login) !== completedHintId) withdrawSavePrompt(login);
   if (Date.now() >= loginExpiresAt(login)) recordLoginTrace(tabId, 'candidate-expired');
   await restoreToolbar(tabId, login.hintId).catch(() => undefined);
   const { binding } = saved ?? await profile();
@@ -610,8 +630,9 @@ async function checkBrowserResult(saved: VaultPolicy, login: TrackedLogin, activ
   return tab;
 }
 
-type SavePromptPreparation = { hintId: string; finished: Promise<void>; creation?: Promise<void> };
+type SavePromptPreparation = { hintId: string; finished: Promise<void>; creation?: Promise<void>; autoNew?: boolean };
 const savePromptPreparations = new WeakMap<TrackedLogin, SavePromptPreparation>();
+const saveConfirmations = new WeakMap<TrackedLogin, { hintId: string; sender: chrome.runtime.MessageSender }>();
 
 function rejectedWindowBounds(error: unknown) {
   return /invalid value for bounds|bounds must be at least|window bounds are out of range/i.test(String(error));
@@ -629,23 +650,37 @@ async function createPromptWindow(options: chrome.windows.CreateData, revalidate
   }
 }
 
-function savePromptBounds(source: chrome.windows.Window) {
+function savePromptBounds(source: chrome.windows.Window, tabHeight?: number) {
   const { left, top, width: sourceWidth } = source;
   if (left === undefined || top === undefined || sourceWidth === undefined ||
       !Number.isFinite(left) || !Number.isFinite(top) || !Number.isFinite(sourceWidth) || sourceWidth <= 0) {
     throw new Error('无法确定原浏览器窗口的位置，请重新打开密匣');
   }
-  const width = 385;
-  const height = 410;
-  const inset = 14;
-  return { width, height, left: Math.round(left + sourceWidth - width - inset), top: Math.round(top + inset) };
+  // Chrome doesn't expose the password icon's position. Use the space above the
+  // page as an estimate, limiting the effect of docked DevTools and bookmarks.
+  const width = 360;
+  const toolbar = source.height && tabHeight ? source.height - tabHeight : 88;
+  const offsetY = source.state === 'fullscreen' ? 12 : Math.min(104, Math.max(76, toolbar - 8));
+  const inset = Math.min(132, Math.max(12, (sourceWidth - width) / 2));
+  return { width, left: Math.round(left + sourceWidth - width - inset), top: Math.round(top + offsetY) };
+}
+
+async function currentPromptSource(tab: chrome.tabs.Tab, requireFocus: boolean) {
+  const source = await chrome.windows.get(tab.windowId, { populate: true });
+  const active = source.tabs?.find((current) => current.active);
+  if (tab.id === undefined || (requireFocus && !source.focused) || source.incognito !== tab.incognito ||
+      active?.id !== tab.id || active.url !== tab.url) return;
+  return { source, active };
 }
 
 async function currentSavePromptBounds(tab: chrome.tabs.Tab, requireFocus: boolean) {
-  const source = await chrome.windows.get(tab.windowId, { populate: true });
-  if (tab.id === undefined || (requireFocus && !source.focused) || source.incognito !== tab.incognito ||
-      !source.tabs?.some((current) => current.id === tab.id && current.active && current.url === tab.url)) return;
-  return savePromptBounds(source);
+  const current = await currentPromptSource(tab, requireFocus);
+  if (current) return savePromptBounds(current.source, current.active.height);
+}
+
+function promptDocumentId(login: TrackedLogin) {
+  const target = login.result ?? login.destination ?? login.source;
+  return target.frameId ? target.topDocumentId : target.documentId;
 }
 
 async function presentBrowserHint(saved: VaultPolicy, login: TrackedLogin, manual = false, resume = false) {
@@ -665,11 +700,21 @@ async function presentSavePrompt(saved: VaultPolicy, login: TrackedLogin, hintId
   }
   let complete!: () => void;
   const finished = new Promise<void>((resolve) => { complete = resolve; });
-  const preparation: SavePromptPreparation = { hintId, finished };
+  const preparation: SavePromptPreparation = { hintId, finished, autoNew: false };
   savePromptPreparations.set(login, preparation);
   async function isCurrent() {
     return await trackedLogin(tabId) === login && savePromptPreparations.get(login) === preparation &&
       login.result === result && (result ? login.hintId : login.manualSaveHintId) === hintId;
+  }
+
+  async function presented() {
+    if (result) {
+      login.presented = true;
+      login.autoPresented = !manual;
+      login.autoNewPresented = preparation.autoNew;
+      if (login.saveOfferLocation && !manual) login.saveOfferWindowRequested = true;
+    }
+    await rememberLogin(login).catch(() => undefined);
   }
 
   async function alignWindow(id: number, tab: chrome.tabs.Tab, bounds: ReturnType<typeof savePromptBounds>) {
@@ -690,11 +735,20 @@ async function presentSavePrompt(saved: VaultPolicy, login: TrackedLogin, hintId
   }
 
   try {
-    if (!await isCurrent()) return;
+    if (!await isCurrent() || saveConfirmations.has(login)) return;
     const authorization = authorizationRev;
     const existing = login.savePromptWindow;
     const tab = await checkSavePromptCandidate(saved, login, hintId, undefined, false);
     if (!await isCurrent()) return;
+    const previous = login.savePanel;
+    if (previous) {
+      if (!await currentPromptSource(tab, true) || !await isCurrent()) return;
+      if (!resume && previous.ready && previous.hintId === hintId && previous.documentId === promptDocumentId(login) &&
+          await panelCommand(tabId, previous, { type: 'save-panel-check', panelId: previous.panelId, visible: true })) return;
+      await closeSavePanel(login, previous);
+      await rememberLogin(login).catch(() => undefined);
+      if (!await isCurrent()) return;
+    }
     if (!resume && existing?.hintId === hintId && await ownedSavePromptWindow(existing.id, hintId)) {
       if (manual || !result) {
         const bounds = await currentSavePromptBounds(tab, true);
@@ -728,32 +782,56 @@ async function presentSavePrompt(saved: VaultPolicy, login: TrackedLogin, hintId
     if (!await isCurrent()) return;
     if (login.savePromptWindow === existing) login.savePromptWindow = undefined;
 
-    let autoNew = false;
-    if (!manual) {
+    async function allowPresentation() {
       const view = await vault<HintView>({ type: 'hint-view', hintId }, saved.binding);
-      if (!await isCurrent()) return;
-      if (view.kind !== 'save' || view.action === 'none') return await discardLogin(login, saved);
-      autoNew = view.action === 'new';
-      if (autoNew) {
+      if (!await isCurrent()) return false;
+      if (view.kind !== 'save' || view.action === 'none') {
+        await discardLogin(login, saved);
+        return false;
+      }
+      preparation.autoNew = !manual && view.action === 'new';
+      if (preparation.autoNew) {
         const preference = await savePromptPreference(login.epoch);
         if (preference.blocked || (preference.dismissals?.[textFingerprint(view.account)] ?? 0) >= savePromptDismissalThreshold) {
           recordLoginTrace(tabId, 'save-prompt-suppressed');
-          return;
+          return false;
         }
       }
+      return true;
     }
 
-    const freshTab = await checkSavePromptCandidate(await profile(), login, hintId, undefined, false);
-    const bounds = await currentSavePromptBounds(freshTab, true);
-    if (!await isCurrent()) return;
-    if (authorization !== authorizationRev) throw new Error('密匣授权状态已变化');
-    if (!bounds) {
-      recordLoginTrace(tabId, 'popup-window-inactive');
+    if (!manual && !await allowPresentation()) return;
+    const source = await checkSavePromptCandidate(await profile(), login, hintId, undefined, false);
+    if (!await currentPromptSource(source, true) || !await isCurrent()) {
+      recordLoginTrace(tabId, 'save-panel-inactive');
       return;
     }
+    if (authorization !== authorizationRev) throw new Error('密匣授权状态已变化');
+    const documentId = promptDocumentId(login);
+    if (!documentId) throw new Error('待保存登录页面已变化');
+    // hint-view needs this provisional owner while show is waiting for the iframe's first render.
+    const panel: NonNullable<TrackedLogin['savePanel']> = { hintId, panelId: crypto.randomUUID(), documentId };
+    login.savePanel = panel;
+    recordLoginTrace(tabId, 'save-panel-requested');
+    const shown = await panelCommand(tabId, panel, { type: 'save-panel-show', hintId, panelId: panel.panelId });
+    if (login.savePanel !== panel) return;
+    if (shown && panel.frameDocumentId && await isCurrent() && authorization === authorizationRev &&
+        login.savePanel === panel && documentId === promptDocumentId(login)) {
+      panel.ready = true;
+      await presented();
+      recordLoginTrace(tabId, 'save-panel-opened');
+      return;
+    }
+    await closeSavePanel(login, panel);
+    await rememberLogin(login).catch(() => undefined);
+    if (!await isCurrent() || authorization !== authorizationRev || !await allowPresentation()) return;
+    const freshTab = await checkSavePromptCandidate(await profile(), login, hintId);
+    const bounds = await currentSavePromptBounds(freshTab, true);
+    if (!bounds || !await isCurrent() || authorization !== authorizationRev || documentId !== promptDocumentId(login) ||
+        freshTab.url !== source.url || source.windowId !== freshTab.windowId) return;
     recordLoginTrace(tabId, 'popup-window-requested');
     preparation.creation = (async () => {
-      const created = await createPromptWindow({ ...bounds, url: browserHintUrl(hintId), type: 'popup',
+      const created = await createPromptWindow({ ...bounds, height: 264, url: browserHintUrl(hintId), type: 'popup',
         focused: true, incognito: freshTab.incognito }, async () => {
         await checkSavePromptCandidate(await profile(), login, hintId);
         if (!await currentSavePromptBounds(freshTab, true) || !await isCurrent() || authorization !== authorizationRev) {
@@ -768,20 +846,14 @@ async function presentSavePrompt(saved: VaultPolicy, login: TrackedLogin, hintId
         throw new Error('保存提示的浏览窗口已变化');
       }
       login.savePromptWindow = { id: created.id, hintId };
-      if (result) {
-        login.presented = true;
-        login.autoPresented = !manual;
-        login.autoNewPresented = autoNew;
-        if (login.saveOfferLocation && !manual) login.saveOfferWindowRequested = true;
-      }
-      await rememberLogin(login).catch(() => undefined);
+      await presented();
       recordLoginTrace(tabId, 'popup-window-opened');
     })();
     await preparation.creation;
   } catch (error) {
     if (!await isCurrent()) return;
     recordLoginTrace(tabId, 'popup-open-failed');
-    if (result && !login.savePromptWindow) {
+    if (result && !promptHintId(login)) {
       login.presented = false;
       login.saveOfferWindowRequested = undefined;
       login.autoPresented = manual ? false : undefined;
@@ -826,6 +898,8 @@ async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omi
       (!manual && login.saveOfferUsed)) return;
   const manualHint = login.manualSaveHintId;
   const activeManualHintId = manualHint && (savePromptPreparations.get(login)?.hintId === manualHint ||
+    (login.savePanel?.hintId === manualHint && login.savePanel.ready &&
+      await panelCommand(result.tabId, login.savePanel, { type: 'save-panel-check', panelId: login.savePanel.panelId, visible: false })) ||
     (login.savePromptWindow?.hintId === manualHint && await ownedSavePromptWindow(login.savePromptWindow.id, manualHint)))
     ? manualHint : undefined;
   if ((!manual && activeManualHintId) || await trackedLogin(result.tabId) !== login || login.result) return;
@@ -1184,12 +1258,43 @@ function uiPath(sender: chrome.runtime.MessageSender) {
   return null;
 }
 
-async function resolveHint(saved: VaultPolicy, hintId: string, sender?: chrome.runtime.MessageSender): Promise<HintTarget> {
+async function verifyPanelSender(login: TrackedLogin, hintId: string, sender: chrome.runtime.MessageSender,
+  tab: chrome.tabs.Tab, reading = false) {
+  const panel = login.savePanel;
+  const { tabId } = login.source;
+  const mounting = reading && !panel?.ready && savePromptPreparations.get(login)?.hintId === hintId;
+  if (!panel || panel.hintId !== hintId || (!mounting && (!panel.ready || !panel.frameDocumentId)) ||
+      !matchesPanelSender(sender, tabId, panel) || sender.tab?.windowId !== tab.windowId || sender.tab.incognito !== tab.incognito ||
+      panel.documentId !== promptDocumentId(login)) throw new Error('提示已失效');
+  if (!await panelCommand(tabId, panel, { type: 'save-panel-check', panelId: panel.panelId, visible: !mounting })) {
+    throw new Error('保存提示已关闭或被遮挡');
+  }
+  // webNavigation does not enumerate chrome-extension iframe URLs on all Chrome
+  // builds. Verify the HTTPS parent directly. Its isolated content script owns
+  // the random panel URL, and Chrome identifies the requesting child document.
+  const top = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
+  if (!top || top.documentId !== panel.documentId || top.documentLifecycle !== 'active' ||
+      !await currentPromptSource(tab, true) || panel.documentId !== promptDocumentId(login) ||
+      activeLogin(tabId) !== login || login.savePanel !== panel || !matchesPanelSender(sender, tabId, panel)) {
+    throw new Error('提示已失效');
+  }
+  panel.frameDocumentId = sender.documentId;
+}
+
+async function resolveHint(saved: VaultPolicy, hintId: string, sender?: chrome.runtime.MessageSender, reading = false): Promise<HintTarget> {
+  const authorization = authorizationRev;
   const hint = await vault<HintTarget>({ type: 'hint-target', hintId }, saved.binding);
   if (hint.save) {
     const login = await trackedLogin(hint.target.tabId);
     if (!login || login.id !== hint.submissionId ||
         (hint.browser ? login.hintId : login.manualSaveHintId) !== hintId) throw new Error('提示已失效');
+    if (sender && login.savePanel) {
+      if (login.savePanel.hintId !== hintId || !matchesPanelSender(sender, hint.target.tabId, login.savePanel)) throw new Error('提示已失效');
+      const tab = await checkSavePromptCandidate(saved, login, hintId, hint);
+      await verifyPanelSender(login, hintId, sender, tab, reading);
+      if (authorization !== authorizationRev) throw new Error('密匣授权状态已变化');
+      return hint;
+    }
     if (sender && (!sender.tab || !topHintSender(sender, hintId))) throw new Error('提示已失效');
     const popup = sender?.tab;
     if (popup && login.savePromptWindow?.hintId !== hintId) {
@@ -1479,17 +1584,32 @@ async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chro
   }
 }
 
+async function openVaultApp(saved: VaultPolicy, hint?: { id: string; sender: chrome.runtime.MessageSender }) {
+  const { binding } = saved;
+  if (!binding?.bindingId) throw new Error('请先连接密匣');
+  const expected = authorizationRev;
+  await verifyBinding(binding);
+  const launch = await vault<string>({ type: 'prepare-app-launch' }, binding);
+  const origin = passwordManagementUrl(binding);
+  const url = origin === binding.appOrigin ? origin : checkedAppCallback(launch, origin);
+  const current = await verifyBinding(binding);
+  if (hint) await resolveHint(current, hint.id, hint.sender);
+  if (current.revision !== saved.revision || expected !== authorizationRev) throw new Error('密匣绑定已变化，请重新操作');
+  await chrome.tabs.create({ url }).catch(() => { throw new Error('无法打开密匣，请重试'); });
+}
+
 async function handleHint(message: Extract<ExtensionRequest, { type: `hint-${string}` }>, saved: VaultPolicy, sender: chrome.runtime.MessageSender) {
   const { hintId } = message;
-  const { target, epoch, save, submissionId, browser } = await resolveHint(saved, hintId, sender);
+  const { target, epoch, save, submissionId, browser } = await resolveHint(saved, hintId, sender, message.type === 'hint-view');
   switch (message.type) {
     case 'hint-view': {
       const view = await vault<HintView>({ type: 'hint-view', hintId }, saved.binding);
-      await resolveHint(await profile(), hintId, sender);
+      await resolveHint(await profile(), hintId, sender, true);
       if (view.kind === 'save') {
         const login = await trackedLogin(target.tabId);
-        if (!login || login.id !== submissionId || login.savePromptWindow?.hintId !== hintId) throw new Error('提示已失效');
-        if (browser && view.action === 'new' && !view.result) view.trackDismissal = login.hintId === hintId && login.autoNewPresented === true;
+        if (!login || login.id !== submissionId || promptHintId(login) !== hintId) throw new Error('提示已失效');
+        const autoNew = savePromptPreparations.get(login)?.autoNew ?? login.autoNewPresented;
+        if (browser && view.action === 'new' && !view.result) view.trackDismissal = login.hintId === hintId && autoNew === true;
         view.presentationExpiresAt = loginExpiresAt(login);
       }
       if (!browser || !loginTraceUntil(target.tabId)) return view;
@@ -1504,12 +1624,9 @@ async function handleHint(message: Extract<ExtensionRequest, { type: `hint-${str
     }
     case 'hint-manage': {
       if (save) throw new Error('当前提示用于保存');
-      const current = await verifyBinding(saved.binding);
-      if (!current.binding) throw new Error('请先连接密匣');
-      await resolveHint(current, hintId, sender);
-      await chrome.tabs.create({ url: appOriginOf(current.binding.appOrigin) });
+      await openVaultApp(saved, { id: hintId, sender });
       await notify(target, { type: 'hint-close', hintId }).catch(() => undefined);
-      await vault({ type: 'site-close', target, hintId }, current.binding).catch(() => undefined);
+      await vault({ type: 'site-close', target, hintId }, saved.binding).catch(() => undefined);
       return null;
     }
     case 'hint-unlock':
@@ -1545,7 +1662,13 @@ async function handleHint(message: Extract<ExtensionRequest, { type: `hint-${str
     }
     case 'hint-save': {
       if (!save) throw new Error('当前没有待保存的登录信息');
-      const result = await vault<SaveResult>({ type: 'hint-save', hintId, mode: message.mode, itemId: message.itemId }, saved.binding);
+      const owner = activeLogin(target.tabId);
+      if (!owner || owner.id !== submissionId || promptHintId(owner) !== hintId || saveConfirmations.has(owner)) {
+        throw new Error('保存提示已失效或正在保存');
+      }
+      saveConfirmations.set(owner, { hintId, sender });
+      const result = await vault<SaveResult>({ type: 'hint-save', hintId, mode: message.mode, itemId: message.itemId }, saved.binding)
+        .finally(() => saveConfirmations.delete(owner));
       if (result.state === 'saved' && submissionId) {
         if (message.mode === 'new') {
           const view = await vault<HintView>({ type: 'hint-view', hintId }, saved.binding).catch(() => undefined);
@@ -1648,7 +1771,7 @@ async function resetLoginSession(bindingId: string | undefined, cutoff: number) 
   await broadcastSiteCommand({ type: 'site-clear-autofill', bindingId }).catch(() => undefined);
   for (const tabId of await loginTabs()) {
     const login = await trackedLogin(tabId);
-    if (!login || (!login.savePromptWindow && !savePromptPreparations.has(login)) ||
+    if (!login || (!promptHintId(login) && !savePromptPreparations.has(login)) ||
         login.epoch.bindingId !== bindingId || login.submittedAt > cutoff || !await forgetLogin(tabId, login)) continue;
     withdrawSavePrompt(login);
     await restoreToolbar(tabId, login.hintId).catch(() => undefined);
@@ -1661,7 +1784,7 @@ async function unregisterLegacyScripts() {
   if (ids.length) await chrome.scripting.unregisterContentScripts({ ids });
 }
 
-async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageSender): Promise<unknown> {
+async function handle(message: ExtensionRequest & { panelToken?: string }, sender: chrome.runtime.MessageSender): Promise<unknown> {
   let submitted: TrackedLogin | undefined;
   if (message.type === 'login-hint-started' || message.type === 'login-hint-rendered') {
     if (typeof message.hintId === 'string' && topHintSender(sender, message.hintId)) {
@@ -2029,8 +2152,21 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
   }
   if (uiPath(sender) !== 'popup') throw new Error('请从扩展弹窗操作');
   if (sender.frameId && sender.frameId !== 0) throw new Error('请从扩展弹窗操作');
+  const toolbar = sender.url === chrome.runtime.getURL('popup.html');
+  // Only tabless toolbar popups can use a token. Offscreen checks that its port is still live.
+  const token = !sender.tab && typeof message.panelToken === 'string' && message.panelToken.startsWith('popup:')
+    ? message.panelToken : undefined;
+  const panelId = toolbar ? sender.documentId ?? token : undefined;
 
   switch (message.type) {
+    case 'prepare-panel':
+      if (!toolbar || (sender.tab && !sender.documentId)) throw new Error('请从扩展工具栏打开密匣');
+      await ensureOffscreen();
+      return null;
+    case 'open-app':
+      if (!binding?.bindingId || message.bindingId !== binding.bindingId) throw new Error('密匣绑定已变化，请重新操作');
+      await openVaultApp(saved);
+      return null;
     case 'state': {
       let toolbarTarget: PopupState['toolbarTarget'];
       const tab = binding ? await activeTab() : undefined;
@@ -2042,7 +2178,7 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
         }
       }
       const state = binding && await hasOrigin(binding.appOrigin)
-        ? await vault<{ expiresAt: number; pendingTab?: { tabId: number; origin: string } }>({ type: 'state', tabId: tab?.id }, binding)
+        ? await vault<{ expiresAt: number; pendingTab?: { tabId: number; origin: string } }>({ type: 'state', tabId: tab?.id }, binding, undefined, panelId)
           .catch(() => ({ expiresAt: 0, pendingTab: undefined }))
         : { expiresAt: 0, pendingTab: undefined };
       const tracked = state.pendingTab && await trackedLogin(state.pendingTab.tabId);
@@ -2051,9 +2187,9 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
         state.pendingTab.origin : undefined;
       let toolbarAccounts: string[] | undefined;
       const toolbarEpoch = toolbarTarget && siteEpoch(saved, toolbarTarget.origin);
-      if (toolbarTarget && toolbarEpoch) {
+      if (state.expiresAt && toolbarTarget && toolbarEpoch) {
         toolbarAccounts = await vault<string[]>({ type: 'toolbar-accounts', origin: toolbarTarget.origin,
-          epoch: toolbarEpoch }, binding, { ...toolbarTarget, epoch: toolbarEpoch })
+          epoch: toolbarEpoch }, binding, { ...toolbarTarget, epoch: toolbarEpoch }, panelId)
           .catch(() => undefined);
       }
       return { binding, toolbarTarget, toolbarAccounts, expiresAt: state.expiresAt, pendingSite } satisfies PopupState;
@@ -2086,7 +2222,7 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
       if ((resume && !resume.save && (!message.fillId || message.fillId !== resume.selectedItemId)) ||
           (message.fillId && (!resume || resume.save))) throw new Error('账号选择已变化，请重新操作');
       await verifyBinding(binding);
-      const state = await vault({ type: 'unlock', password: message.password, duration: message.duration }, binding);
+      const state = await vault({ type: 'unlock', password: message.password, duration: message.duration }, binding, undefined, panelId);
       if (resume && message.hintId) {
         const current = await resolveHint(await verifyBinding(binding), message.hintId);
         if (message.fillId) {
@@ -2124,7 +2260,7 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
     case 'detail': {
       const expected = authorizationRev;
       await verifyBinding(binding);
-      const value = await vault(message, binding);
+      const value = await vault(message, binding, undefined, panelId);
       await verifyBinding(binding);
       if (expected !== authorizationRev) throw new Error('密匣授权状态已变化');
       return value;
@@ -2183,7 +2319,7 @@ async function handle(message: ExtensionRequest, sender: chrome.runtime.MessageS
             throw new Error('待保存登录已失效');
           }
           await presentManualSaveHint(saved, login, hintId);
-          mounted = login.savePromptWindow?.hintId === hintId;
+          mounted = promptHintId(login) === hintId;
           if (mounted) {
             login.paypalManualHintId = hintId;
             await rememberLogin(login).catch(() => undefined);
@@ -2253,9 +2389,10 @@ async function paypalManualLocation(login: TrackedLogin, target: Omit<Target, 'f
 async function writePermission(message: WritePermission) {
   const expected = authorizationRev;
   const current = await verifyBinding(message.binding);
+  const login = await trackedLogin(message.target.tabId);
+  if (!login || login.id !== message.submissionId) throw new Error('待保存登录已失效');
   if (message.browser) {
-    const login = await trackedLogin(message.target.tabId);
-    if (!login || login.id !== message.submissionId || login.source.documentId !== message.target.documentId ||
+    if (login.source.documentId !== message.target.documentId ||
         !sameSiteEpoch(message.epoch, login.epoch)) throw new Error('待保存登录已失效');
     if (message.saveOfferHintId !== (login.saveOfferLocation ? login.hintId : undefined) ||
         (login.saveOfferLocation && (!login.hintId || message.automatic))) throw new Error('待保存提示已变化，请重新操作');
@@ -2266,6 +2403,22 @@ async function writePermission(message: WritePermission) {
     await verifyTarget(message.target, false);
     await verifySite(current, message.target, message.epoch);
     if (!await manualSaveAvailable(message.target, message.submissionId)) throw new Error('待保存登录已失效');
+  }
+  // The vault is waiting for this reply. Recheck the initiating UI without sending another vault request.
+  if (!message.automatic) {
+    const confirmation = saveConfirmations.get(login);
+    if (!confirmation || confirmation.hintId !== (message.browser ? login.hintId : login.manualSaveHintId)) {
+      throw new Error('原保存提示已失效');
+    }
+    const { hintId, sender } = confirmation;
+    if (login.savePanel) {
+      await verifyPanelSender(login, hintId, sender, await chrome.tabs.get(message.target.tabId));
+    } else {
+      const popup = login.savePromptWindow;
+      if (!popup || popup.hintId !== hintId || !topHintSender(sender, hintId) || popup.id !== sender.tab?.windowId ||
+          !await ownedSavePromptWindow(popup.id, hintId) || popup !== login.savePromptWindow) throw new Error('原保存提示已失效');
+    }
+    if (activeLogin(message.target.tabId) !== login || saveConfirmations.get(login) !== confirmation) throw new Error('原保存提示已失效');
   }
   if (expected !== authorizationRev) throw new Error('密匣授权状态已变化');
   return true;

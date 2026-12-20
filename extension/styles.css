@@ -33,12 +33,12 @@ small { font-size: 12px; color: var(--muted); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .identity p { color: var(--muted); font-size: 12px; }
-.brand-mark, .avatar {
-  display: grid; place-items: center; flex: none; width: 34px; height: 34px;
-  border-radius: 10px; color: #fff; font-weight: 700; background: #4163d0;
+.brand-mark { flex: none; width: 34px; height: 34px; }
+.hint .brand-mark { width: 24px; height: 24px; }
+.avatar {
+  display: grid; place-items: center; flex: none; width: 30px; height: 30px;
+  border-radius: 10px; font-weight: 700; background: #e9efff; color: var(--accent);
 }
-.hint .brand-mark { width: 24px; height: 24px; border-radius: 7px; font-size: 12px; }
-.avatar { width: 30px; height: 30px; background: #e9efff; color: var(--accent); }
 .status {
   flex: none; border-radius: 20px; padding: 3px 8px; color: #5b4630;
   background: #f5ebdf; font-size: 12px;
@@ -93,3 +93,26 @@ small { font-size: 12px; color: var(--muted); }
 .credentials dd { margin: 0; overflow-wrap: anywhere; }
 .account-preview dd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hint-footer { border-top: 1px solid var(--line); padding-top: 8px; }
+
+.save-prompt {
+  position: relative; grid-template-columns: minmax(0, 1fr);
+  padding: 16px; border: 0; border-radius: 0; overflow-wrap: anywhere;
+}
+.save-prompt > .icon-button {
+  position: absolute; top: 16px; right: 16px; width: 26px; padding: 0;
+  border-color: transparent; background: transparent; color: var(--muted);
+}
+.save-prompt > .icon-button:hover { background: #e9efff; color: var(--accent); }
+.save-prompt > .icon-button + p { margin-right: 32px; min-height: 26px; align-content: center; }
+.save-prompt > .icon-button + .credentials { padding-right: 36px; }
+.save-prompt .edit-actions { display: contents; }
+
+:root:has(.save-panel) { overscroll-behavior: contain; }
+.save-panel { gap: 10px; }
+.save-panel .credentials { gap: 6px; padding: 10px 12px; font-size: 13px; }
+.save-panel .credentials dd { unicode-bidi: isolate; }
+.save-panel .field input, .save-panel .field select { min-width: 0; }
+.save-panel .actions { border-top: 1px solid var(--line); padding-top: 12px; }
+.save-panel .actions .link { margin-right: auto; }
+.save-panel .button { min-width: 0; white-space: normal; }
+.save-panel .edit-actions { display: flex; flex-wrap: wrap; gap: 4px 16px; }

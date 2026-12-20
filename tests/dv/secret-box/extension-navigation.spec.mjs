@@ -194,13 +194,14 @@ async function response(route, releaseResource) {
   return route.abort();
 }
 
-const dv = test.extend({
-  run: async ({}, use) => {
+const panelDv = test.extend({
+  legacySaveWindow: [false, { option: true }],
+  run: async ({ viewport, legacySaveWindow }, use) => {
     const folder = await mkdtemp(resolve(tmpdir(), 'secret-box-navigation-browser-'));
     const held = Promise.withResolvers();
     let context;
     try {
-      context = await chromium.launchPersistentContext(folder, { headless: true, channel: 'chromium',
+      context = await chromium.launchPersistentContext(folder, { headless: true, channel: 'chromium', viewport,
         executablePath: process.env.SECRET_BOX_CHROMIUM_EXECUTABLE ?? undefined,
         args: ['--screen-info={1280x900}', '--disable-extensions-except=' + extensionDirectory, '--load-extension=' + extensionDirectory,
           '--host-resolver-rules=MAP id1.cloud.huawei.com ~NOTFOUND, MAP oauth-login1.cloud.huawei.com ~NOTFOUND, MAP developer.huawei.com ~NOTFOUND, MAP other.example.test ~NOTFOUND, MAP www.paypal.com ~NOTFOUND, MAP developer.paypal.com ~NOTFOUND'],
@@ -208,7 +209,21 @@ const dv = test.extend({
       await context.route('https://**/*', (route) => response(route, held.promise));
       const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
       const extension = 'chrome-extension://' + new URL(worker.url()).hostname;
-      await worker.evaluate(() => {
+      await worker.evaluate((legacy) => {
+        if (legacy) {
+          // Legacy window suites exercise a browser without an in-page save host.
+          const send = chrome.tabs.sendMessage.bind(chrome.tabs);
+          chrome.tabs.sendMessage = (id, message, ...args) =>
+            message.type === 'save-panel-show' ? Promise.resolve(false) : send(id, message, ...args);
+        } else {
+          // Count only accepted requests forwarded to the vault, without retaining their contents.
+          const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+          globalThis.saveCommands = 0;
+          chrome.runtime.sendMessage = (message, ...args) => {
+            if (message.channel === 'vault' && message.command?.type === 'hint-save') globalThis.saveCommands++;
+            return send(message, ...args);
+          };
+        }
         const api = chrome.action.openPopup?.bind(chrome.action);
         globalThis.openCalls = 0;
         globalThis.fallbackCalls = 0;
@@ -221,6 +236,8 @@ const dv = test.extend({
           if (!options.url?.startsWith(chrome.runtime.getURL('hint.html?surface=save#'))) return create(options);
           const positioned = options.left !== undefined || options.top !== undefined;
           globalThis.saveWindowRequests.push(positioned ? 'positioned' : 'unpositioned');
+          const { left, top, width, height, type } = options;
+          if (positioned) globalThis.saveBounds = { left, top, width, height, type };
           if (globalThis.saveWindowError && positioned) throw new Error(globalThis.saveWindowError);
           const created = await create(options);
           if (created?.id !== undefined) globalThis.fallbackCalls++;
@@ -244,7 +261,7 @@ const dv = test.extend({
             origin: new URL(event.url).origin, type: event.transitionType, qualifiers: event.transitionQualifiers,
           });
         });
-      });
+      }, legacySaveWindow);
       const control = context.pages()[0];
       await control.goto(extension + '/popup.html');
       const ask = async (message) => {
@@ -332,6 +349,463 @@ const dv = test.extend({
       await rm(folder, { recursive: true, force: true, maxRetries: 4 });
     }
   },
+});
+
+const dv = panelDv.extend({ legacySaveWindow: true });
+// Let the popup's content viewport follow the native browser window during resize.
+const compact = dv.extend({ viewport: null });
+
+const saveFrames = (run) => run.page.frames().filter((frame) =>
+  frame.url().startsWith(run.extension + '/hint.html?surface=panel&'));
+const button = (frame, name) => frame.getByRole('button', { name, exact: true });
+const saveCommands = (run) => run.worker.evaluate(() => globalThis.saveCommands);
+const accountRows = async (run, account) => (await run.ask({ type: 'items' })).items.filter((row) => row.account === account);
+
+async function noSaveWindow(run) {
+  expect(await run.worker.evaluate(() => globalThis.saveWindowRequests)).toEqual([]);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
+  expect(await run.promptUrl()).toBe(run.extension + '/popup.html');
+}
+
+async function showPanel(run, account, { manual = false, password = 'panel-fixture-password!' } = {}) {
+  await run.load('native');
+  await run.fill(account, password);
+  if (manual) {
+    await expect.poll(() => run.pending()).toMatchObject({ input: true, staged: true });
+    await run.ask({ type: 'open-pending' });
+  } else await run.submit();
+  return visiblePanel(run, account);
+}
+
+async function visiblePanel(run, account) {
+  await expect.poll(() => saveFrames(run).length, { timeout: 7_000 }).toBe(1);
+  const [frame] = saveFrames(run);
+  expect(frame.parentFrame()).toBe(run.page.mainFrame());
+  await expect(frame.locator('main.save-panel')).toContainText(account);
+  await expect(button(frame, '关闭')).toBeInViewport();
+  await noSaveWindow(run);
+  return frame;
+}
+
+// Inspect the actual iframe in its closed shadow root through Chromium's debugger.
+// Listening before login also catches short animations that finish before a locator resolves.
+async function watchPanelMotion(run) {
+  const session = await run.context.newCDPSession(run.page);
+  const animations = [];
+  await session.send('Animation.enable');
+  session.on('Animation.animationStarted', ({ animation }) => {
+    if (animation.type === 'WebAnimation') animations.push(animation.source);
+  });
+  return async (reduced) => {
+    if (reduced) {
+      expect(animations).toHaveLength(0);
+    } else {
+      await expect.poll(() => animations.length).toBe(1);
+      const [{ backendNodeId, duration }] = animations;
+      const { node } = await session.send('DOM.describeNode', { backendNodeId });
+      expect(node.nodeName).toBe('IFRAME');
+      expect(node.attributes).toContain('密匣保存登录信息');
+      expect(duration).toBeGreaterThan(0);
+      expect(duration).toBeLessThan(400);
+    }
+    await session.detach();
+  };
+}
+
+async function panelGeometry(frame) {
+  const iframe = await frame.frameElement();
+  return iframe.evaluate(async (element) => {
+    await Promise.all(element.getAnimations().map((animation) => animation.finished));
+    const { top, right, width, height } = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return { top, right: innerWidth - right, width, height, radius: parseFloat(style.borderRadius), shadow: style.boxShadow };
+  });
+}
+
+for (const manual of [false, true]) {
+  panelDv('Save panel T01 ' + (manual ? 'manual update' : 'automatic save') + ' uses the top-right iframe', async ({ run }) => {
+    const checkMotion = await watchPanelMotion(run);
+    const frame = await showPanel(run, manual ? 'alice' : 'panel-auto', { manual });
+    const geometry = await panelGeometry(frame);
+    expect(geometry).toMatchObject({ top: 16, right: 16, width: 360 });
+    expect(geometry.radius).toBeGreaterThan(0);
+    expect(geometry.shadow).not.toBe('none');
+    await checkMotion(false);
+    const main = frame.locator('main');
+    expect(await main.evaluate((el) => getComputedStyle(el).padding)).toBe('16px');
+    await expect(main.locator('header, h1, h2, .brand-mark')).toHaveCount(0);
+    await expect(frame.getByRole('button', { name: /最大化|最小化|Maximize|Minimize/u })).toHaveCount(0);
+    await expect(frame.getByLabel('密码已遮挡')).toHaveText('••••••••');
+    await expect(main).not.toContainText('panel-fixture-password!');
+    await expect(button(frame, manual ? '更新密码' : '保存登录信息')).toBeEnabled();
+    await run.page.screenshot({ path: test.info().outputPath('save-panel.png') });
+    await button(frame, '关闭').click();
+    await expect.poll(() => saveFrames(run).length).toBe(0);
+    expect(await saveCommands(run)).toBe(0);
+    await noSaveWindow(run);
+  });
+}
+
+panelDv('Save panel T02 fits narrow screens, respects reduced motion and scrolls long edits', async ({ run }) => {
+  await run.page.emulateMedia({ reducedMotion: 'reduce' });
+  await run.page.setViewportSize({ width: 340, height: 760 });
+  const checkMotion = await watchPanelMotion(run);
+  const frame = await showPanel(run, 'panel-narrow');
+  const size = await panelGeometry(frame);
+  expect(size).toMatchObject({ top: 16, right: 16, width: 308 });
+  await checkMotion(true);
+  const height = () => frame.evaluate(() => innerHeight);
+  await button(frame, '修改登录信息').click();
+  await button(frame, '修改密码').click();
+  await expect.poll(height).toBeGreaterThan(size.height);
+  await button(frame, '取消修改').click();
+  await expect.poll(height).toBe(size.height);
+  await button(frame, '修改登录信息').click();
+  const long = 'panel-long-'.repeat(150);
+  await frame.getByRole('textbox', { name: '账号' }).fill(long);
+  await button(frame, '应用修改').click();
+  await expect(frame.locator('.credentials')).toContainText(long);
+  await run.page.setViewportSize({ width: 320, height: 420 });
+  await expect.poll(() => panelGeometry(frame)).toMatchObject({ top: 16, right: 16, width: 288, height: 388 });
+  expect(await frame.evaluate(() => {
+    const el = document.scrollingElement;
+    return el.scrollHeight > el.clientHeight && el.scrollWidth === el.clientWidth;
+  })).toBe(true);
+  await button(frame, '忽略').scrollIntoViewIfNeeded();
+  await expect(button(frame, '忽略')).toBeInViewport();
+  await button(frame, '忽略').click();
+  await expect.poll(() => frame.isDetached()).toBe(true);
+  expect(await saveCommands(run)).toBe(0);
+  await noSaveWindow(run);
+});
+
+panelDv('Save panel T03 edits a new credential and commits once only after confirmation', async ({ run }) => {
+  await run.page.addInitScript(() => {
+    if (window !== top) return;
+    window.panelNotices = [];
+    window.addEventListener('message', (event) => {
+      if (!event.origin.startsWith('chrome-extension://') ||
+          !event.data?.type?.startsWith('secret-box-panel-')) return;
+      window.panelNotices.push({ type: event.data.type, keys: Object.keys(event.data).sort(),
+        validHeight: Number.isSafeInteger(event.data.height) });
+    });
+  });
+  const original = 'panel-before-edit';
+  const edited = 'panel-after-edit';
+  const frame = await showPanel(run, original);
+  await button(frame, '修改登录信息').click();
+  await frame.getByRole('textbox', { name: '账号' }).fill(edited);
+  await button(frame, '修改密码').click();
+  await frame.locator('input[type=password]').fill('panel-edited-password!');
+  await button(frame, '应用修改').click();
+  await expect(frame.locator('.credentials')).toContainText(edited);
+  await expect(frame.locator('main')).not.toContainText('panel-edited-password!');
+  expect(await accountRows(run, original)).toHaveLength(0);
+  expect(await accountRows(run, edited)).toHaveLength(0);
+  expect(await saveCommands(run)).toBe(0);
+  await button(frame, '保存登录信息').dblclick();
+  await expect(frame.getByText('已加密保存')).toBeVisible();
+  await expect(button(frame, '保存登录信息')).toHaveCount(0);
+  expect(await saveCommands(run)).toBe(1);
+  const rows = await accountRows(run, edited);
+  expect(rows).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: rows[0].id })).secret)
+    .toMatchObject({ url: login, password: 'panel-edited-password!' });
+  await button(frame, '关闭').click();
+  await expect.poll(() => frame.isDetached()).toBe(true);
+  const notices = await run.page.evaluate(() => window.panelNotices);
+  expect(notices.at(-1)).toMatchObject({ type: 'secret-box-panel-close', keys: ['type'] });
+  expect(notices.length).toBeGreaterThan(1);
+  for (const notice of notices.slice(0, -1)) {
+    expect(notice).toEqual({ type: 'secret-box-panel-size', keys: ['height', 'type'], validHeight: true });
+  }
+  await noSaveWindow(run);
+});
+
+panelDv('Save panel T03 returns to a locked update after unlock without writing early', async ({ run }) => {
+  const [alice] = await accountRows(run, 'alice');
+  const password = async () => (await run.ask({ type: 'detail', itemId: alice.id })).secret.password;
+  expect(await password()).toBe('fixture-A1!');
+  await run.ask({ type: 'lock' });
+  const locked = await showPanel(run, 'alice', { password: 'panel-updated!' });
+  await expect(button(locked, '更新密码')).toHaveCount(0);
+  const opened = run.context.waitForEvent('page');
+  await button(locked, '解锁以更新密码').click();
+  const unlock = await opened;
+  await expect.poll(() => locked.isDetached()).toBe(true);
+  await unlock.locator('input[type=password]').fill(master);
+  await button(unlock, '解锁').click();
+  await expect.poll(() => unlock.isClosed()).toBe(true);
+  const frame = await visiblePanel(run, 'alice');
+  await expect(button(frame, '更新密码')).toBeEnabled();
+  expect(await password()).toBe('fixture-A1!');
+  expect(await saveCommands(run)).toBe(0);
+  await button(frame, '更新密码').click();
+  await expect(frame.getByText('密码已更新')).toBeVisible();
+  expect(await password()).toBe('panel-updated!');
+  expect(await saveCommands(run)).toBe(1);
+  expect(await accountRows(run, 'alice')).toHaveLength(1);
+  await noSaveWindow(run);
+});
+
+panelDv('Save panel T03 ignore and never-save do not write or suppress an exact update', async ({ run }) => {
+  const ignored = await showPanel(run, 'panel-ignore');
+  await button(ignored, '忽略').click();
+  await expect.poll(() => ignored.isDetached()).toBe(true);
+  const preference = await showPanel(run, 'panel-preference');
+  await button(preference, '此站点不再自动询问').click();
+  await expect.poll(() => preference.isDetached()).toBe(true);
+  await run.load('native');
+  await run.fill('panel-suppressed', 'panel-suppressed-password!');
+  await run.submit();
+  await expect.poll(async () => !!(await run.pending())?.hintId).toBe(true);
+  await run.noPrompt();
+  expect(saveFrames(run)).toHaveLength(0);
+  const update = await showPanel(run, 'alice');
+  await button(update, '保留原密码').click();
+  await expect.poll(() => update.isDetached()).toBe(true);
+  expect(await saveCommands(run)).toBe(0);
+  const { items } = await run.ask({ type: 'items' });
+  expect(items.filter((row) => ['panel-ignore', 'panel-preference', 'panel-suppressed'].includes(row.account))).toHaveLength(0);
+  await noSaveWindow(run);
+});
+
+panelDv('Save panel T05 reuses one frame, recovers a removed host and revokes it on navigation', async ({ run }) => {
+  const account = 'panel-reopen';
+  const first = await showPanel(run, account);
+  await Promise.all([run.ask({ type: 'open-pending' }), run.ask({ type: 'open-pending' })]);
+  expect(await visiblePanel(run, account)).toBe(first);
+  // Simulate the site replacing its top-level DOM without dismissing the pending credential.
+  await run.page.evaluate(() => document.elementFromPoint(innerWidth - 60, 60).remove());
+  await expect.poll(() => first.isDetached()).toBe(true);
+  await run.ask({ type: 'open-pending' });
+  const next = await visiblePanel(run, account);
+  expect(next.url()).not.toBe(first.url());
+  await run.page.goto('https://other.example.test/unrelated');
+  await expect.poll(() => next.isDetached()).toBe(true);
+  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+  await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
+  expect(saveFrames(run)).toHaveLength(0);
+  expect(await saveCommands(run)).toBe(0);
+  expect(await accountRows(run, account)).toHaveLength(0);
+  await noSaveWindow(run);
+});
+
+panelDv('Save panel T05 rejects a trusted click through an opaque overlay', async ({ run }) => {
+  const account = 'panel-covered';
+  const frame = await showPanel(run, account);
+  await panelGeometry(frame);
+  await run.page.evaluate(() => {
+    const cover = document.createElement('div');
+    cover.id = 'cover';
+    cover.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:white;pointer-events:none';
+    document.documentElement.appendChild(cover);
+  });
+  await button(frame, '保存登录信息').click();
+  await expect(frame.getByRole('alert')).toContainText('遮挡');
+  expect(await saveCommands(run)).toBe(0);
+  expect(await accountRows(run, account)).toHaveLength(0);
+  await run.page.evaluate(() => document.querySelector('#cover').remove());
+  await button(frame, '关闭').press('Escape');
+  await expect.poll(() => frame.isDetached()).toBe(true);
+  await noSaveWindow(run);
+});
+
+panelDv('Save panel T05 keeps the account picker independent of a manual prompt', async ({ run }) => {
+  const frame = await showPanel(run, 'panel-manual', { manual: true });
+  await run.page.locator('#password').click();
+  const picker = () => run.page.frames().find((f) => f.url().startsWith(run.extension + '/hint.html#'));
+  await expect.poll(() => !!picker()).toBe(true);
+  const accounts = picker();
+  const alice = accounts.getByRole('button', { name: /Alice personal/u });
+  await expect(alice).toBeVisible();
+  expect(saveFrames(run)).toHaveLength(1);
+  expect(frame.isDetached()).toBe(false);
+  await alice.click();
+  // Choosing from a password field preserves a manually entered username.
+  await expect(run.page.locator('#username')).toHaveValue('panel-manual');
+  await expect(run.page.locator('#password')).toHaveValue('fixture-A1!');
+  await expect.poll(() => accounts.isDetached()).toBe(true);
+  expect(await saveCommands(run)).toBe(0);
+  await noSaveWindow(run);
+});
+
+// Only intercept the show request. The original check/close messages, frame, vault,
+// timeout and fallback window are exercised by Chromium throughout these cases.
+async function interruptPanelShow(run, mode) {
+  await run.worker.evaluate((mode) => {
+    const send = chrome.tabs.sendMessage.bind(chrome.tabs);
+    globalThis.panelShows = 0;
+    chrome.tabs.sendMessage = async (id, message, ...args) => {
+      if (message.type !== 'save-panel-show') return send(id, message, ...args);
+      globalThis.panelShows++;
+      if (mode === 'unsupported') throw new Error('Fixture: unsupported panel message');
+      if (mode === 'failed') return false;
+      const shown = await send(id, message, ...args);
+      if (!shown) return false;
+      await new Promise((resolve) => { globalThis.releasePanelReply = resolve; });
+      return shown;
+    };
+  }, mode);
+}
+
+for (const mode of ['unsupported', 'failed', 'late']) {
+  panelDv('Save panel T06 falls back once for a valid candidate when show is ' + mode, async ({ run }) => {
+    await interruptPanelShow(run, mode);
+    const account = 'panel-fallback-' + mode;
+    await run.load('native');
+    await run.fill(account, 'panel-fallback-password!');
+    await run.submit();
+    if (mode === 'late') {
+      const stale = await visiblePanel(run, account);
+      await expect.poll(() => run.worker.evaluate(() => !!globalThis.releasePanelReply)).toBe(true);
+      await button(stale, '保存登录信息').click();
+      await expect(stale.getByRole('alert')).toContainText('失效');
+      await expect.poll(() => stale.isDetached(), { timeout: 6_000 }).toBe(true);
+    }
+    const popup = await run.prompt(account);
+    if (mode === 'late') await run.worker.evaluate(() => globalThis.releasePanelReply());
+    expect(saveFrames(run)).toHaveLength(0);
+    expect(await saveCommands(run)).toBe(0);
+    expect(await accountRows(run, account)).toHaveLength(0);
+    await button(popup, '保存登录信息').click();
+    await expect(popup.getByText('已加密保存')).toBeVisible();
+    expect(await accountRows(run, account)).toHaveLength(1);
+    expect(await saveCommands(run)).toBe(1);
+    expect(await run.worker.evaluate(() => globalThis.panelShows)).toBe(1);
+    expect(await run.worker.evaluate(() => globalThis.saveWindowRequests)).toHaveLength(1);
+    expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+    expect(saveFrames(run)).toHaveLength(0);
+  });
+}
+
+panelDv('Save panel T06 never falls back when navigation revokes a pending show', async ({ run }) => {
+  await interruptPanelShow(run, 'late');
+  const account = 'panel-revoked';
+  const frame = await showPanel(run, account);
+  await expect.poll(() => run.worker.evaluate(() => !!globalThis.releasePanelReply)).toBe(true);
+  await run.page.goto('https://other.example.test/unrelated');
+  await expect.poll(() => frame.isDetached()).toBe(true);
+  await run.worker.evaluate(() => globalThis.releasePanelReply());
+  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+  await run.noPrompt();
+  await noSaveWindow(run);
+  expect(saveFrames(run)).toHaveLength(0);
+  expect(await saveCommands(run)).toBe(0);
+  expect(await accountRows(run, account)).toHaveLength(0);
+});
+
+async function moveSource(run, left, top, width) {
+  return run.worker.evaluate(async ({ id, left, top, width }) => {
+    const { windowId } = await chrome.tabs.get(id);
+    await chrome.windows.update(windowId, { left, top, width, height: 650, focused: true });
+    return chrome.windows.get(windowId);
+  }, { id: run.tabId(), left, top, width });
+}
+
+function expectPlacement(source, bounds) {
+  const inset = source.left + source.width - bounds.left - bounds.width;
+  expect(bounds.type).toBe('popup');
+  expect(bounds.width).toBeLessThan(385);
+  expect(bounds.height).toBeLessThan(410);
+  expect(bounds.top - source.top).toBeGreaterThanOrEqual(75);
+  expect(bounds.top - source.top).toBeLessThanOrEqual(105);
+  if (source.width >= 700) {
+    expect(Math.abs(inset - 130)).toBeLessThanOrEqual(10);
+  } else {
+    expect(bounds.left).toBeGreaterThanOrEqual(source.left);
+    expect(inset).toBeGreaterThanOrEqual(0);
+    expect(inset).toBeLessThan(120);
+  }
+}
+
+async function fittedHeight(popup) {
+  const main = popup.locator('main');
+  await expect.poll(() => main.evaluate((box) =>
+    Math.abs(innerHeight - box.getBoundingClientRect().height))).toBeLessThanOrEqual(2);
+  await expect(main.locator('header, h1, h2, .brand-mark')).toHaveCount(0);
+  await expect(popup.getByRole('button', { name: '关闭' })).toBeVisible();
+  const padding = await main.evaluate((box) => {
+    const style = getComputedStyle(box);
+    return [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft];
+  });
+  for (const side of padding) expect(side).toMatch(/^1[456]px$/u);
+  return popup.evaluate(() => innerHeight);
+}
+
+compact('Compact prompt T01/T03 repositions the same save window on a narrower source', async ({ run }) => {
+  await run.load('native');
+  const source = await moveSource(run, 50, 40, 980);
+  await run.fill('compact-fixture', 'compact-password!');
+  await run.submit();
+  const popup = await run.prompt('compact-fixture');
+  expectPlacement(source, await run.worker.evaluate(() => globalThis.saveBounds));
+  await expect(popup.getByLabel('密码已遮挡')).toHaveText('••••••••');
+  await expect(popup.locator('main')).not.toContainText('compact-password!');
+  const height = await fittedHeight(popup);
+  expect(height).toBeLessThan(410);
+  // Headless Chromium can mark both windows focused. Restore the source so
+  // lastFocusedWindow observes the same transition as a user switching back.
+  await run.worker.evaluate(async (id) => {
+    const { windowId } = await chrome.tabs.get(id);
+    await chrome.windows.update(windowId, { state: 'minimized' });
+    await chrome.windows.update(windowId, { state: 'normal', focused: true });
+  }, run.tabId());
+  const narrow = await moveSource(run, 240, 110, 480);
+  await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBe(login);
+  await run.ask({ type: 'open-pending' });
+  expect(await run.prompt('compact-fixture')).toBe(popup);
+  expectPlacement(narrow, await popup.evaluate(() => chrome.windows.getCurrent()));
+  expect(await fittedHeight(popup)).toBe(height);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect(await run.promptUrl()).toBe(run.extension + '/popup.html');
+  await popup.getByRole('button', { name: '关闭' }).click();
+  await expect.poll(() => popup.isClosed()).toBe(true);
+  expect((await run.ask({ type: 'items' })).items.some((item) => item.account === 'compact-fixture')).toBe(false);
+});
+
+compact('Compact prompt T01 opens a manual update at the source window', async ({ run }) => {
+  await run.load('native');
+  const source = await moveSource(run, 150, 85, 890);
+  await run.fill('alice', 'compact-updated!');
+  await expect.poll(() => run.pending()).toMatchObject({ input: true, staged: true });
+  await run.ask({ type: 'open-pending' });
+  const popup = await run.prompt('更新密码');
+  expectPlacement(source, await run.worker.evaluate(() => globalThis.saveBounds));
+  const height = await fittedHeight(popup);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  const alice = (await run.ask({ type: 'items' })).items.find((item) => item.account === 'alice');
+  const password = async () => (await run.ask({ type: 'detail', itemId: alice.id })).secret.password;
+  expect(await password()).toBe('fixture-A1!');
+  await popup.getByRole('button', { name: '更新密码' }).click();
+  await expect(popup.getByText('密码已更新')).toBeVisible();
+  expect(await fittedHeight(popup)).toBeLessThan(height);
+  expect(await password()).toBe('compact-updated!');
+});
+
+compact('Compact prompt T02 grows and shrinks during edits and scrolls for long accounts', async ({ run }) => {
+  await run.load('native');
+  await run.fill('compact-edit', 'compact-password!');
+  await run.submit();
+  const popup = await run.prompt('compact-edit');
+  const click = (name) => popup.getByRole('button', { name, exact: true }).click();
+  const height = await fittedHeight(popup);
+  await click('修改登录信息');
+  await click('修改密码');
+  expect(await fittedHeight(popup)).toBeGreaterThan(height);
+  await click('取消修改');
+  expect(await fittedHeight(popup)).toBe(height);
+  await click('修改登录信息');
+  const longAccount = 'long-account-'.repeat(150);
+  await popup.getByRole('textbox', { name: '账号' }).fill(longAccount);
+  await click('应用修改');
+  await expect(popup.getByText(longAccount, { exact: true })).toBeVisible();
+  await expect.poll(() => popup.evaluate(() => innerHeight)).toBeGreaterThan(height);
+  const root = popup.locator('html');
+  expect(await root.evaluate((el) => el.scrollHeight > el.clientHeight && el.scrollWidth === el.clientWidth)).toBe(true);
+  await click('保存登录信息');
+  await expect(popup.getByText('已加密保存')).toBeInViewport();
+  expect((await run.ask({ type: 'items' })).items.filter((item) => item.account === longAccount)).toHaveLength(1);
 });
 
 dv('PayPal TC-001 prompts once after authentication and saves to the login origin', async ({ run }) => {
@@ -847,16 +1321,18 @@ dv('CONFORMANCE T-010 a new-login site preference suppresses new offers and stil
   expect((await run.ask({ type: 'detail', itemId: alice.id })).secret.password).toBe('fixture-updated-with-site-preference!');
 });
 
-dv('CONFORMANCE T-010 retries rejected popup coordinates once and saves only after confirmation', async ({ run }) => {
+compact('CONFORMANCE T-010 retries rejected popup coordinates once and saves only after confirmation / Compact prompt T03', async ({ run }) => {
   await run.worker.evaluate(() => {
     globalThis.saveWindowError = 'Invalid value for bounds. Bounds must be at least 50% within visible screen space.';
   });
   const account = 'popup-placement-fixture';
   await run.load('native');
+  const source = await moveSource(run, 100, 75, 900);
   await run.fill(account, 'fixture-popup-placement!');
   await run.submit();
   const popup = await run.prompt(account);
   expect(await run.worker.evaluate(() => globalThis.saveWindowRequests)).toEqual(['positioned', 'unpositioned']);
+  expectPlacement(source, await run.worker.evaluate(() => globalThis.saveBounds));
   expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
   expect((await run.ask({ type: 'items' })).items.some((item) => item.account === account)).toBe(false);
   await popup.getByRole('button', { name: '保存登录信息' }).click();

@@ -76,6 +76,9 @@ elif sys.argv[1:] == ["browser"]:
     run_npm("ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=test_dir)
     run_npm("test", "--", "launch.spec.mjs", cwd=test_dir)
 elif sys.argv[1:2] in (["extension"], ["extension-navigation"], ["extension-all"]):
+    if sys.argv[1] != "extension-navigation":
+        # The extension's management links are checked against the actual web app.
+        run_npm("run", "build")
     run_npm("run", "build:extension")
     run_npm("ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=test_dir)
     specs = {

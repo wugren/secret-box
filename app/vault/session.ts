@@ -12,6 +12,7 @@ function nowIso(): string {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const onDemand = true;
 
 async function switchPointer(
   storage: VaultStorage,
@@ -55,7 +56,7 @@ async function discardGeneration(storage: VaultStorage, generation: string, erro
 export class VaultSession extends SharedVaultSession {
   static async create(storage: VaultStorage, password: string): Promise<VaultSession> {
     const generation = newUuid();
-    const { keyring, recipient } = await createKeyring(password, newUuid(), generation);
+    const { keyring, recipient } = await createKeyring(password, newUuid(), generation, onDemand);
     let staged: StagedGeneration;
     try {
       staged = await storage.writeKeyring(keyring);
@@ -69,7 +70,7 @@ export class VaultSession extends SharedVaultSession {
     const pointer = await switchPointer(storage, {
       format: 'secret-vault-pointer', pointer_version: 1, generation, updated_at: keyring.created_at,
     }, staged);
-    return new VaultSession(storage, pointer, keyring, recipient);
+    return new VaultSession(storage, pointer, keyring, recipient, onDemand);
   }
 
   static override async unlock(
@@ -78,8 +79,8 @@ export class VaultSession extends SharedVaultSession {
     stored: StoredObject<Keyring>,
     password: string,
   ): Promise<VaultSession> {
-    const recipient = await this.unlockGeneration(storage, pointer, stored, password);
-    return new VaultSession(storage, pointer, stored.value, recipient);
+    const recipient = await this.unlockGeneration(storage, pointer, stored, password, onDemand);
+    return new VaultSession(storage, pointer, stored.value, recipient, onDemand);
   }
 
   async exportBackup(onProgress?: (done: number, total: number) => void): Promise<Blob> {
@@ -105,7 +106,7 @@ export class VaultSession extends SharedVaultSession {
       recipient: await unlockBackup(backup, backupPassword),
       records: backup.items.flatMap((item) => item.versions.map(({ container }) => container)),
     };
-    const target = await createKeyring(targetPassword, targetKeyring.vault_id, newUuid());
+    const target = await createKeyring(targetPassword, targetKeyring.vault_id, newUuid(), onDemand);
     return this.replaceGeneration(previous, source, target);
   }
 
@@ -125,7 +126,7 @@ export class VaultSession extends SharedVaultSession {
     const recipient = await unlockRecipient(currentPassword, keyring);
     const plan = await listGenerationVersions(this.storage, generation);
     const total = plan.reduce((count, item) => count + item.versions.length, 0);
-    const target = await createKeyring(newPassword, keyring.vault_id, newUuid());
+    const target = await createKeyring(newPassword, keyring.vault_id, newUuid(), onDemand);
     let done = 0;
     return this.replaceGeneration(previous, { keyring, recipient, records: readGenerationRecords(this.storage, generation, plan) }, target, () => {
       done += 1;

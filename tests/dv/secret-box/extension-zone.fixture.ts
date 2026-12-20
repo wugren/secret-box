@@ -4,13 +4,49 @@ import { buildSecret, buildSummary } from '../../../shared/vault/items';
 import type { VaultStorage, WriteConditions } from '../../../shared/vault/storage';
 import type { ItemContainer, PasswordInput, StoredObject, StoredPointer } from '../../../shared/vault/types';
 import type { Binding } from '../../../extension/protocol';
+import { ZoneAccess as RealZoneAccess, ZoneAuthorizationError } from '../../../extension/zone';
+export { ZoneAuthorizationError } from '../../../extension/zone';
 
 const generation = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+// The DV worker runs in an isolated extension profile. Observe command names only.
+const panelClock = new BroadcastChannel('dv-panel');
+const realNow = Date.now;
+let loginExpired = false;
+const panelReads = { items: 0, 'toolbar-accounts': 0, 'check-connection': 0 };
+self.addEventListener('message', ({ data }) => {
+  const command = data?.request?.command?.type;
+  if (command === 'items' || command === 'toolbar-accounts' || command === 'check-connection') {
+    panelReads[command]++;
+  }
+});
+panelClock.onmessage = ({ data }) => {
+  if (data.offset !== undefined) Date.now = () => realNow() + data.offset;
+  if (data.logout) loginExpired = true;
+  panelClock.postMessage(panelReads);
+};
 const master = 'fixture-master-password';
 const origin = 'https://id1.cloud.huawei.com';
 const unreadableId = '00000000-0000-4000-8000-000000000777';
 const rotatingId = '00000000-0000-4000-8000-000000000778';
 const data = setup();
+// Playwright cannot route a dedicated worker's requests in the offscreen extension document.
+// Relay the original launch requests through the test's extension page.
+globalThis.fetch = async (input, init) => {
+  const channel = new BroadcastChannel('fixture-launch');
+  const { signal, ...options } = init ?? {};
+  try {
+    return await new Promise<Response>((resolve, reject) => {
+      channel.onmessage = ({ data }) => {
+        if (data.error) reject(new Error('Network failure'));
+        else resolve(new Response(data.body, { status: data.status }));
+      };
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+      channel.postMessage({ url: String(input), options });
+    });
+  } finally {
+    channel.close();
+  }
+};
 const metadataControl = new BroadcastChannel('fixture-password-metadata');
 let heldMetadata: Promise<void> | undefined;
 let releaseMetadata: (() => void) | undefined;
@@ -150,12 +186,15 @@ async function setup() {
   };
 }
 
-export class ZoneAuthorizationError extends Error {}
-
 export class ZoneAccess {
   constructor(private readonly appOrigin: string) {}
 
+  prepareAppLaunch(binding: Binding) {
+    return new RealZoneAccess(this.appOrigin).prepareAppLaunch(binding);
+  }
+
   async account(): Promise<Binding> {
+    if (loginExpired) throw new ZoneAuthorizationError('BuckyOS 会话已失效，请重新登录后再打开密匣');
     return { appOrigin: this.appOrigin, userId: 'fixture-account', zoneHost: 'vault.example.test', label: 'Fixture' };
   }
 

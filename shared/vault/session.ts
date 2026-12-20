@@ -1,4 +1,4 @@
-import { assertGeneration, newUuid, sealRecord, unlockRecipient } from './crypto';
+import { articleMarker, assertGeneration, canonicalJson, newUuid, sealRecord, unlockRecipient, verifyArticleMarker } from './crypto';
 import { VaultError } from './errors';
 import { buildSecret, buildSummary, normalizeName, normalizeTag, openItemRecord, openItemSecret, openItemSummary } from './items';
 import { itemIdFromBinding, VaultStorage, type WriteConditions } from './storage';
@@ -15,16 +15,43 @@ import type {
   StoredPointer,
 } from './types';
 
-interface CacheEntry {
-  summary: ItemSummary;
+interface Snapshot {
   container: ItemContainer;
   version: number;
   etag: string;
+}
+
+interface CacheEntry extends Snapshot {
+  summary: ItemSummary;
   secret?: ItemSecret;
+}
+
+type SummaryPatch = Partial<Pick<ItemSummary, 'favorite' | 'deleted' | 'tag' | 'name' | 'account'>>;
+
+function markerName(record: ItemContainer): string {
+  return `secret-box.article.v1.${record.vault_id}.${record.generation_id}.${record.item_id}`;
+}
+
+async function isKnownArticle(recipient: CryptoKey, record: ItemContainer): Promise<boolean> {
+  try {
+    const marker = localStorage.getItem(markerName(record));
+    return !!marker && await verifyArticleMarker(recipient, record, marker);
+  } catch {
+    return false;
+  }
+}
+
+async function rememberArticle(recipient: CryptoKey, record: ItemContainer): Promise<void> {
+  try {
+    localStorage.setItem(markerName(record), await articleMarker(recipient, record));
+  } catch {
+    // Private browsing or storage limits must not prevent opening or saving an article.
+  }
 }
 
 export class VaultSession {
   private entries = new Map<string, CacheEntry>();
+  private unidentified = new Map<string, Snapshot>();
   private issues: LoadIssue[] = [];
   private uncertain = false;
   private cleanupStarted = false;
@@ -34,6 +61,7 @@ export class VaultSession {
     private pointer: StoredPointer,
     protected keyring: Keyring,
     private recipient: CryptoKey | null,
+    private readonly onDemand = false,
   ) {}
 
   static async unlock(
@@ -51,18 +79,23 @@ export class VaultSession {
     pointer: StoredPointer,
     stored: StoredObject<Keyring>,
     password: string,
+    onDemand = false,
   ): Promise<CryptoKey> {
     const keyring = stored.value;
     if (keyring.generation_id !== pointer.value.generation) {
       throw new VaultError('invalid_envelope', '活动指针与 keyring 的代际不匹配');
     }
-    const recipient = await unlockRecipient(password, keyring);
+    const recipient = await unlockRecipient(password, keyring, onDemand);
     await storage.requireActivePointer(keyring.generation_id);
     return recipient;
   }
 
   get summaries(): ItemSummary[] {
     return Array.from(this.entries.values(), (entry) => entry.summary);
+  }
+
+  get lockedItems(): ReadonlyArray<{ id: string; updated_at: string }> {
+    return Array.from(this.unidentified, ([id, { container }]) => ({ id, updated_at: container.updated_at }));
   }
 
   get loadIssues(): LoadIssue[] {
@@ -92,17 +125,32 @@ export class VaultSession {
     }
     const bindings = await this.storage.listItemBindings(generation);
     const nextEntries = new Map<string, CacheEntry>();
+    const unidentified = new Map<string, Snapshot>();
     const issues: LoadIssue[] = [];
     for (const binding of bindings) {
       this.assertSameSession(keyring, recipient);
       const id = itemIdFromBinding(binding);
-      if (nextEntries.has(id)) continue;
+      if (nextEntries.has(id) || unidentified.has(id)) continue;
       try {
         const stored = await this.storage.readContainer(generation, id, binding.version);
         this.assertSameSession(keyring, recipient);
-        const summary = await this.readSummary(stored.value, keyring, recipient);
+        const { value: container, version, etag } = stored;
+        assertGeneration(container, keyring);
+        let summary: ItemSummary;
+        if (this.onDemand && container.container_version === 2) {
+          // This hint may be displayed, but never authorizes a read or mutation.
+          const { url: _url, ...hint } = container.metadata;
+          summary = hint;
+        } else {
+          if (this.onDemand && !await isKnownArticle(recipient, container)) {
+            unidentified.set(id, { container, version, etag });
+            continue;
+          }
+          this.assertSameSession(keyring, recipient);
+          summary = await openItemSummary(container, recipient);
+        }
         this.assertSameSession(keyring, recipient);
-        nextEntries.set(id, { summary, container: stored.value, version: stored.version, etag: stored.etag });
+        nextEntries.set(id, { summary, container, version, etag });
       } catch (error) {
         this.assertSameSession(keyring, recipient);
         issues.push({ id, error });
@@ -111,9 +159,28 @@ export class VaultSession {
     await this.storage.requireActivePointer(generation);
     this.assertSameSession(keyring, recipient);
     this.entries = nextEntries;
+    this.unidentified = unidentified;
     this.issues = issues;
     return Array.from(nextEntries.values(), (entry) => entry.summary)
       .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
+  }
+
+  async identifyItem(id: string): Promise<ItemSummary> {
+    const recipient = this.activeRecipient();
+    const previous = this.entries.get(id);
+    const snapshot = this.unidentified.get(id) ?? previous;
+    if (!snapshot) throw new VaultError('conflict', '条目已变更，请重新加载');
+    const summary = await this.withCurrentRecord(id, snapshot, async (container) => {
+      const verified = await openItemSummary(container, recipient);
+      if (previous) this.assertSummary(previous, verified);
+      return verified;
+    });
+    if (this.onDemand && summary.type === 'article') await rememberArticle(recipient, snapshot.container);
+    this.assertSnapshot(id, snapshot);
+    if (previous) return previous.summary;
+    this.unidentified.delete(id);
+    this.entries.set(id, { ...snapshot, summary });
+    return summary;
   }
 
   async openSecret(id: string, { cache = true } = {}): Promise<ItemSecret> {
@@ -132,6 +199,13 @@ export class VaultSession {
   async readCurrentItem(id: string, expectedRecordVersion?: string): Promise<{ summary: ItemSummary; secret: ItemSecret; recordVersion: string }> {
     const recipient = this.activeRecipient();
     const keyring = this.keyring;
+    if (this.onDemand) {
+      const entry = await this.verifiedEntry(id);
+      if (expectedRecordVersion !== undefined && entry.container.record_version_id !== expectedRecordVersion) {
+        throw new VaultError('conflict', '条目已变化，请重新选择');
+      }
+      return { summary: entry.summary, secret: entry.secret, recordVersion: entry.container.record_version_id };
+    }
     const stored = await this.storage.readContainer(keyring.generation_id, id);
     this.assertSameSession(keyring, recipient);
     assertGeneration(stored.value, keyring);
@@ -181,8 +255,12 @@ export class VaultSession {
     return { entry, summary: buildSummary(id, input, entry.summary), secret: buildSecret(input) };
   }
 
-  async updateSummary(id: string, patch: Partial<Pick<ItemSummary, 'favorite' | 'deleted' | 'tag' | 'name' | 'account'>>): Promise<ItemSummary> {
+  async updateSummary(id: string, patch: SummaryPatch): Promise<ItemSummary> {
     const entry = await this.ensureEntry(id);
+    return this.patchSummary(entry, patch);
+  }
+
+  private async patchSummary(entry: CacheEntry, patch: SummaryPatch): Promise<ItemSummary> {
     const keyring = this.keyring;
     const recipient = this.activeRecipient();
     const summary: ItemSummary = {
@@ -202,7 +280,7 @@ export class VaultSession {
 
   async toggleFavorite(id: string): Promise<ItemSummary> {
     const entry = await this.ensureEntry(id);
-    return this.updateSummary(id, { favorite: !entry.summary.favorite });
+    return this.patchSummary(entry, { favorite: !entry.summary.favorite });
   }
 
   async setDeleted(id: string, deleted: boolean): Promise<ItemSummary> {
@@ -214,6 +292,13 @@ export class VaultSession {
     this.activeRecipient();
     try {
       const result = await this.storage.deleteActiveContainer(this.currentGeneration, id, entry.etag);
+      if (this.onDemand && entry.summary.type === 'article') {
+        try {
+          localStorage.removeItem(markerName(entry.container));
+        } catch {
+          // Local markers are optional and cannot match a replacement record.
+        }
+      }
       this.entries.delete(id);
       return result;
     } catch (error) {
@@ -223,6 +308,11 @@ export class VaultSession {
 
   async listHistory(id: string): Promise<HistoryEntry[]> {
     this.activeRecipient();
+    if (this.onDemand) return this.withVerifiedEntry(id, () => this.historyEntries(id));
+    return this.historyEntries(id);
+  }
+
+  private async historyEntries(id: string): Promise<HistoryEntry[]> {
     const versions = (await this.storage.listContainerVersions(this.currentGeneration, id))
       .filter((version) => !version.is_delete_marker)
       .sort((left, right) => right.version - left.version);
@@ -233,10 +323,21 @@ export class VaultSession {
   }
 
   async readHistoryVersion(id: string, version: number): Promise<HistoryVersionView> {
+    if (this.onDemand) return this.withVerifiedEntry(id, (current) => {
+      if (version === current.version) {
+        return Promise.resolve({ version, summary: current.summary, secret: current.secret });
+      }
+      return this.historyVersion(id, version);
+    });
+    return this.historyVersion(id, version);
+  }
+
+  private async historyVersion(id: string, version: number): Promise<HistoryVersionView> {
     const recipient = this.activeRecipient();
     const keyring = this.keyring;
     const stored = await this.storage.readContainer(keyring.generation_id, id, version);
     this.assertSameSession(keyring, recipient);
+    if (this.onDemand && stored.version !== version) throw new VaultError('conflict', '条目已变更，请重新加载');
     assertGeneration(stored.value, keyring);
     const entry = await openItemRecord(stored.value, recipient);
     this.assertSameSession(keyring, recipient);
@@ -246,6 +347,7 @@ export class VaultSession {
   lock(): void {
     this.recipient = null;
     this.entries.clear();
+    this.unidentified.clear();
     this.issues = [];
   }
 
@@ -254,6 +356,7 @@ export class VaultSession {
     this.keyring = keyring;
     if (!this.isLocked) this.recipient = recipient;
     this.entries.clear();
+    this.unidentified.clear();
     this.issues = [];
   }
 
@@ -269,18 +372,62 @@ export class VaultSession {
     }
   }
 
-  private async readSummary(container: ItemContainer, keyring: Keyring, recipient: CryptoKey): Promise<ItemSummary> {
-    assertGeneration(container, keyring);
-    return openItemSummary(container, recipient);
+  private assertSnapshot(id: string, snapshot: Snapshot): void {
+    this.activeRecipient();
+    if ((this.entries.get(id) ?? this.unidentified.get(id)) !== snapshot) {
+      throw new VaultError('conflict', '条目已变更，请重新加载');
+    }
+  }
+
+  private assertSummary(entry: CacheEntry, verified: ItemSummary): void {
+    if (canonicalJson(verified) !== canonicalJson(entry.summary)) {
+      throw new VaultError('conflict', '条目已变更，请重新加载');
+    }
+  }
+
+  private async withCurrentRecord<T>(id: string, snapshot: Snapshot, read: (record: ItemContainer) => Promise<T>): Promise<T> {
+    const generation = this.currentGeneration;
+    const before = await this.storage.requireActivePointer(generation);
+    const stored = await this.storage.readContainer(generation, id);
+    this.assertSnapshot(id, snapshot);
+    assertGeneration(stored.value, this.keyring);
+    if (stored.version !== snapshot.version || stored.etag !== snapshot.etag
+      || canonicalJson(stored.value) !== canonicalJson(snapshot.container)) {
+      throw new VaultError('conflict', '条目已变更，请重新加载');
+    }
+    const result = await read(stored.value);
+    const after = await this.storage.requireActivePointer(generation);
+    this.assertSnapshot(id, snapshot);
+    if (before.version !== after.version) throw new VaultError('conflict', '条目已变更，请重新加载');
+    return result;
+  }
+
+  private async withVerifiedEntry<T>(id: string, read: (entry: CacheEntry & { secret: ItemSecret }) => Promise<T>): Promise<T> {
+    const recipient = this.activeRecipient();
+    const entry = this.entries.get(id);
+    if (!entry) throw new VaultError('conflict', '条目已变更，请重新加载');
+    return this.withCurrentRecord(id, entry, async (container) => {
+      const verified = await openItemRecord(container, recipient);
+      this.assertSnapshot(id, entry);
+      this.assertSummary(entry, verified.summary);
+      // Keep the authenticated secret local to this operation.
+      return read({ ...entry, ...verified });
+    });
+  }
+
+  private async verifiedEntry(id: string) {
+    return this.withVerifiedEntry(id, async (entry) => entry);
   }
 
   private async ensureEntry(id: string): Promise<CacheEntry> {
+    if (this.onDemand) return this.verifiedEntry(id);
     const recipient = this.activeRecipient();
     const keyring = this.keyring;
     const cached = this.entries.get(id);
     if (cached) return cached;
     const stored = await this.storage.readContainer(keyring.generation_id, id);
-    const summary = await this.readSummary(stored.value, keyring, recipient);
+    assertGeneration(stored.value, keyring);
+    const summary = await openItemSummary(stored.value, recipient);
     this.assertSameSession(keyring, recipient);
     const entry = { summary, container: stored.value, version: stored.version, etag: stored.etag };
     this.entries.set(id, entry);
@@ -299,8 +446,9 @@ export class VaultSession {
     this.assertSameSession(keyring, recipient);
     try {
       const written = await this.storage.writeActiveContainer(keyring.generation_id, container, options, releaseStagingSlot);
+      if (this.onDemand && summary.type === 'article') await rememberArticle(recipient, container);
       if (this.recipient === recipient && this.keyring === keyring) {
-        this.entries.set(summary.id, { summary, container, ...written, ...(cacheSecret ? { secret } : {}) });
+        this.entries.set(summary.id, { summary, container, ...written, ...(cacheSecret && !this.onDemand ? { secret } : {}) });
       }
       return summary;
     } catch (error) {

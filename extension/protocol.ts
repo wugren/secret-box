@@ -137,6 +137,7 @@ export type VaultSessionReset = {
   channel: 'vault-session-reset';
   bindingId: string | undefined;
   connectionInvalid: boolean;
+  webOnly?: boolean;
 };
 export type AccountChoice = Pick<ItemSummary, 'id' | 'name' | 'account' | 'tag'> & { sourceOrigin?: string };
 export function accountSuggestionText(account: string) {
@@ -207,7 +208,9 @@ export type ExtensionRequest = SiteRequest
   | { type: 'site-result-interrupted'; submissionId?: string; resultSubmissionId?: string;
       paypalManualInteraction?: true; reason?: ResultInterruption }
   | { type: 'site-save-offer-state'; submissionId: string; state: SaveOfferState }
+  | { type: 'prepare-panel' }
   | { type: 'state'; captureTarget?: boolean }
+  | { type: 'open-app'; bindingId: string }
   | { type: 'check-connection' }
   | { type: 'bind'; appOrigin: string }
   | { type: 'unbind' }
@@ -227,7 +230,13 @@ export type ExtensionRequest = SiteRequest
   | { type: 'hint-save'; hintId: string; mode: SaveMode; itemId?: string }
   | { type: 'hint-dismiss'; hintId: string; reason?: SavePromptDismissal };
 
+export type SavePanelCommand =
+  | { type: 'save-panel-show'; hintId: string; panelId: string }
+  | { type: 'save-panel-check'; panelId: string; visible: boolean }
+  | { type: 'save-panel-close'; panelId: string };
+
 export type PageCommand =
+  | SavePanelCommand
   | { type: 'widget-manual-reminder'; sourceOrigin: string; epoch: SiteEpoch; expiresAt: number }
   | { type: 'login-trace-enable'; until: number }
   | { type: 'focused-frame' }
@@ -260,6 +269,7 @@ export type PageCommand =
 
 export type VaultCommand =
   | { type: 'bind'; appOrigin: string }
+  | { type: 'prepare-app-launch' }
   | { type: 'policy-sync' }
   | { type: 'state'; tabId?: number }
   | { type: 'check-connection' }
@@ -291,7 +301,8 @@ export type VaultCommand =
   | { type: 'generation-cancel'; generatedId: string }
   | { type: 'fill'; target: Target; itemId: string; hintId?: string; resume?: boolean; recordVersion?: string; manual?: ManualFill };
 
-export type VaultRequest = { channel: 'vault'; policy: VaultPolicy; command: VaultCommand };
+export type PanelLifecycle = { panel: 'open' | 'close'; documentId: string };
+export type VaultRequest = { channel: 'vault'; policy: VaultPolicy; command: VaultCommand; panelId?: string };
 export type WritePermission = { channel: 'write-permission'; binding: Binding; target: Target; epoch: SiteEpoch;
   submissionId: string; browser: boolean; automatic?: boolean; saveOfferHintId?: string };
 export type AccountUseTimes = { channel: 'account-use-times'; keys: string[] };

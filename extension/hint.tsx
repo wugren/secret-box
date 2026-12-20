@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { accountSuggestionText, ask } from './protocol';
@@ -7,6 +7,12 @@ import './styles.css';
 
 const hintId = location.hash.slice(1);
 const standalone = window.parent === window && location.search === '?surface=save';
+const panel = window.parent !== window && new URLSearchParams(location.search).get('surface') === 'panel';
+
+function closePresentation() {
+  if (window.parent === window) window.close();
+  else window.parent.postMessage({ type: panel ? 'secret-box-panel-close' : 'secret-box-dismissed' }, '*');
+}
 
 function initialUpdate(view: HintView) {
   if (view.kind !== 'save') return '';
@@ -27,7 +33,6 @@ export function Hint() {
   const root = useRef<HTMLElement>(null);
   const refreshing = useRef<Promise<void> | null>(null);
   const refreshFailed = useRef(false);
-  const receivedWindowDeadline = useRef(false);
   const lastRefreshMessage = useRef(0);
   const reportedPresentation = useRef(false);
   const promptConnection = useRef<chrome.runtime.Port>(null);
@@ -35,12 +40,11 @@ export function Hint() {
   function refresh() {
     refreshing.current ??= ask<HintView & { tracePresentation?: boolean }>({ type: 'hint-view', hintId }).then((next) => {
       refreshFailed.current = false;
-      if (standalone) {
-        if (next.kind !== 'save' || !next.presentationExpiresAt) {
-          window.close();
+      if (standalone || panel) {
+        if (next.kind !== 'save' || !next.presentationExpiresAt || next.presentationExpiresAt <= Date.now()) {
+          closePresentation();
           return;
         }
-        receivedWindowDeadline.current = true;
         setPresentationExpiresAt(next.presentationExpiresAt);
       }
       setView(next);
@@ -51,8 +55,8 @@ export function Hint() {
     }, (reason: unknown) => {
       refreshFailed.current = true;
       const message = reason instanceof Error ? reason.message : '提示已失效';
-      if (standalone && !receivedWindowDeadline.current) {
-        window.close();
+      if (panel || (standalone && !presentationExpiresAt)) {
+        closePresentation();
         return;
       }
       if (window.parent === window && /(?:提示|待保存登录)已失效|待保存登录页面已变化/u.test(message)) {
@@ -74,6 +78,8 @@ export function Hint() {
     if (!hintId) return;
     if (window.parent === window) void ask({ type: 'login-hint-started', hintId }).catch(() => undefined);
     void refresh();
+    // A save panel never accepts commands from its embedding page.
+    if (panel) return;
     if (window.parent === window) {
       function withdraw(message: { type?: string; hintId?: string }, sender: chrome.runtime.MessageSender) {
         if (sender.url === chrome.runtime.getURL('background.js') &&
@@ -130,7 +136,7 @@ export function Hint() {
     if (!presentationExpiresAt) return;
     const deadline = presentationExpiresAt;
     function closeIfExpired() {
-      if (Date.now() >= deadline) window.close();
+      if (Date.now() >= deadline) closePresentation();
     }
     const timer = setTimeout(closeIfExpired, Math.max(0, deadline - Date.now()));
     window.addEventListener('focus', closeIfExpired);
@@ -178,11 +184,6 @@ export function Hint() {
       promptConnection.current = chrome.runtime.connect({ name: `save-prompt:${hintId}` });
     }
   }, [view]);
-
-  function closePresentation() {
-    if (window.parent === window) window.close();
-    else window.parent.postMessage({ type: 'secret-box-dismissed' }, '*');
-  }
 
   async function dismiss(reason?: SavePromptDismissal) {
     if (reason === 'never') {
@@ -239,6 +240,49 @@ export function Hint() {
     if (event.nativeEvent.isTrusted) action();
   };
   const saveView = view?.kind === 'save' ? view : undefined;
+  const hasPrompt = !!saveView && saveView.action !== 'none';
+  useLayoutEffect(() => {
+    const box = root.current;
+    if (!panel || !hasPrompt || !box) return;
+    let lastHeight = 0;
+    const reportSize = () => {
+      const height = Math.ceil(box.getBoundingClientRect().height);
+      if (!height || height === lastHeight) return;
+      lastHeight = height;
+      window.parent.postMessage({ type: 'secret-box-panel-size', height }, '*');
+    };
+    // Hidden cross-origin frames may have their first observer callback throttled.
+    reportSize();
+    const observer = new ResizeObserver(reportSize);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [hasPrompt]);
+  const fitWindow = standalone && hasPrompt;
+  useEffect(() => {
+    const box = root.current;
+    if (!fitWindow || !box) return;
+    let disposed = false;
+    let observer: ResizeObserver | undefined;
+    void chrome.windows.getCurrent().then((popup) => {
+      const id = popup.id;
+      if (disposed || id === undefined || popup.type !== 'popup') return;
+      observer = new ResizeObserver(() => {
+        // Window bounds include browser decorations, while the content box doesn't.
+        const frame = Math.max(0, window.outerHeight - window.innerHeight);
+        const height = Math.min(Math.ceil(box.getBoundingClientRect().height) + frame,
+          Math.floor(screen.availHeight * 0.8));
+        if (height !== window.outerHeight) {
+          void chrome.windows.update(id, { height }).catch(() => undefined);
+        }
+      });
+      observer.observe(box);
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      observer?.disconnect();
+    };
+  }, [fitWindow]);
+
   const saved = result?.state === 'saved';
   const unknown = result?.state === 'unknown';
   const updates = saveView?.action === 'update';
@@ -263,14 +307,18 @@ export function Hint() {
   }
 
   const preview = accounts.find(({ id }) => id === previewId);
-  if (saveView?.action === 'none') return null;
+  if (saveView?.action === 'none' || (panel && !hasPrompt)) return null;
 
-  return <main className="hint" ref={root} onKeyDown={keydown}>
-    <header className="hint-header">
-      <span className="brand-mark" aria-hidden="true">密</span>
-      <strong>{saveView ? saved ? '密匣' : updates ? '更新密码' : '保存登录信息' : '密匣账号'}</strong>
-      <button className="icon-button" aria-label="关闭" onClick={verifyClick(() => void dismiss('ignore'))}>×</button>
-    </header>
+  const title = saveView ? saved ? '密匣' : updates ? '更新密码' : '保存登录信息' : '密匣账号';
+  const closeButton = <button className="icon-button" aria-label="关闭"
+    onClick={verifyClick(() => void dismiss('ignore'))}>×</button>;
+  return <main className={panel ? 'hint save-prompt save-panel' : standalone ? 'hint save-prompt' : 'hint'}
+    ref={root} onKeyDown={keydown} aria-label={standalone || panel ? title : undefined}>
+    {standalone || panel ? closeButton : <header className="hint-header">
+      <img className="brand-mark" src="./icons/48.png" alt="" />
+      <strong>{title}</strong>
+      {closeButton}
+    </header>}
     {error && <p role="alert" className="notice error">{error}</p>}
     {!view && !error && <p role="status" className="muted">正在载入…</p>}
     {view?.kind === 'accounts' && hasSuggestions && <>
@@ -279,7 +327,6 @@ export function Hint() {
       {accounts.length > 0 && <div className="rows hint-accounts" aria-label="可填充的账号">
         {accounts.map((item) => <button key={item.id} className="row" data-option disabled={busy}
           onFocus={() => setPreviewId(item.id)} onBlur={() => setPreviewId(undefined)}
-          onPointerEnter={() => setPreviewId(item.id)} onPointerLeave={() => setPreviewId(undefined)}
           onClick={verifyClick(() => void act(() => ask({ type: 'hint-fill', hintId, itemId: item.id })))}>
           <span className="avatar" aria-hidden="true">{(item.account || item.name).slice(0, 1).toUpperCase()}</span>
           <span className="row-label"><strong>{accountSuggestionText(item.account)}</strong>
@@ -314,12 +361,14 @@ export function Hint() {
               onChange={(event) => setPasswordEdit(event.target.value)} />
           </label> : saveView.canEditPassword && <button className="link" disabled={busy}
             onClick={verifyClick(() => setPasswordEdit(''))}>修改密码</button>}
-          <button className="link" disabled={busy || passwordEdit === ''}
-            onClick={verifyClick(applyEdit)}>应用修改</button>
-          <button className="link" disabled={busy} onClick={verifyClick(() => {
-            setAccountEdit(undefined);
-            setPasswordEdit(undefined);
-          })}>取消修改</button>
+          <div className="edit-actions">
+            <button className="link" disabled={busy || passwordEdit === ''}
+              onClick={verifyClick(applyEdit)}>应用修改</button>
+            <button className="link" disabled={busy} onClick={verifyClick(() => {
+              setAccountEdit(undefined);
+              setPasswordEdit(undefined);
+            })}>取消修改</button>
+          </div>
         </> : <button className="link" disabled={busy}
           onClick={verifyClick(() => setAccountEdit(saveView.account))}>修改登录信息</button>)}
         {updates && !unknown && <label className="field">更新的条目
@@ -333,7 +382,7 @@ export function Hint() {
         {lockedUpdate && !unknown && <button className="link" disabled={busy}
           onClick={verifyClick(() => void act(async () => {
             await ask({ type: 'hint-unlock', hintId });
-            if (window.parent === window) window.close();
+            closePresentation();
           }))}>解锁以更新密码</button>}
         <div className="actions">
           {saveView.action === 'new' && !result && <button className="link" disabled={busy}
@@ -356,4 +405,5 @@ export function Hint() {
   </main>;
 }
 
-createRoot(document.getElementById('root')!).render(<Hint />);
+// Only the top document's direct child can present a save panel.
+if (!panel || window.parent === window.top) createRoot(document.getElementById('root')!).render(<Hint />);

@@ -19,6 +19,7 @@ import type {
 } from '../../shared/vault/types';
 import {
   filterItems,
+  formatDateTime,
   type NavKey,
   type SegmentKey,
 } from '../vault/format';
@@ -133,6 +134,7 @@ async function saveBackupArchive(directory: FileSystemDirectoryHandle, archive: 
 export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const { locale, t } = useLocale();
   const [summaries, setSummaries] = useState<ItemSummary[]>([]);
+  const [lockedItems, setLockedItems] = useState<VaultSession['lockedItems']>([]);
   const [issues, setIssues] = useState<LoadIssue[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<LocalizedText | null>(null);
@@ -144,8 +146,9 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const [progress, setProgress] = useState<LocalizedText | null>(null);
   const [pendingCleanup, setPendingCleanup] = useState<string | null>(null);
   const [modal, setModal] = useState<ModalState>({ kind: 'none' });
-  const [secretCache, setSecretCache] = useState<Map<string, ItemSecret>>(new Map());
-  const [revealed, setRevealed] = useState<Set<string>>(new Set());
+  const [pendingRead, setPendingRead] = useState<string | null>(null);
+  const [dialogSecret, setDialogSecret] = useState<{ id: string; secret: ItemSecret } | null>(null);
+  const [revealed, setRevealed] = useState<{ id: string; password: string } | null>(null);
   const [detailError, setDetailError] = useState<{ id: string; message: LocalizedText } | null>(null);
   const [articleView, setArticleView] = useState<ArticleView | null>(null);
   const [articleDrafts, setArticleDrafts] = useState<Map<string | null, ArticleDraft>>(() => new Map());
@@ -166,38 +169,68 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const articleRequest = useRef(0);
   const articleSavePending = useRef(false);
   const mobileManagement = useRef<HTMLDetailsElement>(null);
-  const detailEditRequest = useRef(0);
+  const itemRequest = useRef(0);
+  const listRequest = useRef(0);
   const historyRequest = useRef(0);
 
   useEffect(() => {
     busyRef.current = busy;
   }, [busy]);
 
+  const clearItem = useCallback(() => {
+    itemRequest.current += 1;
+    setPendingRead(null);
+    setDialogSecret(null);
+    setRevealed(null);
+    setDetailError(null);
+  }, []);
+
+  const hideContent = () => {
+    clearItem();
+    articleRequest.current += 1;
+    setArticleView((current) => current?.kind === 'read'
+      ? { kind: 'read', id: current.id, secret: null }
+      : current);
+  };
+
   const reload = useCallback(async (): Promise<boolean> => {
+    const request = ++listRequest.current;
+    const isCurrent = () => listRequest.current === request && !session.isLocked && !locking.current;
+    clearItem();
+    historyRequest.current += 1;
+    setHistorySelected(null);
+    setHistoryEntries([]);
     articleRequest.current += 1;
     setArticleView(null);
     setArticleDrafts(new Map());
     setLoading(true);
     setLoadError(null);
     setSummaries([]);
+    setLockedItems([]);
     setIssues([]);
-    setSecretCache(new Map());
-    setRevealed(new Set());
     try {
       const list = await session.loadList();
+      if (!isCurrent()) return false;
       setSummaries(list);
+      setLockedItems(session.lockedItems);
       setIssues(session.loadIssues);
       return true;
     } catch (error) {
-      setLoadError(errorText(error));
+      if (isCurrent()) setLoadError(errorText(error));
       return false;
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [session]);
+  }, [clearItem, session]);
 
   useEffect(() => {
     void reload();
+    return () => {
+      listRequest.current += 1;
+      itemRequest.current += 1;
+      articleRequest.current += 1;
+      historyRequest.current += 1;
+    };
   }, [reload]);
 
   useEffect(() => {
@@ -239,34 +272,30 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setSummaries((current) => current.map((item) => (item.id === summary.id ? summary : item)));
   }, []);
 
-  const loadSecret = useCallback(
-    async (id: string): Promise<ItemSecret | null> => {
-      if (session.isLocked || locking.current) return null;
-      const cached = secretCache.get(id);
-      if (cached) return cached;
-      const token = `secret:${id}`;
-      setBusy(token);
-      try {
-        const secret = await session.openSecret(id);
-        if (session.isLocked || locking.current) return null;
-        setDetailError((current) => current?.id === id ? null : current);
-        setSecretCache((current) => {
-          const next = new Map(current);
-          next.set(id, secret);
-          return next;
-        });
-        return secret;
-      } catch (error) {
-        if (session.isLocked || locking.current) return null;
-        setDetailError({ id, message: errorText(error) });
-        notify(errorText(error), 'error');
-        return null;
-      } finally {
-        setBusy((current) => (current === token ? null : current));
-      }
-    },
-    [notify, secretCache, session],
-  );
+  // Only the latest item action may display or copy its result.
+  const readItem = async <T,>(id: string, read: () => Promise<T>, accept: (value: T) => void) => {
+    if (session.isLocked || locking.current) return;
+    const request = ++itemRequest.current;
+    const isCurrent = () => itemRequest.current === request && !session.isLocked && !locking.current;
+    setPendingRead(id);
+    setDetailError(null);
+    try {
+      const value = await read();
+      if (isCurrent()) accept(value);
+    } catch (error) {
+      if (!isCurrent()) return;
+      hideContent();
+      setDetailError({ id, message: errorText(error) });
+      notify(errorText(error), 'error');
+    } finally {
+      if (isCurrent()) setPendingRead(null);
+    }
+  };
+
+  const loadSecret = (id: string, accept: (secret: ItemSecret) => void) =>
+    readItem(id, () => session.openSecret(id, { cache: false }), accept);
+
+  const loadDetail = (id: string) => loadSecret(id, (secret) => setDialogSecret({ id, secret }));
 
   const copy = useCallback(
     async (text: string, label: MessageKey = '内容') => {
@@ -285,27 +314,23 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     [notify, session],
   );
 
-  const handleReveal = async (summary: ItemSummary) => {
-    if (revealed.has(summary.id)) {
-      setRevealed((current) => {
-        const next = new Set(current);
-        next.delete(summary.id);
-        return next;
-      });
-      return;
-    }
-    const secret = await loadSecret(summary.id);
-    if (secret?.type === 'password') {
-      setRevealed((current) => new Set(current).add(summary.id));
-    }
+  const handleReveal = ({ id }: ItemSummary) => {
+    clearItem();
+    if (revealed?.id === id) return;
+    void loadSecret(id, (secret) => {
+      if (secret.type === 'password') setRevealed({ id, password: secret.password });
+    });
   };
 
-  const handleCopyItem = async (summary: ItemSummary) => {
-    const secret = await loadSecret(summary.id);
-    if (secret?.type === 'password') await copy(secret.password, '密码');
+  const handleCopyItem = ({ id }: ItemSummary) => {
+    if (revealed && revealed.id !== id) clearItem();
+    void loadSecret(id, (secret) => {
+      if (secret.type === 'password') void copy(secret.password, '密码');
+    });
   };
 
   const handleFavorite = async (summary: ItemSummary) => {
+    if (modal.kind === 'none') clearItem();
     setBusy(`favorite:${summary.id}`);
     try {
       const next = await session.toggleFavorite(summary.id);
@@ -319,6 +344,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   };
 
   const handleRestore = async (summary: ItemSummary) => {
+    clearItem();
     setBusy(`restore:${summary.id}`);
     try {
       const next = await session.setDeleted(summary.id, false);
@@ -332,12 +358,12 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   };
 
   const handleDelete = (summary: ItemSummary) => {
-    detailEditRequest.current += 1;
+    hideContent();
     setModal({ kind: 'confirm', id: summary.id, permanent: summary.deleted });
   };
 
   const handleTagEdit = (summary: ItemSummary) => {
-    detailEditRequest.current += 1;
+    hideContent();
     setTagError(null);
     setModal({ kind: 'tag', id: summary.id });
   };
@@ -393,16 +419,6 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
         replaceSummary(next);
         notify('条目已移入回收站');
       }
-      setSecretCache((current) => {
-        const next = new Map(current);
-        next.delete(modal.id);
-        return next;
-      });
-      setRevealed((current) => {
-        const next = new Set(current);
-        next.delete(modal.id);
-        return next;
-      });
       articleRequest.current += 1;
       setArticleView((current) => current?.id === modal.id ? null : current);
       setArticleDrafts((current) => {
@@ -423,15 +439,12 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     }
   };
 
-  const handleEdit = async (summary: ItemSummary) => {
-    const request = ++detailEditRequest.current;
+  const handleEdit = (summary: ItemSummary) => {
     setEditorError(null);
-    if (!secretCache.get(summary.id)) {
-      const secret = await loadSecret(summary.id);
-      if (!secret) return;
-    }
-    if (detailEditRequest.current !== request || session.isLocked || locking.current) return;
-    setModal({ kind: 'editor', mode: 'edit', id: summary.id, initialType: summary.type });
+    void loadSecret(summary.id, (secret) => {
+      setDialogSecret({ id: summary.id, secret });
+      setModal({ kind: 'editor', mode: 'edit', id: summary.id, initialType: summary.type });
+    });
   };
 
   const handleSave = async (input: ItemInput) => {
@@ -447,16 +460,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
         const id = modal.id;
         const next = await session.updateItem(id, input);
         replaceSummary(next);
-        setSecretCache((current) => {
-          const copyMap = new Map(current);
-          copyMap.delete(id);
-          return copyMap;
-        });
-        setRevealed((current) => {
-          const nextRevealed = new Set(current);
-          nextRevealed.delete(id);
-          return nextRevealed;
-        });
+        clearItem();
         notify('修改已保存并重新加密');
       }
       if (input.type === 'password' && (modal.mode === 'create' || nav !== 'deleted')) {
@@ -483,6 +487,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     if (articleSavePending.current) return;
     closeMobileManagement(next !== 'password' && next !== 'article');
     if (next === nav) return;
+    clearItem();
     articleRequest.current += 1;
     setArticleView(null);
     setNav(next);
@@ -494,6 +499,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     if (articleSavePending.current) return;
     if (articleView?.kind === 'read' && articleView.id === id) return;
     navigate('article');
+    clearItem();
     articleRequest.current += 1;
     setArticleView({ kind: 'read', id, secret: null });
   };
@@ -505,7 +511,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     const isCurrent = () => articleRequest.current === request && !session.isLocked && !locking.current;
     setArticleView({ kind: 'read', id, secret: null, loading: true });
     try {
-      const secret = await session.openSecret(id);
+      const secret = await session.openSecret(id, { cache: false });
       if (!isCurrent()) return;
       if (secret.type !== 'article') throw new VaultError('invalid_envelope', '条目类型错误');
       setArticleView({ kind: 'read', id, secret });
@@ -518,6 +524,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     if (articleSavePending.current || loading) return;
     const id = summary?.id ?? null;
     navigate('article');
+    clearItem();
     articleRequest.current += 1;
     setArticleSaveError(null);
     setArticleDrafts((current) => {
@@ -540,6 +547,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
   const leaveArticleView = () => {
     if (articleSavePending.current) return;
+    clearItem();
     articleRequest.current += 1;
     if (articleView?.kind === 'edit' && articleView.id) {
       setArticleView({ kind: 'read', id: articleView.id, secret: articleView.original ?? null });
@@ -580,7 +588,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   };
 
   const handleHistory = async (summary: ItemSummary) => {
-    detailEditRequest.current += 1;
+    hideContent();
     const request = ++historyRequest.current;
     setModal({ kind: 'history', id: summary.id });
     setHistoryEntries([]);
@@ -606,6 +614,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     if (modal.kind !== 'history') return;
     const request = ++historyRequest.current;
     const historyId = modal.id;
+    setHistorySelected(null);
     setHistoryLoading(true);
     setHistoryError(null);
     try {
@@ -751,6 +760,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   };
   const meta = nav === 'password' || nav === 'article' ? null : PAGE_META[nav];
   const articleWorkspace = nav === 'article';
+  const showLockedItems = lockedItems.length > 0 && !articleView && !query && nav !== 'fav' && segment === 'all';
   const primaryWorkspace = meta === null;
   const createLabel = articleWorkspace ? '新建文章' : '新建密码';
   const searchLabel = articleWorkspace ? '搜索文章标题、标签…' : '搜索名称、账号、标签…';
@@ -760,6 +770,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     if (articleWorkspace) {
       if (articleView?.kind !== 'edit') openArticleEditor();
     } else {
+      clearItem();
       setEditorError(null);
       setModal({ kind: 'editor', mode: 'create', initialType: 'password' });
     }
@@ -769,17 +780,26 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       openArticle(summary.id);
       return;
     }
-    detailEditRequest.current += 1;
-    setDetailError(null);
+    clearItem();
     setModal({ kind: 'detail', id: summary.id });
-    if (summary.type === 'password') void loadSecret(summary.id);
+    if (summary.type === 'password') void loadDetail(summary.id);
+  };
+  const identifyItem = (id: string) => {
+    clearItem();
+    void readItem(id, () => session.identifyItem(id), (summary) => {
+      setLockedItems((current) => current.filter((item) => item.id !== id));
+      setSummaries((current) => [summary, ...current]);
+      navigate(summary.deleted ? 'deleted' : summary.type);
+      setQuery('');
+      if (!summary.deleted) openItem(summary);
+    });
   };
   const initials = Array.from(identity.show_name || identity.did).slice(0, 2).join('').toUpperCase();
 
   const detailSummary = modal.kind === 'detail' ? summaries.find((item) => item.id === modal.id) : undefined;
-  const detailSecret = detailSummary ? secretCache.get(detailSummary.id) ?? null : null;
+  const detailSecret = dialogSecret && dialogSecret.id === detailSummary?.id ? dialogSecret.secret : null;
   const editorSummary = modal.kind === 'editor' && modal.id ? summaries.find((item) => item.id === modal.id) : undefined;
-  const editorSecret = editorSummary ? secretCache.get(editorSummary.id) ?? null : null;
+  const editorSecret = dialogSecret && dialogSecret.id === editorSummary?.id ? dialogSecret.secret : null;
   const historySummary = modal.kind === 'history' ? summaries.find((item) => item.id === modal.id) : undefined;
   const tagSummary = modal.kind === 'tag' ? summaries.find((item) => item.id === modal.id) : undefined;
   const confirmSummary = modal.kind === 'confirm' ? summaries.find((item) => item.id === modal.id) : undefined;
@@ -801,6 +821,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const managementActions = (
     <>
       <button className="nav-item" type="button" disabled={articleSaving} onClick={() => {
+        hideContent();
         setBackupError(null);
         setModal({ kind: 'backup' });
         closeMobileManagement(true);
@@ -808,6 +829,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
         <Icon name="download" /> {t('备份与恢复')}
       </button>
       <button className="nav-item" type="button" disabled={articleSaving} onClick={() => {
+        hideContent();
         setPasswordError(null);
         setModal({ kind: 'password' });
         closeMobileManagement(true);
@@ -828,7 +850,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       <div className="app">
         <aside className="sidebar">
           <div className="logo">
-            <div className="logo-mark"><Icon name="shield" /></div>
+            <img className="logo-mark" src="./secret-box.svg" alt="" />
             <div className="logo-text"><strong>{t('密匣')}</strong><small>{t('加密保险箱')}</small></div>
           </div>
           <p className="nav-label">{t('保险箱')}</p>
@@ -852,14 +874,14 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
         <div className="main-wrap">
           <header className={`topbar${primaryWorkspace ? ' workspace-topbar' : ''}`}>
-            <div className="mobile-brand"><Icon name="shield" /> {t('密匣')}</div>
+            <div className="mobile-brand"><img src="./secret-box.svg" alt="" /> {t('密匣')}</div>
             {primaryWorkspace ? createButton('workspace-create-desktop') : null}
             <div className="search-box">
               <Icon name="search" />
               <input
                 type="search"
                 value={query}
-                onChange={(event) => setQuery(event.target.value)}
+                onChange={(event) => { clearItem(); setQuery(event.target.value); }}
                 placeholder={t(searchLabel)}
                 aria-label={t(searchLabel)}
               />
@@ -918,6 +940,25 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
               </div>
             ) : null}
 
+            {showLockedItems ? (
+              <section className="locked-items" aria-labelledby="locked-items-title">
+                <h2 id="locked-items-title">
+                  <Icon name="lock" /> {t('待识别条目')} <span className="article-list-count">{number.format(lockedItems.length)}</span>
+                </h2>
+                <div className="locked-items-list">
+                  {lockedItems.map(({ id, updated_at }) => (
+                    <button key={id} type="button" onClick={() => identifyItem(id)} disabled={pendingRead === id}>
+                      {pendingRead === id ? <i className="spinner" /> : <Icon name="unlock" />}
+                      <span>
+                        <strong>{t(pendingRead === id ? '正在本地解密…' : '解锁条目')} · <bdi>{id.slice(0, 8)}</bdi></strong>
+                        <small>{t('更新于 {time}', { time: formatDateTime(updated_at, locale) })}</small>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
             {articleWorkspace ? (
               <ArticleWorkspace
                 items={filtered}
@@ -935,16 +976,15 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
                 onCreate={openCreate}
                 onLeave={leaveArticleView}
                 onDecrypt={() => void decryptArticle()}
-                onHide={() => {
-                  articleRequest.current += 1;
-                  setArticleView((current) => current?.kind === 'read'
-                    ? { kind: 'read', id: current.id, secret: null }
-                    : current);
-                }}
+                onHide={hideContent}
                 onEdit={openArticleEditor}
                 onDraftChange={changeArticleDraft}
                 onSave={(input) => void saveArticle(input)}
-                onCopy={(text) => void copy(text, '全文')}
+                onCopy={() => {
+                  if (articleSummary) void loadSecret(articleSummary.id, (secret) => {
+                    if (secret.type === 'article') void copy(articleMarkdown(secret), '全文');
+                  });
+                }}
                 onDelete={handleDelete}
                 onHistory={(summary) => void handleHistory(summary)}
                 onFavorite={(summary) => void handleFavorite(summary)}
@@ -955,42 +995,39 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
                 <div className={nav === 'password' ? 'toolbar password-toolbar' : 'toolbar'}>
                   {nav === 'all' ? (
                   <div className="segment">
-                    <button className={segment === 'all' ? 'active' : ''} type="button" aria-pressed={segment === 'all'} onClick={() => setSegment('all')}><Icon name="grid" /> {t('全部')}</button>
-                    <button className={segment === 'password' ? 'active t' : ''} type="button" aria-pressed={segment === 'password'} onClick={() => setSegment('password')}><Icon name="key" /> {t('密码')}</button>
-                    <button className={segment === 'article' ? 'active v' : ''} type="button" aria-pressed={segment === 'article'} onClick={() => setSegment('article')}><Icon name="file" /> {t('文章')}</button>
+                    <button className={segment === 'all' ? 'active' : ''} type="button" aria-pressed={segment === 'all'} onClick={() => { clearItem(); setSegment('all'); }}><Icon name="grid" /> {t('全部')}</button>
+                    <button className={segment === 'password' ? 'active t' : ''} type="button" aria-pressed={segment === 'password'} onClick={() => { clearItem(); setSegment('password'); }}><Icon name="key" /> {t('密码')}</button>
+                    <button className={segment === 'article' ? 'active v' : ''} type="button" aria-pressed={segment === 'article'} onClick={() => { clearItem(); setSegment('article'); }}><Icon name="file" /> {t('文章')}</button>
                   </div>
                   ) : null}
-                  <select className="sort-btn" aria-label={t('排序')} value={sortMode} onChange={(event) => setSortMode(event.target.value as SortMode)}>
+                  <select className="sort-btn" aria-label={t('排序')} value={sortMode} onChange={(event) => { clearItem(); setSortMode(event.target.value as SortMode); }}>
                     {Object.entries(SORT_LABELS).map(([value, label]) => <option value={value} key={value}>{t(label)}</option>)}
                   </select>
                 </div>
 
                 <div className="grid">
-              {filtered.length === 0 && !loadError ? (
+              {filtered.length === 0 && !loadError && !showLockedItems ? (
                 <div className="empty">
                   <Icon name="search" />
                   <h3>{loading ? t('正在加载…') : t('没有找到匹配的条目')}</h3>
                   <p>{nav === 'deleted' ? t('回收站为空') : t('换个关键词，或新建一个条目')}</p>
                 </div>
               ) : (
-                filtered.map((summary) => {
-                  const secret = secretCache.get(summary.id);
-                  return (
-                    <ItemCard
-                      key={summary.id}
-                      summary={summary}
-                      secret={revealed.has(summary.id) && secret?.type === 'password' ? secret.password : undefined}
-                      busy={busy === `secret:${summary.id}`}
-                      onOpen={() => openItem(summary)}
-                      onReveal={() => void handleReveal(summary)}
-                      onCopy={() => void handleCopyItem(summary)}
-                      onFavorite={() => void handleFavorite(summary)}
-                      onEditTag={() => handleTagEdit(summary)}
-                      onRestore={() => void handleRestore(summary)}
-                      onPermanentDelete={() => setModal({ kind: 'confirm', id: summary.id, permanent: true })}
-                    />
-                  );
-                })
+                filtered.map((summary) => (
+                  <ItemCard
+                    key={summary.id}
+                    summary={summary}
+                    secret={revealed?.id === summary.id ? revealed.password : undefined}
+                    busy={pendingRead === summary.id}
+                    onOpen={() => openItem(summary)}
+                    onReveal={() => handleReveal(summary)}
+                    onCopy={() => handleCopyItem(summary)}
+                    onFavorite={() => void handleFavorite(summary)}
+                    onEditTag={() => handleTagEdit(summary)}
+                    onRestore={() => void handleRestore(summary)}
+                    onPermanentDelete={() => handleDelete(summary)}
+                  />
+                ))
               )}
               {nav === 'all' && !query
                 ? issues.map((issue) => (
@@ -1054,28 +1091,21 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
           key={detailSummary.id}
           summary={detailSummary}
           secret={detailSecret}
-          loading={busy === `secret:${detailSummary.id}`}
+          loading={pendingRead === detailSummary.id}
           error={detailError?.id === detailSummary.id ? t(detailError.message) : null}
           onClose={() => {
-            detailEditRequest.current += 1;
+            clearItem();
             setModal({ kind: 'none' });
-            setDetailError(null);
           }}
-          onDecrypt={() => void loadSecret(detailSummary.id)}
-          onHideSecret={() => {
-            setSecretCache((current) => {
-              const next = new Map(current);
-              next.delete(detailSummary.id);
-              return next;
-            });
-          }}
+          onDecrypt={() => void loadDetail(detailSummary.id)}
+          onHideSecret={clearItem}
           onEdit={() => void handleEdit(detailSummary)}
           onDelete={() => handleDelete(detailSummary)}
           onHistory={() => void handleHistory(detailSummary)}
           onFavorite={() => void handleFavorite(detailSummary)}
           onEditTag={() => handleTagEdit(detailSummary)}
-          onCopyText={(text, label) => void copy(text, label)}
-          onCopyPassword={(text) => void copy(text, '密码')}
+          onCopyText={(text, label) => void loadSecret(detailSummary.id, () => void copy(text, label))}
+          onCopyPassword={() => handleCopyItem(detailSummary)}
         />
       ) : null}
 
@@ -1087,7 +1117,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
           secret={editorSecret}
           busy={busy === 'save'}
           error={editorError && t(editorError)}
-          onClose={() => { setModal({ kind: 'none' }); setEditorError(null); }}
+          onClose={() => { clearItem(); setModal({ kind: 'none' }); setEditorError(null); }}
           onSubmit={handleSave}
         />
       ) : null}
