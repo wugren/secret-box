@@ -3,6 +3,11 @@ web/dist/
 extension/dist/
 extension/releases/
 dapp_dist/
+/dist/dev/
+/channels/dev.json
+/channels/dev.json.*.tmp
+*.install-plan.json
+/dist/production/
 plan.json
 *.pikg
 .env

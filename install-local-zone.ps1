@@ -1,6 +1,6 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([string] $SessionTokenFile)
+param([string] $SessionTokenFile, [switch] $Dev)
 
 $ErrorActionPreference = 'Stop'
 
@@ -128,11 +128,40 @@ function Test-DeploymentDigest {
     return ($Deployment.pikg_digest -replace '^sha256:', '') -ieq $packageDigest
 }
 
-$expectedZone = 'did:bns:wugren100'
+function Invoke-ZoneLogin {
+    param(
+        [string] $Endpoint,
+        [string] $Username
+    )
+
+    $nodeCommand = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $nodeCommand) {
+        $nodeCommand = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    $loginScript = Join-Path $PSScriptRoot 'scripts\zone-login.mjs'
+    if (-not $nodeCommand -or -not (Test-Path -LiteralPath $loginScript -PathType Leaf)) {
+        throw 'The local login helper is unavailable. Run npm ci in the repository first.'
+    }
+    $loginArgs = @($loginScript, '--endpoint', $Endpoint)
+    if ($Username) { $loginArgs += @('--username', $Username) }
+    $json = & $nodeCommand.Source @loginArgs
+    $loginExit = $LASTEXITCODE
+    try {
+        $result = ($json -join "`n") | ConvertFrom-Json
+    } catch {
+        throw "Zone login returned invalid JSON (exit $loginExit)."
+    }
+    if ($loginExit -ne 0 -or $result.ok -ne $true -or -not $result.data.session_token) {
+        $detail = if ($result.error) { "$($result.error.code) $($result.error.message)" } else { "exit $loginExit" }
+        throw "Zone login failed: $detail"
+    }
+    return $result.data.session_token
+}
+
 $localGateway = 'http://127.0.0.1:3180'
-$buckyOsRoot = 'C:\buckyos'
+$buckyOsRoot = if ($env:BUCKYOS_ROOT) { $env:BUCKYOS_ROOT } else { 'C:\buckyos' }
 $zoneCli = Join-Path $buckyOsRoot 'bin\buckyos.cmd'
-# Use the installed device identity and local gateway, independent of CLI profiles.
+# Keep the local target independent of CLI profiles and ambient session overrides.
 $configRoot = Join-Path ([IO.Path]::GetTempPath()) ("secret-box-cli-{0}" -f [Guid]::NewGuid().ToString('N'))
 $zoneArgs = @('--config-dir', $configRoot, '--non-interactive', '--yes', '--output', 'json')
 $zoneEnvironment = @{
@@ -146,6 +175,7 @@ $zoneEnvironment = @{
 }
 $planPath = $null
 $snapshotPath = $null
+$loginTokenPath = $null
 $lock = $null
 $lockHeld = $false
 $locationPushed = $false
@@ -154,21 +184,13 @@ $exitCode = 0
 try {
     if ($SessionTokenFile) {
         $sessionFile = Get-Item -LiteralPath $SessionTokenFile
-        if ($sessionFile.PSIsContainer) {
-            throw '-SessionTokenFile must point to a file.'
-        }
-        # A session file disables the CLI's implicit local-device connection.
-        $zoneArgs += @('--zone', $expectedZone, '--endpoint', $localGateway, '--session-token-file', $sessionFile.FullName)
+        if ($sessionFile.PSIsContainer) { throw '-SessionTokenFile must point to a file.' }
     }
     if (-not (Test-Path -LiteralPath $zoneCli -PathType Leaf)) {
         throw "Local BuckyOS CLI not found at $zoneCli."
     }
     $nodeIdentityPath = Join-Path $buckyOsRoot 'etc\node_identity.json'
-    $node = Get-Content -LiteralPath $nodeIdentityPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($node.zone_did -cne $expectedZone) {
-        throw "Local node is registered to '$($node.zone_did)', expected $expectedZone."
-    }
-    $npm = (Get-Command npm.cmd -CommandType Application).Source
+    $npm = (Get-Command npm.cmd -CommandType Application | Select-Object -First 1).Source
     Push-Location -LiteralPath $PSScriptRoot
     $locationPushed = $true
     $packCli = Join-Path $PSScriptRoot 'node_modules\.bin\buckyos.cmd'
@@ -185,14 +207,6 @@ try {
         $package.pikg_file -cne "$($app.name)-$appVersion.pikg" -or -not $package.output_dir) {
         throw 'Check the App DID, name, version, PIKG filename and output directory in dapp_meta.'
     }
-    $outputDir = [IO.Path]::GetFullPath((Join-Path $metaDir $package.output_dir))
-    $packagePath = Join-Path $outputDir $package.pikg_file
-
-    $identity = Invoke-ZoneCommand -CommandArgs @('auth', 'whoami')
-    if ($identity.zone -cne $expectedZone) {
-        throw "Expected local Zone $expectedZone, got '$($identity.zone)'."
-    }
-
     $lock = [Threading.Mutex]::new($false, 'Local\BuckyOS.SecretBox.Install')
     try {
         $lockHeld = $lock.WaitOne(0)
@@ -203,19 +217,76 @@ try {
         throw 'Another Secret Box build and install is running in this Windows session.'
     }
 
-    Write-Host "Building $appDid $appVersion for $expectedZone"
-    foreach ($step in 'build', 'pikg:doctor', 'pikg:build') {
-        & $npm run $step
-        if ($LASTEXITCODE -ne 0) {
-            throw "npm run $step failed (exit $LASTEXITCODE)."
+    try {
+        $node = Get-Content -LiteralPath $nodeIdentityPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        throw "Cannot read local node_identity.json at $nodeIdentityPath."
+    }
+    $nodeOwner = if ($null -eq $node.owner_did) { $node.zone_did } else { $node.owner_did }
+
+    if (-not $SessionTokenFile) {
+        $interactive = $false
+        try {
+            $interactive = [Environment]::UserInteractive -and
+                -not [Console]::IsInputRedirected -and
+                -not [Console]::IsOutputRedirected
+        } catch {
+            $interactive = $false
+        }
+        if ($interactive) {
+            $ownerName = if ($nodeOwner -cmatch '^did:bns:([^.]+)$') { $Matches[1] } else { '' }
+            $loginToken = Invoke-ZoneLogin -Endpoint $localGateway -Username $ownerName
+            $loginTokenPath = Join-Path ([IO.Path]::GetTempPath()) ("secret-box-session-{0}.txt" -f [Guid]::NewGuid().ToString('N'))
+            [IO.File]::WriteAllText($loginTokenPath, $loginToken)
+            $sessionFile = Get-Item -LiteralPath $loginTokenPath
         }
     }
-    Write-Host "Packing $outputDir"
-    $packJson = & $packCli --output json pikg pack $outputDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "buckyos pikg pack failed (exit $LASTEXITCODE): $($packJson -join ' ')"
+
+    if ($Dev) {
+        # pack_dev reads the node identity afresh and writes only the public channel fields.
+        & $npm run pack_dev
+        if ($LASTEXITCODE -ne 0) { throw "npm run pack_dev failed (exit $LASTEXITCODE)." }
+        $channel = Get-Content -LiteralPath 'channels\dev.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+        $expectedZone = $channel.zone
+        $appDid = "did:bns:$($app.name).$($channel.owner.Substring('did:bns:'.Length))"
+        $outputDir = Join-Path $PSScriptRoot 'dist\dev'
+    } else {
+        $expectedZone = $app.owner
+        $outputDir = [IO.Path]::GetFullPath((Join-Path $metaDir $package.output_dir))
     }
+    if ($SessionTokenFile -or $loginTokenPath) {
+        $zoneArgs += @('--zone', $expectedZone, '--endpoint', $localGateway, '--session-token-file', $sessionFile.FullName)
+    }
+    if ($node.zone_did -cne $expectedZone -or ($Dev -and $nodeOwner -cne $channel.owner)) {
+        throw "Local node does not match the expected Zone $expectedZone and owner."
+    }
+    $packagePath = Join-Path $outputDir $package.pikg_file
+    $identity = Invoke-ZoneCommand -CommandArgs @('auth', 'whoami')
+    if ($identity.zone -cne $expectedZone) {
+        throw "Expected local Zone $expectedZone, got '$($identity.zone)'."
+    }
+    if ($Dev) {
+        if ($identity.authentication -cne 'session-token-file' -or $identity.principal_kind -cne 'user') {
+            throw 'Development deployment requires an administrator user session. Pass -SessionTokenFile.'
+        }
+        $packJson = & $packCli --output json pikg info $packagePath
+    } else {
+        Write-Host "Building $appDid $appVersion for $expectedZone"
+        foreach ($step in 'build', 'pikg:doctor') {
+            & $npm run $step
+            if ($LASTEXITCODE -ne 0) { throw "npm run $step failed (exit $LASTEXITCODE)." }
+        }
+        & $packCli pikg build $metaDir
+        if ($LASTEXITCODE -ne 0) { throw "pikg build failed (exit $LASTEXITCODE)." }
+        Write-Host "Packing $outputDir"
+        $packJson = & $packCli --output json pikg pack $outputDir
+    }
+    if ($LASTEXITCODE -ne 0) { throw "PIKG packaging or inspection failed (exit $LASTEXITCODE)." }
     $packed = ($packJson -join "`n") | ConvertFrom-Json
+    if ($Dev -and ($packed.data.valid -ne $true -or $packed.data.app.did -cne $appDid -or
+        $packed.data.app.owner -cne $channel.owner -or $packed.data.app.version -cne $appVersion)) {
+        throw "Development PIKG does not match $appDid version $appVersion."
+    }
     if ($packed.ok -ne $true -or $packed.data.pikg_digest -notmatch '^sha256:[0-9a-f]{64}$') {
         throw 'The PIKG pack command did not report a valid package digest.'
     }
@@ -230,13 +301,12 @@ try {
     }
 
     $installed = Invoke-ZoneCommand -CommandArgs @('app', 'status', $appDid) -AllowMissingApp
-    $policy = @('--policy', 'local-developer')
-    $installArgs = @('app', 'install', '--pikg', $snapshotPath) + $policy
+    $installArgs = @('app', 'install', '--pikg', $snapshotPath)
     $submit = $true
 
     if ($null -eq $installed) {
-        $planPath = [IO.Path]::ChangeExtension($snapshotPath, '.json')
-        $inspection = Invoke-ZoneCommand -CommandArgs (@('app', 'fetch', '--pikg', $snapshotPath, '--plan', $planPath) + $policy)
+        $planPath = [IO.Path]::ChangeExtension($snapshotPath, '.install-plan.json')
+        $inspection = Invoke-ZoneCommand -CommandArgs @('app', 'fetch', '--pikg', $snapshotPath, '--plan', $planPath)
         Assert-InstallReady -Status $inspection.status
         $plan = Get-Content -LiteralPath $planPath -Raw -Encoding UTF8 | ConvertFrom-Json
         Assert-PlanApp -Plan $plan
@@ -260,7 +330,7 @@ try {
         try {
             $preview = Invoke-ZoneCommand -CommandArgs ($installArgs + '--dry-run')
         } catch {
-            throw "Upgrade preflight failed. Check that the package version is newer than the installed version. $($_.Exception.Message)"
+            throw "Upgrade preflight failed. $($_.Exception.Message)"
         }
         Assert-PlanApp -Plan $preview.plan
         switch -CaseSensitive ($preview.plan.plan_use) {
@@ -310,6 +380,9 @@ try {
     }
     if ($snapshotPath) {
         Remove-Item -LiteralPath $snapshotPath -ErrorAction SilentlyContinue
+    }
+    if ($loginTokenPath) {
+        Remove-Item -LiteralPath $loginTokenPath -ErrorAction SilentlyContinue
     }
     if ([IO.Directory]::Exists($configRoot)) {
         try {

@@ -6,6 +6,7 @@ import type { FormEvent } from 'react';
 import type { Identity } from '../buckyos-client';
 import { passwordStrength } from '../vault/format';
 import { Icon } from './Icons';
+import { ExtensionDownload } from './ExtensionDownload';
 
 interface LockScreenProps {
   mode: 'checking' | 'setup' | 'unlock';
@@ -57,6 +58,7 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
 
   return (
     <section className="lock-screen">
+      <ExtensionDownload />
       <div className="lock-visual">
         <div className="lock-emblem">
           <div className="orbit orbit-1" />

@@ -17,6 +17,8 @@ export interface TrackedLogin {
   progressDeadline?: number;
   progressDocumentId?: string;
   staged: boolean;
+  unmarkedLogin?: boolean;
+  verifiedFormPostDocumentId?: string;
   input?: boolean;
   navigationOnly?: boolean;
   topSubmissionAt?: number;
@@ -168,7 +170,7 @@ export async function forgetExpiredLogin(tabId: number) {
 }
 
 export function manualPendingInSource(login: TrackedLogin | undefined): login is TrackedLogin {
-  return !!login?.staged && !login.navigationOnly && !login.sourceRouteChanged && !login.destination && !login.result;
+  return !!login?.staged && !login.unmarkedLogin && !login.navigationOnly && !login.sourceRouteChanged && !login.destination && !login.result;
 }
 
 async function fingerprint(value: string) {

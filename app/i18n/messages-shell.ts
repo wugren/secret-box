@@ -1,5 +1,44 @@
 // Translation order: zh-TW, en, ja, ko, fr, de, es, ru, ar.
 export const shellMessages = {
+  '下载浏览器扩展': [
+    '下載瀏覽器擴充功能', 'Download browser extension', 'ブラウザー拡張機能をダウンロード', '브라우저 확장 프로그램 다운로드',
+    'Télécharger l’extension du navigateur', 'Browsererweiterung herunterladen', 'Descargar extensión del navegador',
+    'Скачать расширение для браузера', 'تنزيل إضافة المتصفح',
+  ],
+  '如何安装浏览器扩展': [
+    '如何安裝瀏覽器擴充功能', 'How to install the browser extension', 'ブラウザー拡張機能のインストール方法', '브라우저 확장 프로그램 설치 방법',
+    'Comment installer l’extension du navigateur', 'So installierst du die Browsererweiterung', 'Cómo instalar la extensión del navegador',
+    'Как установить расширение для браузера', 'كيفية تثبيت إضافة المتصفح',
+  ],
+  '解压下载的 ZIP 文件。': [
+    '解壓縮下載的 ZIP 檔案。', 'Extract the downloaded ZIP file.', 'ダウンロードした ZIP ファイルを解凍します。', '다운로드한 ZIP 파일의 압축을 풉니다.',
+    'Décompressez le fichier ZIP téléchargé.', 'Entpacke die heruntergeladene ZIP-Datei.', 'Descomprime el archivo ZIP descargado.',
+    'Распакуйте скачанный ZIP-архив.', 'فكّ ضغط ملف ZIP الذي نزّلته.',
+  ],
+  '在浏览器地址栏输入对应地址并按回车键。': [
+    '在瀏覽器網址列輸入對應的網址並按下 Enter 鍵。', 'Type the address for your browser in the address bar and press Enter.',
+    'ブラウザーに対応するアドレスをアドレスバーに入力し、Enter キーを押します。', '브라우저에 맞는 주소를 주소 표시줄에 입력하고 Enter 키를 누릅니다.',
+    'Saisissez l’adresse de votre navigateur dans la barre d’adresse et appuyez sur Entrée.',
+    'Gib die zu deinem Browser passende Adresse in die Adressleiste ein und drücke die Eingabetaste.',
+    'Escribe la dirección de tu navegador en la barra de direcciones y pulsa Intro.',
+    'Введите в адресную строку адрес для вашего браузера и нажмите Enter.', 'أدخل العنوان المناسب لمتصفحك في شريط العناوين واضغط على Enter.',
+  ],
+  '启用“开发者模式”。': [
+    '啟用「開發人員模式」。', 'Turn on Developer mode.', '「デベロッパー モード」を有効にします。', '‘개발자 모드’를 켭니다.',
+    'Activez le mode développeur.', 'Aktiviere den Entwicklermodus.', 'Activa el modo de desarrollador.',
+    'Включите режим разработчика.', 'فعّل «وضع المطوّر».',
+  ],
+  '点击“加载已解压的扩展程序”，选择包含 manifest.json 的文件夹。': [
+    '點選「載入未封裝項目」，選擇包含 manifest.json 的資料夾。',
+    'Click “Load unpacked” and select the folder containing manifest.json.',
+    '「パッケージ化されていない拡張機能を読み込む」をクリックし、manifest.json が入っているフォルダーを選択します。',
+    '‘압축해제된 확장 프로그램을 로드합니다’를 클릭하고 manifest.json이 있는 폴더를 선택합니다.',
+    'Cliquez sur « Charger l’extension non empaquetée » et sélectionnez le dossier contenant manifest.json.',
+    'Klicke auf „Entpackte Erweiterung laden“ und wähle den Ordner mit der Datei manifest.json aus.',
+    'Haz clic en «Cargar descomprimida» y selecciona la carpeta que contiene manifest.json.',
+    'Нажмите «Загрузить распакованное расширение» и выберите папку с файлом manifest.json.',
+    'انقر على «تحميل إضافة غير مضغوطة» واختر المجلد الذي يحتوي على ملف manifest.json.',
+  ],
   '待识别条目': ['待辨識項目', 'Unidentified items', '未識別の項目', '미확인 항목', 'Éléments non identifiés', 'Nicht identifizierte Einträge', 'Elementos sin identificar', 'Неопознанные записи', 'عناصر غير محددة'],
   '解锁条目': ['解鎖項目', 'Unlock item', '項目のロックを解除', '항목 잠금 해제', 'Déverrouiller l’élément', 'Eintrag entsperren', 'Desbloquear elemento', 'Разблокировать запись', 'فتح قفل العنصر'],
   '新建密码': ['新增密碼', 'New password', 'パスワードを追加', '새 비밀번호', 'Nouveau mot de passe', 'Neues Passwort', 'Nueva contraseña', 'Новый пароль', 'كلمة مرور جديدة'],

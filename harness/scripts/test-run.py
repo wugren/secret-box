@@ -57,20 +57,26 @@ MODULE_SUITES: dict[str, dict[str, list[list[str]]]] = {
     "app": {
         "unit": [["npx", "tsc", "--noEmit"]],
         "dv": [["npm", "run", "build"]],
-        "integration": [],
+        "integration": [["npm", "run", "build"], [sys.executable, "tests/dv/secret-box/run.py", "browser"]],
         "all": [["npm", "run", "build"]],
     },
     "extension": {
-        "unit": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs"]],
-        "dv": [[sys.executable, "tests/dv/secret-box/run.py", "extension-all", "--grep", "SC03 |CI01 |H01 |DV-008 |RT02 |H1 |A0[124] manage passwords|Compact prompt|Save panel T0[12356]|popup access"]],
+        "unit": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs", "tests/unit/login-candidate.test.mjs"]],
+        "dv": [[sys.executable, "tests/dv/secret-box/run.py", "extension-all", "--grep", "SC03 |CI01 |H01 |DV-008 |RT02 |H1 |A0[124] manage passwords|Compact prompt|Save panel T0[12356]|popup access|DV0[1-5] |PARITY-002 "]],
         "integration": [],
-        "all": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs"]],
+        "all": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs", "tests/unit/login-candidate.test.mjs"]],
     },
     # PIKG metadata and packaging; doctor validates app.json/pikg.json and the web payload.
     "packaging": {
-        "unit": [["npm", "run", "pikg:doctor"]],
-        "dv": [],
-        "integration": [],
+        "unit": [["npm", "run", "pikg:doctor"], ["node", "--test", "tests/packaging/publish.test.mjs"]],
+        "dv": [[sys.executable, "tests/packaging/channels.py", "Channels.test_missing_config",
+                "Channels.test_git", "Development.test_invalid", "Development.test_decisions",
+                "Development.test_extension_failure", "Development.test_login_requires_terminal",
+                "Development.test_standalone_extension"],
+               [sys.executable, "tests/packaging/publish.py", "Failures"]],
+        "integration": [[sys.executable, "tests/packaging/channels.py", "Channels.test_packages",
+                         "Development.test_switch", "Development.test_deploy"],
+                        [sys.executable, "tests/packaging/publish.py", "Publication"]],
         "all": [["npm", "run", "pikg:doctor"]],
     },
 }

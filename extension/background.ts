@@ -3,7 +3,7 @@ import type {
   Result, SaveOfferState, SavePanelCommand, SavePromptDismissal, SaveResult, SiteEpoch, SiteRequest, SubmissionConfirmation, Target,
   VaultCommand, VaultPolicy, VaultRequest, VaultSessionReset, WritePermission,
 } from './protocol';
-import { accountUseKey, HINT_TTL, isPayPalDeveloperDashboard, loginPageTraceCodes, navigationAddress, navigationFingerprint,
+import { accountUseKey, HINT_TTL, isPayPalDeveloperDashboard, loginCandidateState, loginPageTraceCodes, navigationAddress, navigationFingerprint,
   paypalAccountFingerprint, sameBinding, sameSiteEpoch, siteEpoch, textFingerprint, USERNAME_TTL,
   validLoginCredentials, validPreviousUsername, within } from './protocol';
 import { activeLogin, forgetExpiredLogin, forgetLogin, linkedDeclaredTransition, linkedTransition, loginExpiresAt, loginTabs, manualPendingInSource, onlyRemovedQuery,
@@ -520,6 +520,7 @@ function ordinaryPasswordSubmission(login: TrackedLogin, inSource = false) {
 }
 
 function saveOfferTarget(login: TrackedLogin) {
+  if (login.unmarkedLogin) return;
   const target = login.destination ?? login.source;
   if (ordinaryPasswordSubmission(login, target === login.source) && !login.attempt && target.frameId === 0 && target.origin === login.source.origin &&
       target.documentId === login.saveOfferDocumentId &&
@@ -572,7 +573,9 @@ function parentResultContext(login: TrackedLogin) {
   const verifiedWidgetReturn = !!(login.parentPost && login.widgetSubmission && login.childEntry &&
     login.signature && login.completed && login.destination?.frameId === 0 &&
     !login.attempt && !login.requireAuthentication && Date.now() < loginExpiresAt(login));
-  return { parentPost: login.parentPost, verifiedWidgetReturn };
+  const verifiedFormPost = !!login.verifiedFormPostDocumentId && login.completed && !login.attempt &&
+    login.verifiedFormPostDocumentId === login.destination?.documentId;
+  return { parentPost: login.parentPost, verifiedWidgetReturn, verifiedFormPost };
 }
 
 async function checkBrowserResult(saved: VaultPolicy, login: TrackedLogin, active = true, recheckOffer = false) {
@@ -612,7 +615,8 @@ async function checkBrowserResult(saved: VaultPolicy, login: TrackedLogin, activ
           httpStatus: login.destinationHttpStatus,
           verifySubmittedSource: recheckOffer && !login.destination && ordinaryPasswordSubmission(login) &&
             login.source.documentId === result.documentId,
-          requireAuthentication: login.frameExit ? frameExitNeedsAuthentication(login) : login.requireAuthentication,
+          requireAuthentication: login.frameExit ? frameExitNeedsAuthentication(login) :
+            login.requireAuthentication || (login.unmarkedLogin && !login.widgetSubmission && !!login.destination),
           ...parentResultContext(login),
           frameExit: login.frameExit,
           frameSubmittedAt: login.frameExit && login.source.parentFrameId ? login.submittedAt : undefined,
@@ -623,6 +627,7 @@ async function checkBrowserResult(saved: VaultPolicy, login: TrackedLogin, activ
           providerAuthenticated: login.declaredPhase === 'authorized' }))?.state !== 'success' ||
       (login.parentReload && await reloadedChildResult(login) !== 'success') ||
       await trackedLogin(result.tabId) !== login || login.result !== result ||
+      (login.unmarkedLogin && !login.destination && !successfulLoginRequest(login)) ||
       (verifiedReturn && currentPayPalVerifiedReturn(login) !== verifiedReturn) ||
       (login.declaredPhase && (!login.completed || login.attempt))) {
     throw new Error('待保存登录页面已变化');
@@ -790,7 +795,7 @@ async function presentSavePrompt(saved: VaultPolicy, login: TrackedLogin, hintId
         return false;
       }
       preparation.autoNew = !manual && view.action === 'new';
-      if (preparation.autoNew) {
+      if (preparation.autoNew || login.unmarkedLogin) {
         const preference = await savePromptPreference(login.epoch);
         if (preference.blocked || (preference.dismissals?.[textFingerprint(view.account)] ?? 0) >= savePromptDismissalThreshold) {
           recordLoginTrace(tabId, 'save-prompt-suppressed');
@@ -892,6 +897,18 @@ function prefersPayPalManual(login: TrackedLogin) {
 async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omit<Target, 'formId'>, manual = false,
   offerLocation?: NonNullable<TrackedLogin['saveOfferLocation']>, recheckOffer = false) {
   if (login.widgetSubmission && (!login.parentPost || login.destination?.documentId !== result.documentId)) return;
+  if (login.unmarkedLogin && loginCandidateState({
+    marked: false,
+    submitted: !login.input && !login.navigationOnly && !manual && !offerLocation,
+    attributed: !!(login.signature?.accountHash && login.signature.passwordId && !login.onlyForFallback),
+    authenticated: login.widgetSubmission ? parentResultContext(login).verifiedWidgetReturn :
+      login.destination ? login.destination.documentId === result.documentId && !!login.completed :
+      login.source.documentId === result.documentId && successfulLoginRequest(login),
+  }) !== 'confirmed') return;
+  if (login.unmarkedLogin && (await savePromptPreference(login.epoch)).blocked) {
+    recordLoginTrace(result.tabId, 'save-prompt-suppressed');
+    return await discardLogin(login, saved);
+  }
   await settleUsernameReports(login);
   const verifiedReturn = currentPayPalVerifiedReturn(login);
   if (!login.staged || (login.onlyForFallback && !manual) || await trackedLogin(result.tabId) !== login || login.result ||
@@ -926,7 +943,7 @@ async function confirmLogin(saved: VaultPolicy, login: TrackedLogin, result: Omi
     if (login.result !== result) return;
     if (!login.hintId) {
       if (!manual && !offerLocation) await noteSubmissionProgress(saved, login);
-      const allowAutomatic = !offerLocation && !manual && !login.paypalDeveloper && !login.paypalAccount &&
+      const allowAutomatic = !login.unmarkedLogin && !offerLocation && !manual && !login.paypalDeveloper && !login.paypalAccount &&
         !(await savePromptPreference(login.epoch)).blocked && !login.saveOfferRetainedAfterInterruption;
       if (await trackedLogin(result.tabId) !== login || login.result !== result) return;
       let request = submissionConfirmations.get(login);
@@ -1122,7 +1139,8 @@ async function inspectNavigation(login: TrackedLogin) {
   const paypalDeveloperResult = login.paypalDeveloper && isPayPalDeveloperDashboard(login.destinationLocation?.address);
   const paypalAccountResult = paypalResultMode(login);
   const reported = await notify<NavigationEvidence>({ ...destination, formId: '' },
-    { type: 'navigation-result', signature: login.signature, requireAuthentication: login.requireAuthentication, ...parentResultContext(login),
+    { type: 'navigation-result', signature: login.signature,
+      requireAuthentication: login.requireAuthentication || (login.unmarkedLogin && !login.widgetSubmission), ...parentResultContext(login),
       httpStatus: login.destinationHttpStatus,
       paypalDeveloperResult, paypalAccountResult, paypalAccountHash: paypalDeveloperResult ? login.paypalAccountHash : undefined,
       submissionId: paypalAccountResult === 'same-document' ? login.id : undefined,
@@ -2114,6 +2132,7 @@ async function handle(message: ExtensionRequest & { panelToken?: string }, sende
       signature: message.signature, onlyForFallback: message.onlyForFallback === true,
       scriptSubmit: message.type === 'site-submit' && message.scriptSubmit === true,
       widgetSubmission: message.type === 'site-submit' && message.widgetSubmission === true,
+      unmarkedLogin: message.unmarkedLogin === true,
       childEntry: message.type === 'site-submit' && source.parentFrameId === 0 && source.topOrigin === source.origin &&
         typeof message.childEntry === 'string' && message.childEntry.length === 36 && !message.signature?.formMethod &&
         !message.signature?.changePassword && !!message.signature?.passwordId ? message.childEntry : undefined,
@@ -2337,6 +2356,7 @@ async function handle(message: ExtensionRequest & { panelToken?: string }, sende
 
 function manualPendingTarget(login: TrackedLogin | undefined): Omit<Target, 'formId'> | undefined {
   if (login?.hintId && login.result) return login.result;
+  if (login?.unmarkedLogin) return;
   if (login && !login.attempt && !login.result) {
     const paypal = paypalManualDestination(login);
     if (paypal) return paypal;
@@ -2420,6 +2440,7 @@ async function writePermission(message: WritePermission) {
     }
     if (activeLogin(message.target.tabId) !== login || saveConfirmations.get(login) !== confirmation) throw new Error('原保存提示已失效');
   }
+  if (login.unmarkedLogin && !login.destination && !successfulLoginRequest(login)) throw new Error('待保存登录已失效');
   if (expected !== authorizationRev) throw new Error('密匣授权状态已变化');
   return true;
 }
@@ -2540,11 +2561,11 @@ chrome.webRequest.onBeforeRequest.addListener((event) => {
   // before queued navigation work gets a chance to persist this request ID.
   const active = !submissionQueue.has(event.tabId) && activeLogin(event.tabId);
   if (active && bindAjaxRequest(active, event.requestId, request)) {
-    void rememberLogin(active).catch(() => undefined);
+    void rememberAjaxStart(active).catch(() => undefined);
     return;
   }
   orderNavigation(event.tabId, async (login) => {
-    if (login && bindAjaxRequest(login, event.requestId, request)) await rememberLogin(login);
+    if (login && bindAjaxRequest(login, event.requestId, request)) await rememberAjaxStart(login);
   });
 }, ajaxFilter);
 
@@ -2621,7 +2642,7 @@ chrome.webRequest.onHeadersReceived.addListener((event) => {
 
 function bindAjaxRequest(login: TrackedLogin, id: string, request: AjaxStart) {
   const source = login.source;
-  if (login.onlyForFallback || login.navigationOnly || login.result || login.destination ||
+  if (login.onlyForFallback || login.navigationOnly || (login.result && !login.unmarkedLogin) || login.destination ||
       source.tabId !== request.tabId || source.frameId !== request.frameId || source.documentId !== request.documentId ||
       source.origin !== request.origin || request.startedAt < Math.floor(login.submittedAt) ||
       (request.submissionId && request.submissionId !== login.id)) return false;
@@ -2637,6 +2658,28 @@ function bindAjaxRequest(login: TrackedLogin, id: string, request: AjaxStart) {
     saveOfferPost: !!request.parentPost && matchesSaveOfferPost(login, { ...request.parentPost, startedAt: request.startedAt }),
     outcome: request.outcome });
   return true;
+}
+
+// Recompute against the live set, including requests that started while
+// the result or the user's confirmation was being checked.
+function successfulLoginRequest(login: TrackedLogin) {
+  if (login.ajaxOverflow || !login.ajaxRequests?.length || login.input || login.navigationOnly) return false;
+  const method = login.signature?.formMethod;
+  if (login.signature?.actionFingerprint) {
+    const matched = login.ajaxRequests.filter((request) => method && request.method === method && request.matchesAction);
+    return matched.length === 1 && matched[0].outcome === 'success';
+  }
+  if (method === 'GET' && !login.signature?.implicitMethod) return false;
+  const writes = login.ajaxRequests.filter((request) => request.method !== 'GET');
+  return writes.length === 1 && !!writes[0].localPost && writes[0].outcome === 'success';
+}
+
+async function rememberAjaxStart(login: TrackedLogin) {
+  if (login.unmarkedLogin && login.requestSucceeded && !successfulLoginRequest(login)) {
+    login.requestSucceeded = false;
+    if (login.result) return discardLogin(login);
+  }
+  await rememberLogin(login);
 }
 
 async function applyAjaxOutcome(login: TrackedLogin) {
@@ -2656,6 +2699,7 @@ async function applyAjaxOutcome(login: TrackedLogin) {
     login.ajaxRequests.every((entry) => entry.method === 'GET' || entry.localPost);
   const posts = submittedPost ? login.ajaxRequests.filter((entry) => entry.localPost) : [];
   const candidates = matched.length ? matched : posts.length ? posts : login.ajaxRequests;
+  if (login.unmarkedLogin && !successfulLoginRequest(login)) return;
   if (!candidates.every((request) => request.outcome === 'success')) return;
   const saveOffer = ordinaryPasswordSubmission(login, true) &&
     ((!login.paypalAccount && login.source.origin !== 'https://accounts.google.com') ||
@@ -2663,6 +2707,7 @@ async function applyAjaxOutcome(login: TrackedLogin) {
   if (login.requestSucceeded && (!saveOffer || login.saveOfferRequestSucceeded)) return;
   const saved = await profile();
   if (!await validSubmitter(saved, login) || await trackedLogin(login.source.tabId) !== login || login.result || login.destination) return;
+  if (login.unmarkedLogin && !successfulLoginRequest(login)) return;
   const firstCompletion = !login.requestSucceeded;
   login.saveOfferRequestSucceeded ||= saveOffer;
   login.requestSucceeded = true;
@@ -3162,14 +3207,20 @@ chrome.webNavigation.onCommitted.addListener((event) => {
     const sameOriginOffer = sameOriginReview &&
       (!login.destination || login.saveOfferDocumentId === offerFrom.documentId) && acceptedStart?.address &&
       secureOrigin(acceptedStart.address) === origin && (transition === 'form' || (transition === 'script' && !login.navigationOnly && !!report));
-    const matchingRedirects = sameOriginOffer && acceptedStart && serverRedirect ? (topRequests.get(event.tabId) ?? []).filter((request) =>
+    const submittedForm = login.unmarkedLogin && !login.destination && transition === 'form' &&
+      login.signature?.formMethod === 'POST' && !!login.signature.actionFingerprint &&
+      login.signature.actionFingerprint === acceptedStart?.fingerprint;
+    const matchingRequests = sameOriginOffer && acceptedStart && (serverRedirect || submittedForm) ? (topRequests.get(event.tabId) ?? []).filter((request) =>
       request.fingerprint === acceptedStart.fingerprint && request.origin === origin &&
       (!request.documentId || request.documentId === offerFrom.documentId) &&
       Math.abs(request.observedAt - acceptedStart.observedAt) <= 1000) : [];
-    const linkedRedirect = !serverRedirect || (matchingRedirects.length === 1 &&
-      matchingRedirects[0].redirectFingerprint === committedFingerprint);
+    const linkedRedirect = !serverRedirect || (matchingRequests.length === 1 &&
+      matchingRequests[0].redirectFingerprint === committedFingerprint);
     login.saveOfferReviewDocumentId = sameOriginReview ? event.documentId : undefined;
     login.saveOfferDocumentId = location && sameOriginOffer && linkedRedirect ? event.documentId : undefined;
+    login.verifiedFormPostDocumentId = submittedForm && matchingRequests.length === 1 &&
+      matchingRequests[0].method === 'POST' && (!serverRedirect || matchingRequests[0].redirectSucceeded === true) &&
+      event.documentId !== login.source.documentId ? login.saveOfferDocumentId : undefined;
     login.saveOfferDomReady = false;
     if (transition === 'declared-service') login.declaredPhase = 'service';
     else if (transition === 'declared-authorized') login.declaredPhase = 'authorized';

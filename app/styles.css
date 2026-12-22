@@ -69,7 +69,7 @@ svg{display:block}
 .lock-screen{
   position:relative;z-index:1;min-height:100vh;display:grid;
   grid-template-columns:1.05fr .95fr;align-items:center;gap:40px;
-  padding:48px clamp(24px,6vw,96px);
+  padding:72px clamp(24px,6vw,96px) 48px;
   animation:fadeIn .5s ease both;
 }
 .lock-visual{position:relative;min-height:520px;display:flex;flex-direction:column;align-items:center;justify-content:center}
@@ -160,7 +160,7 @@ svg{display:block}
 }
 .mobile-brand{display:none;align-items:center;gap:8px;color:var(--teal);font-weight:700;letter-spacing:.1em}
 .mobile-brand img{width:22px;height:22px}
-.search-box{position:relative;flex:1;max-width:390px}
+.search-box{position:relative;flex:1;min-width:0;max-width:390px}
 .search-box svg{position:absolute;inset-inline-start:14px;top:50%;transform:translateY(-50%);width:17px;height:17px;color:var(--faint)}
 .search-box input{width:100%;height:40px;padding-inline:40px 14px;border-radius:11px;background:var(--surface);border:1px solid var(--line);font-size:13px;transition:.2s}
 .search-box input:focus{border-color:rgba(94,234,212,.4);background:var(--surface2)}
@@ -380,7 +380,7 @@ textarea.form-input{height:100px;padding:11px 13px;resize:vertical;line-height:1
     box-shadow:0 10px 28px rgba(45,212,191,.35);
   }
   .fab svg{width:23px;height:23px}
-  .lock-screen{grid-template-columns:1fr;padding:32px 20px;min-height:100vh}
+  .lock-screen{grid-template-columns:1fr;padding:68px 20px 32px;min-height:100vh;overflow-x:clip}
   .lock-visual{min-height:0;margin-bottom:16px}
   .lock-emblem{width:250px;height:250px}
   .orbit-1{width:130px;height:130px}.orbit-2{width:195px;height:195px}.orbit-3{width:250px;height:250px}
@@ -646,6 +646,52 @@ html:has(.overlay[open]){overflow:hidden}
 .card :is(.star-btn,.secret-row .icon-btn,button.tag){position:relative;z-index:2}
 .workspace-create{flex:none}
 .btn.workspace-create-mobile{display:none}
+
+/* 浏览器扩展下载与安装说明 */
+.extension-download{
+  position:relative;display:flex;align-items:center;flex:none;
+  background:var(--surface);border:1px solid var(--line2);border-radius:11px;
+}
+.lock-screen>.extension-download{position:absolute;top:16px;inset-inline-end:20px;z-index:3}
+.extension-download-link,.extension-help-toggle{
+  display:flex;align-items:center;justify-content:center;min-width:38px;height:38px;
+  color:var(--teal2);border-radius:10px;
+}
+.extension-download-link{gap:7px;padding-inline:12px;text-decoration:none;font-size:13px;font-weight:600;white-space:nowrap}
+.extension-download svg{width:18px;height:18px}
+.extension-help-toggle{position:relative;color:var(--muted)}
+.extension-help-toggle::before{content:"";position:absolute;inset-inline-start:0;height:18px;border-inline-start:1px solid var(--line2)}
+.extension-download-link:hover,.extension-help-toggle:is(:hover,[aria-expanded=true]){background:#eef2ff;color:var(--teal2)}
+.extension-download :focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.extension-help{
+  position:absolute;top:calc(100% + 10px);inset-inline-end:0;width:min(350px,calc(100vw - 44px));
+  max-height:calc(100dvh - 84px);overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;
+  padding:18px;background:var(--surface);border:1px solid var(--line);border-radius:16px;
+  box-shadow:var(--shadow);font-size:13px;
+}
+.extension-help h2{margin:0;font-size:15px}
+.extension-help ol{margin:10px 0 0;padding-inline-start:20px}
+.extension-help li+li{margin-top:8px}
+.extension-help li::marker{color:var(--teal2);font-weight:600}
+.extension-help code{display:block;width:fit-content;margin-top:4px;padding:2px 6px;background:var(--surface3);border-radius:5px;user-select:all}
+@media(max-width:1100px){
+  .topbar .extension-download-link{padding:0}
+  .topbar .extension-download-link span{display:none}
+}
+@media(max-width:900px){
+  .topbar:has(.extension-help){z-index:43}
+}
+@media(max-width:680px){
+  .mobile-brand span{display:none}
+}
+@media(max-width:560px){
+  .lock-screen .extension-download-link{padding:0}
+  .lock-screen .extension-download-link span{display:none}
+}
+@media(max-width:480px){
+  .btn.workspace-create-mobile{width:40px;height:40px;padding:0}
+  .workspace-create-mobile span{display:none}
+}
 .sort-btn{font:inherit;font-size:12px}
 .password-toolbar .sort-btn{margin-inline-start:auto}
 .mobile-management{display:none}

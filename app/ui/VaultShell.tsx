@@ -24,6 +24,7 @@ import {
   type SegmentKey,
 } from '../vault/format';
 import { Icon } from './Icons';
+import { ExtensionDownload } from './ExtensionDownload';
 import { ItemCard } from './ItemCard';
 import { ItemDetailDialog, ItemEditorDialog, TagEditDialog } from './ItemDialog';
 import { ArticleWorkspace } from './ArticleWorkspace';
@@ -840,8 +841,8 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   );
 
   const createButton = (position: string) => (
-    <button className={`btn primary workspace-create ${position}`} type="button" onClick={openCreate} disabled={createDisabled}>
-      <Icon name="plus" /> {t(createLabel)}
+    <button className={`btn primary workspace-create ${position}`} type="button" onClick={openCreate} disabled={createDisabled} aria-label={t(createLabel)}>
+      <Icon name="plus" /> <span>{t(createLabel)}</span>
     </button>
   );
 
@@ -874,7 +875,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
         <div className="main-wrap">
           <header className={`topbar${primaryWorkspace ? ' workspace-topbar' : ''}`}>
-            <div className="mobile-brand"><img src="./secret-box.svg" alt="" /> {t('密匣')}</div>
+            <div className="mobile-brand"><img src="./secret-box.svg" alt={t('密匣')} /> <span aria-hidden="true">{t('密匣')}</span></div>
             {primaryWorkspace ? createButton('workspace-create-desktop') : null}
             <div className="search-box">
               <Icon name="search" />
@@ -888,6 +889,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
             </div>
             <div className="top-actions">
               {createButton(primaryWorkspace ? 'workspace-create-mobile' : 'management-create')}
+              <ExtensionDownload />
               <div className="avatar">{initials || 'S'}</div>
             </div>
           </header>

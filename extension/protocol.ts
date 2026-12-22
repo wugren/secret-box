@@ -47,12 +47,21 @@ export function validLoginCredentials(credentials: Credentials | undefined, curr
     (currentPassword === undefined || (typeof currentPassword === 'string' && currentPassword.length <= 16_384));
 }
 
+// A fill marker describes the source, never the user's intent or the authentication result.
+export function loginCandidateState(evidence: {
+  marked: boolean; submitted: boolean; attributed: boolean; authenticated: boolean;
+}): 'reject' | 'pending' | 'confirmed' {
+  if (!evidence.submitted || !evidence.attributed) return 'reject';
+  return evidence.authenticated ? 'confirmed' : 'pending';
+}
+
 export type LoginSignature = { action?: string; actionFingerprint?: string; formMethod?: 'GET' | 'POST'; accountField?: string;
   implicitMethod?: boolean;
   passwordField?: string; newPasswordField?: string; accountHash?: string; changePassword?: boolean;
   formId?: string; accountId?: string; passwordId?: string;
   changePasswordFields?: { current?: string; fresh?: string; confirmation?: string } };
 export type LoginSubmission = { id: string; submittedAt: number; credentials: Credentials;
+  unmarkedLogin?: boolean;
   actions: string[]; input?: boolean; previousInputId?: string; navigationOnly?: boolean;
   currentPassword?: string; newPasswordOnly?: boolean; signature?: LoginSignature; onlyForFallback?: boolean;
   usernameStep?: 'marked'; generatedId?: string; filledItemId?: string; scriptSubmit?: boolean; childEntry?: string; widgetSubmission?: boolean };
@@ -259,7 +268,7 @@ export type PageCommand =
   | { type: 'save-offer-evidence'; submissionId: string; signature?: LoginSignature; inSource?: boolean; observeUntil?: number; httpStatus?: number;
       requireResponseStatus?: true }
   | { type: 'navigation-result'; signature?: LoginSignature;
-      parentPost?: boolean; verifiedWidgetReturn?: boolean;
+      parentPost?: boolean; verifiedWidgetReturn?: boolean; verifiedFormPost?: boolean;
       requireAuthentication?: boolean; providerAuthenticated?: boolean; frameExit?: boolean; frameSubmittedAt?: number; verifySubmittedSource?: boolean;
       paypalDeveloperResult?: boolean; paypalAccountResult?: 'pending' | 'redirect' | 'destination' | 'same-document';
       paypalAccountHash?: string;

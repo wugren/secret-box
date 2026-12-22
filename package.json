@@ -7,20 +7,21 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "build:extension": "tsc -p extension/tsconfig.json && node extension/build.mjs",
+    "pack_dev": "node scripts/pack-channel.mjs dev",
+    "deploy:dev": "install-local-zone.bat -Dev",
+    "pack_production": "node scripts/pack-channel.mjs production",
+    "publish:production": "node scripts/pack-channel.mjs production --publish",
+    "build:extension": "tsc -p extension/tsconfig.json && node extension/cli.mjs",
     "pack:extension": "npm run build:extension -- --pack",
     "preview": "vite preview",
-    "pikg:doctor": "buckyos pikg doctor",
-    "pikg:build": "buckyos pikg build ./dapp_meta",
-    "pikg:pack": "buckyos pikg pack ./dapp_dist",
-    "pikg:info": "buckyos pikg info"
+    "pikg:doctor": "buckyos pikg doctor"
   },
   "dependencies": {
     "@hpke/core": "1.10.1",
     "@hpke/dhkem-x25519": "1.8.1",
     "@noble/hashes": "2.4.0",
     "@zip.js/zip.js": "2.25.0",
-    "buckyos": "0.7.208",
+    "buckyos": "0.7.233",
     "prosemirror-commands": "1.7.2",
     "prosemirror-history": "1.5.2",
     "prosemirror-keymap": "1.2.3",

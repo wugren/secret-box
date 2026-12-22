@@ -21,7 +21,7 @@ async function addDirectory(writer, directory, prefix = '') {
   }
 }
 
-export async function packExtension(buildExtension) {
+export async function packExtension(buildExtension, { release = true } = {}) {
   await mkdir(releases, { recursive: true });
   const releaseDir = await realpath(releases);
   const buildDir = await realpath(await mkdtemp(join(releaseDir, '.build-')));
@@ -38,12 +38,14 @@ export async function packExtension(buildExtension) {
     const archive = new ZipWriter(new Uint8ArrayWriter(), { useWebWorkers: false });
     await addDirectory(archive, buildDir);
     const bytes = await archive.close();
+    if (!release) return bytes;
 
     const filename = `secret-box-extension-${version}.zip`;
     const temporary = join(buildDir, filename);
     await writeFile(temporary, bytes, { flag: 'wx' });
     await rename(temporary, join(releaseDir, filename));
     console.log(`扩展发布包已生成：extension/releases/${filename}`);
+    return bytes;
   } finally {
     await rm(buildDir, { recursive: true, force: true }).catch((error) => {
       console.warn(`无法清理扩展临时构建目录 ${buildDir}`, error.message);

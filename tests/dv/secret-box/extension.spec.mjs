@@ -14,7 +14,8 @@ const otherOrigin = 'https://other.example.test';
 const appOrigin = 'https://vault.example.test';
 const relatedSource = 'https://login.psl-fixture.test';
 const relatedTarget = 'https://accounts.psl-fixture.test';
-const matchingOrigins = [relatedSource, relatedTarget, 'https://profile.psl-fixture.test', 'https://different.psl-fixture.test',
+const flutterOrigin = 'https://v.mynode.site';
+const matchingOrigins = [flutterOrigin, relatedSource, relatedTarget, 'https://profile.psl-fixture.test', 'https://different.psl-fixture.test',
   'https://profile.psl-fixture.test:444', 'https://second.github.io', 'https://two.alpha.ck', 'https://another.one.alpha.ck', 'https://two.www.ck',
   'https://entry.realm-rank.test', 'https://empty.realm-rank.test', 'https://unmarked.fixture-user.test', 'https://opaque.example.test'];
 const master = 'fixture-master-password';
@@ -109,6 +110,11 @@ function loginHtml(style, outcome) {
       : '<button id="login">Continue</button>') + '</form></main>';
   const successRequest = outcome == null ? 'await fetch("/api-login");' : '';
   const script = '<script>async function login(){' + successRequest + next + '}</script>';
+  if (style === 'flutter-labels') return '<main><flutter-view><flt-semantics-host><flt-semantics role="group">' +
+    '<input id="user" aria-label="Username"><input id="password" type="password" aria-label="Password">' +
+    '<flt-semantics role="button" id="login" onclick="login()">Login</flt-semantics>' +
+    '</flt-semantics></flt-semantics-host></flutter-view></main>' +
+    '<script>async function login(){' + (outcome === 'claim' ? '' : 'await fetch("/api-login",{method:"POST"});') + next + '}</script>';
   if (style === 'native') return '<main><form method="post" action="' + (outcome === 'fail' ? '/login-retry' : '/done') + '">' + fields +
     '<button type="submit" id="login">Log in</button></form>' + extras + '</main>';
   if (style === 'flutter') return '<main><flutter-view><flt-semantics-host><flt-semantics role="group">' +
@@ -1021,6 +1027,14 @@ async function appleFixture(run, explicitSubmit = false, site = widgetSite) {
           } else if (${['challenge', 'cancel'].includes(outcome)}) {
             get("second").hidden = get("${submitId}").hidden = true;
             get("challenge").hidden = false;
+          } else if (${outcome === 'retry'}) {
+            if (get("error").hidden) {
+              get("error").hidden = false;
+              get("password").value = "";
+            } else {
+              get("error").hidden = true;
+              finish();
+            }
           } else if (${outcome === 'widget-error'}) {
             get("error").hidden = false;
           } else if (${outcome === 'passkey'}) {
@@ -1045,11 +1059,11 @@ async function appleFixture(run, explicitSubmit = false, site = widgetSite) {
     if (diagnose) await run.worker.evaluate(() => secretBoxLoginTrace.start());
     if (mode === 'old-session') await run.worker.evaluate(() => {
       const send = chrome.tabs.sendMessage;
-      globalThis.appleReminderReplies = [];
+      globalThis.appleResultReplies = [];
       chrome.tabs.sendMessage = (tab, message, ...args) => {
         const reply = send.call(chrome.tabs, tab, message, ...args);
-        if (message.type === 'widget-manual-reminder') {
-          reply.then((state) => appleReminderReplies.push(state), () => {});
+        if (message.type === 'navigation-result') {
+          reply.then((result) => appleResultReplies.push(result.state), () => {});
         }
         return reply;
       };
@@ -1076,7 +1090,7 @@ async function appleFixture(run, explicitSubmit = false, site = widgetSite) {
         await field.pressSequentially(value);
         if (shiftFocus) await expect(widget.locator('#sign-in')).toBeFocused();
       }
-      if (!typed && (source === 'script' || source === 'third-party')) {
+      if (!typed && ['script', 'third-party', 'conflict', 'replaced-account'].includes(source)) {
         await field.evaluate((input, text) => {
           input.value = text;
           input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1088,6 +1102,15 @@ async function appleFixture(run, explicitSubmit = false, site = widgetSite) {
       expect(await field.evaluate((input) => input.matches(':autofill'))).toBe(source === 'native');
       if (outcome === 'mixed' && id === 'password') await expect(widget.locator('#user')).toBeVisible();
       const button = widget.locator('#' + submitId);
+      if (id === 'password' && source === 'replaced-account') {
+        await widget.locator('#user').evaluate((user) => { user.value = 'different@example.test'; });
+      }
+      if (id === 'password' && source === 'conflict') {
+        // Two account controls conflict even though the original advance remains valid.
+        await widget.locator('#user').evaluate((user) => {
+          user.insertAdjacentHTML('afterend', '<input hidden autocomplete="username" value="different@example.test">');
+        });
+      }
       if (source === 'script') await button.evaluate((element) => element.click());
       else if (gesture === 'enter') await field.press('Enter');
       else await button.click();
@@ -1284,10 +1307,21 @@ browserTest('RE03 a new document cannot reuse a pending result', async ({ run })
   await unchangedResult(run, fixture);
 });
 
-browserTest('RE03 an unverified fill cannot infer authentication from a rendered page', async ({ run }) => {
+browserTest('RE03 DV01 an unmarked fill with an associated parent POST can use a rendered return', async ({ run }) => {
   const fixture = await widgetResult(run, renderedAccount, {}, 'third-party');
-  await resultTrace(run, ['login-reminder-pending', 'result-awaiting-auth-evidence', 'login-reminder-not-shown']);
+  await resultTrace(run, ['login-attempt-consumed', 'parent-post', 'result-confirmed', 'save-panel-opened']);
+  await fixture.save();
+  await run.page.reload();
+  await noSave(run);
+  expect(run.saveFrames.size).toBe(1);
+});
+
+browserTest('RE03 DV04 an unresolved callback cannot use the rendered result alone', async ({ run }) => {
+  const fixture = await widgetResult(run, renderedAccount,
+    { appleAccount: appleAccount + '?state=fixture&code=pending' }, 'third-party');
+  await resultTrace(run, ['parent-post', 'result-awaiting-auth-evidence']);
   await unchangedResult(run, fixture);
+  expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
 });
 
 browserTest('RE03 confirmation rechecks the inferred result before writing', async ({ run }) => {
@@ -1385,8 +1419,8 @@ browserTest('PM03 expired callback never creates a prompt', async ({ run }) => {
   await run.unlock();
   const fixture = await appleFixture(run);
   const widget = await fixture.start('address', true);
-  await fixture.submit(widget);
-  await expect.poll(async () => (await run.tracked())?.input).toBe(false);
+  await fixture.submit(widget, 'third-party');
+  await expect.poll(() => run.tracked()).toMatchObject({ input: false, unmarkedLogin: true });
   // Page clock emulation does not advance the isolated content script or worker.
   await expect.poll(() => run.worker.evaluate(() => secretBoxLoginTrace.read().events.map(({ code }) => code)),
     { timeout: 140_000, intervals: [5000] }).toContain('login-attempt-expired');
@@ -1402,6 +1436,52 @@ browserTest('APPLE-01 an authenticated developer return offers only the submitte
   await apple.submit(await apple.start());
   await apple.result();
   await apple.save();
+});
+
+for (const source of ['typed', 'third-party']) {
+  browserTest('DV03 retries just the password after a failed split login / ' + source, async ({ run }) => {
+    await run.unlock();
+    const apple = await appleFixture(run);
+    const widget = await apple.start('retry', true);
+    await apple.submit(widget, source, 'fixture-wrong-password');
+    await expect(widget.getByRole('alert')).toHaveText('Wrong password');
+    await resultTrace(run, ['login-attempt-invalidated', 'submission-discarded']);
+    await apple.quiet();
+    expect(await apple.items()).toEqual(apple.initial);
+    expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+    await expect(widget.locator('#user')).toBeHidden();
+    await widget.locator('#password').pressSequentially(applePassword);
+    await widget.locator('#password').press('Enter');
+    await apple.result();
+    await apple.save();
+    await resultTrace(run, ['login-attempt-consumed', 'parent-post', 'result-confirmed']);
+  });
+}
+
+browserTest('DV04 a third-party split login waits for verification and rejects a cancelled code', async ({ run }) => {
+  await run.unlock();
+  const apple = await appleFixture(run);
+  const widget = await apple.start('cancel');
+  await apple.submit(widget, 'third-party');
+  await widget.locator('[autocomplete="one-time-code"]').fill('973021');
+  await apple.quiet();
+  expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+  await widget.locator('#cancel').click();
+  await apple.result();
+  await unchangedResult(run, apple);
+});
+
+browserTest('DV05 revoked access prevents confirmation of a third-party login', async ({ run }) => {
+  const apple = await widgetResult(run, authenticated, {}, 'third-party');
+  const hint = await apple.offer();
+  await run.worker.evaluate((origin) => {
+    const contains = chrome.permissions.contains;
+    chrome.permissions.contains = (request, ...args) => request.origins?.includes(origin + '/*')
+      ? Promise.resolve(false) : contains.call(chrome.permissions, request, ...args);
+  }, appleOrigin);
+  await hint.getByRole('button', { name: '保存登录信息' }).click();
+  await expect.poll(async () => saveClosed(hint) || await hint.getByText(/已变化|已失效|权限|授权/).isVisible().catch(() => false)).toBe(true);
+  expect(await apple.items()).toEqual(apple.initial);
 });
 
 browserTest('APPLE-02 waits for verification and preserves the submitted credentials', async ({ run }) => {
@@ -1532,12 +1612,12 @@ browserTest.describe('Apple Chrome password autofill', () => {
   });
 });
 
-for (const mode of ['success', 'mixed', 'script', 'failed', 'address', 'cancel', 'widget-error', 'passkey', 'old-session']) {
-  browserTest('APPLE-07 unverifiable fill and ' + mode, async ({ run }) => {
+for (const mode of ['success', 'mixed', 'conflict', 'replaced-account', 'script', 'failed', 'address', 'cancel', 'widget-error', 'passkey', 'old-session', 'unrelated']) {
+  browserTest('APPLE-07 unmarked fill and ' + mode, async ({ run }) => {
     await run.unlock();
     const apple = await appleFixture(run);
-    const widget = await apple.start(mode, mode === 'mixed');
-    if (mode === 'success') await run.worker.evaluate((values) => {
+    const widget = await apple.start(mode, mode === 'mixed' || mode === 'success');
+    if (mode === 'conflict') await run.worker.evaluate((values) => {
       globalThis.appleMessages = { sawCallback: false, sawCredentials: false };
       chrome.runtime.onMessage.addListener((message, sender) => {
         if (!sender.tab) return;
@@ -1546,8 +1626,8 @@ for (const mode of ['success', 'mixed', 'script', 'failed', 'address', 'cancel',
           appleMessages.sawCredentials = true;
         }
       });
-    }, [appleUser, applePassword]);
-    await apple.submit(widget, mode === 'script' ? 'script' : 'third-party');
+    }, [appleUser, applePassword, 'different@example.test']);
+    await apple.submit(widget, ['script', 'conflict', 'replaced-account'].includes(mode) ? mode : 'third-party');
     if (mode === 'cancel') await widget.locator('#cancel').click();
     if (mode === 'address') await run.page.goto(appleAccount);
     if (mode === 'widget-error') {
@@ -1560,7 +1640,7 @@ for (const mode of ['success', 'mixed', 'script', 'failed', 'address', 'cancel',
     if (mode === 'passkey') await widget.locator('#passkey').click();
     await apple.result();
     if (mode === 'old-session') {
-      const replies = () => run.worker.evaluate(() => appleReminderReplies);
+      const replies = () => run.worker.evaluate(() => appleResultReplies);
       await expect.poll(replies).toContain('failure');
       const observed = await replies();
       await run.page.evaluate((html) => { document.body.innerHTML = html; }, authenticated);
@@ -1568,14 +1648,20 @@ for (const mode of ['success', 'mixed', 'script', 'failed', 'address', 'cancel',
       await run.page.waitForTimeout(5600);
       expect(await replies()).toEqual(observed);
     } else if (mode === 'success' || mode === 'mixed') {
-      if (mode === 'mixed') {
-        const codes = await run.worker.evaluate(() => secretBoxLoginTrace.read().events.map(({ code }) => code));
-        expect(codes).toContain('login-username-source-unverified');
-        expect(codes).not.toContain('login-password-source-unverified');
-        expect(codes).not.toContain('login-submitted');
-      }
+      await resultTrace(run, ['login-username-edit-missing', 'login-username-advanced',
+        mode === 'mixed' ? 'login-password-edit-verified' : 'login-password-edit-missing',
+        'login-submitted', 'parent-post', 'result-confirmed']);
+      const hint = await apple.offer();
+      await expect(hint.locator('main')).not.toContainText(applePassword);
+      await hint.getByRole('button', { name: '忽略' }).click();
+      await expect.poll(() => saveClosed(hint)).toBe(true);
+      await noSave(run);
+      expect(run.saveFrames.size).toBe(1);
+      expect(await apple.items()).toEqual(apple.initial);
+      return;
+    } else if (mode === 'conflict') {
       await expect.poll(apple.reminders, { timeout: 7000 }).toBe(1);
-      if (mode === 'success') expect(await run.worker.evaluate(() => appleMessages))
+      expect(await run.worker.evaluate(() => appleMessages))
         .toEqual({ sawCallback: true, sawCredentials: false });
       await noSave(run);
       expect(await apple.reminders()).toBe(1);
@@ -1583,7 +1669,7 @@ for (const mode of ['success', 'mixed', 'script', 'failed', 'address', 'cancel',
       const text = tree.map((node) => node.name.value).join(' ');
       expect(text.includes('手动添加 idmsa.apple.com')).toBe(true);
       expect(tree.filter((node) => node.role.value === 'button').map((node) => node.name.value)).toEqual(['关闭']);
-      for (const value of [appleUser, applePassword]) expect(JSON.stringify(tree).includes(value)).toBe(false);
+      for (const value of [appleUser, applePassword, 'different@example.test']) expect(JSON.stringify(tree).includes(value)).toBe(false);
       await run.page.keyboard.press('Tab');
       await run.page.keyboard.press('Tab');
       await run.page.keyboard.press('Enter');
@@ -1657,8 +1743,8 @@ for (const mode of ['mismatch', 'missing', 'existing', 'hidden', 'switch']) {
       expected.push('login-widget-context-changed', 'login-callback-attempt-missing', 'navigation-without-candidate');
     } else if (mode === 'missing') {
       await apple.submit(widget, 'third-party');
-      expected.push('login-username-edit-missing', 'login-username-step-missing', 'login-password-edit-missing',
-        'login-password-source-unverified', 'login-attempt-created', 'login-reminder-pending');
+      expected.push('login-username-edit-missing', 'login-username-advanced', 'login-password-edit-missing',
+        'login-attempt-created', 'login-submitted', 'submission-staged');
     } else if (mode === 'hidden') {
       await user.pressSequentially(appleUser);
       await user.press('Enter');
@@ -1692,16 +1778,21 @@ for (const mode of ['mismatch', 'missing', 'existing', 'hidden', 'switch']) {
         await expect.poll(apple.reminders, { timeout: 7000 }).toBe(1);
         expected.push('login-attempt-consumed', 'login-reminder-shown');
       } else {
+        await expect.poll(codes).toContain('submission-staged');
         await user.evaluate((input) => { input.hidden = false; });
         await user.selectText();
         await user.pressSequentially('other@example.test');
         await expect(user).toHaveValue('other@example.test');
+        await expect.poll(codes).toContain('submission-discarded');
         await run.page.evaluate(() => document.getElementById('callBackForm').submit());
         await apple.result();
         expected.push('login-attempt-invalidated', 'login-callback-attempt-missing', 'navigation-without-candidate');
       }
     }
-    await expect.poll(codes).toEqual(expect.arrayContaining(expected));
+    await expect.poll(async () => {
+      const actual = await codes();
+      return expected.filter((code) => !actual.includes(code));
+    }).toEqual([]);
     if (mode === 'existing') {
       await noSave(run);
       expect(run.saveFrames.size).toBe(0);
@@ -1713,10 +1804,10 @@ for (const mode of ['mismatch', 'missing', 'existing', 'hidden', 'switch']) {
     expect(active).toBe(true);
     checkAppleTrace(events);
     const seen = events.map(({ code }) => code);
-    if (mode === 'missing') expect(seen).not.toContain('login-username-advanced');
+    if (mode === 'missing') expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
     if (mode === 'mismatch') expect(seen).toContain('login-username-advanced');
     if (mode === 'mismatch' || mode === 'hidden') expect(seen).not.toContain('login-attempt-created');
-    if (!['missing', 'existing'].includes(mode)) expect(seen).not.toContain('login-reminder-pending');
+    if (mode !== 'existing') expect(seen).not.toContain('login-reminder-pending');
     if (mode === 'existing') {
       expect(seen.filter((code) => code === 'login-submitted')).toHaveLength(1);
       // The widget reports each code once per document, including attempt creation.
@@ -1734,7 +1825,7 @@ for (const mode of ['mismatch', 'missing', 'existing', 'hidden', 'switch']) {
 for (const [mode, expected] of [
   ['control', ['login-control-unmatched']],
   ['replaced-callback', ['login-submitted', 'login-callback-mismatch']],
-  ['neutral', ['login-reminder-pending', 'result-awaiting-auth-evidence', 'login-reminder-not-shown']],
+  ['neutral', ['login-submitted', 'parent-post', 'result-waiting-document']],
   ['blocked', ['login-submitted', 'result-confirmed', 'save-prompt-suppressed']],
   ['unreachable', ['login-reminder-pending', 'result-document-unreachable', 'login-reminder-not-shown']],
 ]) {
@@ -1761,7 +1852,7 @@ for (const [mode, expected] of [
         chrome.tabs.sendMessage = (tab, message, ...args) => message.type === 'widget-manual-reminder'
           ? Promise.reject(new Error('fixture-delivery-error')) : send.call(chrome.tabs, tab, message, ...args);
       });
-      await apple.submit(widget, ['neutral', 'unreachable'].includes(mode) ? 'third-party' : 'typed');
+      await apple.submit(widget, mode === 'unreachable' ? 'conflict' : mode === 'neutral' ? 'third-party' : 'typed');
       await apple.result();
     }
     await expect.poll(codes, { timeout: 9000 }).toEqual(expect.arrayContaining(expected));
@@ -1794,7 +1885,8 @@ browserTest('APPLE-08 only a new connected login is observed and diagnostics sta
   await run.unlock();
   await apple.quiet();
   await apple.submit(await apple.start('address', true), 'third-party');
-  await expect.poll(codes).toContain('login-password-source-unverified');
+  await expect.poll(codes).toEqual(expect.arrayContaining(['login-password-edit-missing', 'login-submitted']));
+  expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
   const unverified = await trace();
   await apple.submit(await apple.start('address', true));
   await expect.poll(codes).toContain('login-submitted');
@@ -2544,6 +2636,149 @@ browserTest('DV-001 native first save and cancellation', async ({ run }) => {
   expect((await run.ask({ type: 'items' })).items.some(({ account }) => account === 'cancel-native')).toBe(false);
 });
 
+async function unmarkedFill(run, account, password) {
+  const marked = await run.page.evaluate(([account, password]) => {
+    for (const [id, value] of [['user', account], ['password', password]]) {
+      const field = document.getElementById(id);
+      field.value = value;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return !!document.querySelector('input:autofill');
+  }, [account, password]);
+  expect(marked).toBe(false);
+}
+
+browserTest('DV02 labelled Flutter login with a successful POST offers a new account once', async ({ run }) => {
+  await run.unlock();
+  const items = async () => (await run.ask({ type: 'items' })).items;
+  const before = await items();
+  await run.load({ style: 'flutter-labels', origin: flutterOrigin });
+  await unmarkedFill(run, 'fixture-flutter', 'fixture-flutter-password');
+  await noSave(run);
+  expect(await run.tracked()).toBeUndefined();
+  await run.page.getByRole('button', { name: 'Login' }).click();
+  await expect(run.page.getByText('Sign out')).toBeVisible();
+  const hint = await run.waitForHint(saveTitle, 'fixture-flutter');
+  await expectHintCount(run, saveTitle, 1);
+  await expect(hint.getByText(flutterOrigin, { exact: true })).toBeVisible();
+  expect(await items()).toEqual(before);
+  await hint.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(hint.getByText('已加密保存')).toBeVisible();
+  const matches = (await items()).filter(({ account }) => account === 'fixture-flutter');
+  expect(matches).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: matches[0].id })).secret)
+    .toMatchObject({ url: flutterOrigin, password: 'fixture-flutter-password' });
+});
+
+browserTest('DV02 a locked ordinary form requires unlock and explicit confirmation to update', async ({ run }) => {
+  await run.load({ style: 'native' });
+  await run.worker.evaluate(() => secretBoxLoginTrace.start());
+  await unmarkedFill(run, 'alice', 'fixture-replacement');
+  await run.page.locator('#login').click();
+  await expect(run.page.getByText('Sign out')).toBeVisible();
+  await expect.poll(() => run.worker.evaluate(() => secretBoxLoginTrace.read().events.map(({ code }) => code)),
+    { timeout: 12000 }).toContain('result-confirmed');
+  const hint = await run.waitForHint(saveTitle, 'alice');
+  await expectHintCount(run, saveTitle, 1);
+  await expect(hint.getByText(loginOrigin, { exact: true })).toBeVisible();
+  await expect(hint.getByRole('button', { name: '更新密码', exact: true })).toHaveCount(0);
+  const opened = run.context.waitForEvent('page');
+  await hint.getByRole('button', { name: '解锁以更新密码' }).click();
+  const popup = await opened;
+  await popup.locator('input[type=password]').fill(master);
+  await popup.getByRole('button', { name: '解锁', exact: true }).click();
+  await expect.poll(() => popup.isClosed()).toBe(true);
+  const resumed = await run.waitForHint(saveTitle, '更新密码');
+  const items = async () => (await run.ask({ type: 'items' })).items;
+  const before = await items();
+  const itemId = before.find(({ account }) => account === 'alice').id;
+  const password = async () => (await run.ask({ type: 'detail', itemId })).secret.password;
+  await resumed.locator('select').selectOption(itemId);
+  expect(await password()).toBe(secretFixtures.alice);
+  await resumed.getByRole('button', { name: '更新密码' }).click();
+  await expect(resumed.getByText('密码已更新')).toBeVisible();
+  expect(await password()).toBe('fixture-replacement');
+  expect((await items()).length).toBe(before.length);
+});
+
+for (const mode of ['synthetic', 'synthetic-after-clear', 'replaced-password', 'replaced-account',
+  'ambiguous', 'claim', 'existing-session']) {
+  browserTest('DV04 no third-party candidate from ' + mode, async ({ run }) => {
+    await run.unlock();
+    const items = async () => (await run.ask({ type: 'items' })).items;
+    const before = await items();
+    await run.load(mode === 'claim' ? { style: 'flutter-labels', origin: flutterOrigin, outcome: mode } : { style: 'native' });
+    if (mode === 'synthetic-after-clear' || mode.startsWith('replaced-')) {
+      await run.fill(mode === 'replaced-account' ? 'fixture-old' : 'fixture-negative',
+        mode === 'replaced-account' ? 'fixture-negative-password' : 'fixture-old-password');
+      await expect.poll(() => run.tracked()).toMatchObject({ staged: true, input: true });
+      if (mode === 'synthetic-after-clear') {
+        await run.page.locator('#password').evaluate((input) => { input.value = ''; });
+      }
+    }
+    await unmarkedFill(run, 'fixture-negative', 'fixture-negative-password');
+    if (mode === 'synthetic-after-clear' || mode.startsWith('replaced-')) {
+      await expect.poll(() => run.tracked()).toBeUndefined();
+      expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+    }
+    if (mode === 'existing-session') await run.page.locator('main').evaluate((main) => {
+      main.insertAdjacentHTML('beforeend', '<a href="/login">Sign out</a>');
+    });
+    if (mode === 'ambiguous') await run.page.locator('#user').evaluate((input) => {
+      input.insertAdjacentHTML('afterend', '<input autocomplete="username" value="other-account">');
+    });
+    if (mode.startsWith('synthetic')) await run.page.locator('form').evaluate((form) => form.requestSubmit());
+    else await run.page.locator('#login').click();
+    if (mode !== 'claim') await expect(run.page).toHaveURL(loginOrigin + '/done');
+    await expect(run.page.getByText('Sign out')).toBeVisible();
+    await run.page.waitForTimeout(1500);
+    await noSave(run);
+    expect(run.saveFrames.size).toBe(0);
+    expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+    expect(await items()).toEqual(before);
+  });
+}
+
+for (const outcome of ['pending', 'failure']) {
+  browserTest('DV04 a Flutter metrics POST cannot authenticate a later login / ' + outcome, async ({ run }) => {
+    await run.unlock();
+    const items = async () => (await run.ask({ type: 'items' })).items;
+    const before = await items();
+    await run.load({ style: 'flutter-labels', origin: otherOrigin });
+    await unmarkedFill(run, 'fixture-negative', 'fixture-negative-password');
+    const post = await holdFixtureRequest(run, '/session');
+    try {
+      await run.page.locator('#login').evaluate((button) => {
+        button.onclick = () => fetch('/metrics', { method: 'POST' });
+      });
+      await run.page.locator('#login').click();
+      // Wait until the first request actually counted as successful before the second starts.
+      await expect.poll(() => run.tracked()).toMatchObject({
+        unmarkedLogin: true, requestSucceeded: true, ajaxRequests: [{ method: 'POST', outcome: 'success' }],
+      });
+      await run.page.evaluate(() => { window.sessionRequest = fetch('/session', { method: 'POST' }); });
+      await post.received;
+      if (outcome === 'failure') {
+        post.release(401);
+        expect(await run.page.evaluate(async () => (await window.sessionRequest).status)).toBe(401);
+      }
+      await expect.poll(async () => (await run.tracked())?.ajaxRequests?.map((entry) => entry.outcome))
+        .toEqual(['success', outcome]);
+      await run.page.locator('main').evaluate((main, html) => { main.outerHTML = html; }, authenticated);
+      await expect(run.page.getByText('Sign out')).toBeVisible();
+      await run.page.waitForTimeout(1500);
+      await noSave(run);
+      expect(run.saveFrames.size).toBe(0);
+      expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
+      expect(await items()).toEqual(before);
+    } finally {
+      post.release(503);
+      await run.context.unroute(otherOrigin + '/session');
+    }
+  });
+}
+
 browserTest('DV-002 Huawei-style click and Enter, and Flutter', async ({ run }) => {
   await run.unlock();
   for (const [account, style, method] of [
@@ -2628,6 +2863,8 @@ browserTest('DV-004 manually typed saved credentials offer an update instead of 
   await run.page.locator('#login').click();
   await expect(run.page.getByRole('link', { name: 'Sign out' })).toBeVisible();
   const save = await run.waitForHint(saveTitle, '更新密码');
+  await expectHintCount(run, saveTitle, 1);
+  await waitForHintLayout(save);
   await expect(save.getByRole('button', { name: '更新密码' })).toBeVisible();
   await save.getByRole('button', { name: '保留原密码' }).click();
   await expect.poll(async () => (await run.hints(saveTitle)).length).toBe(0);
@@ -3277,12 +3514,14 @@ browserTest('PARITY-002 an input draft refreshes, clears and expires', async ({ 
   expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
   await run.page.locator('#password').fill('fixture-edited');
   await expect.poll(() => run.tracked()).toMatchObject({ staged: true, input: true });
-  const first = await run.tracked();
   await run.page.locator('#password').evaluate((input) => { input.value = 'fixture-script-refresh'; });
-  await expect.poll(async () => (await run.tracked())?.submittedAt).toBeGreaterThan(first.submittedAt);
+  await expect.poll(() => run.tracked()).toBeUndefined();
+  expect((await run.ask({ type: 'state' })).pendingSite).toBeUndefined();
   await run.page.locator('#password').fill(secretFixtures.alice);
   await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBe(loginOrigin);
+  const first = await run.tracked();
   await run.page.locator('#password').fill('fixture-edited-again');
+  await expect.poll(async () => (await run.tracked())?.submittedAt).toBeGreaterThan(first.submittedAt);
   await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBe(loginOrigin);
   await run.page.locator('#password').clear();
   await expect.poll(async () => (await run.ask({ type: 'state' })).pendingSite).toBeUndefined();

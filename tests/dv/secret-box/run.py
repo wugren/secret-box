@@ -28,7 +28,8 @@ def check_web():
     extension_names = {file.name for file in (root / "extension").iterdir() if file.is_file()}
     mixed = {file.as_posix() for file in files if file.name in extension_names}
     assert not mixed, f"Extension files in web output: {sorted(mixed)}"
-    print("Web output has its own entry and bundle without extension files.")
+    assert Path("downloads/secret-box-extension.zip") in files, "Packaged extension is missing"
+    print("Web output contains the downloadable ZIP and no loose extension entry points.")
 
 
 def check_package(path, compare_web=False):
@@ -63,12 +64,15 @@ elif sys.argv[1:] == ["web"]:
 elif sys.argv[1:] in (["package"], ["package", "--built"]):
     if sys.argv[1:] == ["package"]:
         run_npm("run", "build")
-    for step in ("pikg:doctor", "pikg:build", "pikg:pack"):
-        run_npm("run", step)
+    run_npm("run", "pikg:doctor")
     meta_dir = root / "dapp_meta"
     config = json.loads((meta_dir / "pikg.json").read_bytes())
-    package_path = meta_dir / config["output_dir"] / config["pikg_file"]
-    run_npm("run", "pikg:info", "--", str(package_path.resolve()))
+    output_dir = (meta_dir / config["output_dir"]).resolve()
+    package_path = output_dir / config["pikg_file"]
+    pikg = ["node", root / "node_modules/buckyos/cli/launcher.mjs", "pikg"]
+    subprocess.run([*pikg, "build", meta_dir], cwd=root, check=True)
+    subprocess.run([*pikg, "pack", output_dir], cwd=root, check=True)
+    subprocess.run([*pikg, "info", package_path], cwd=root, check=True)
     check_package(package_path, compare_web=True)
 elif len(sys.argv) == 3 and sys.argv[1] == "package":
     check_package(Path(sys.argv[2]))
