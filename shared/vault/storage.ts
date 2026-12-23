@@ -24,6 +24,12 @@ export interface WriteConditions {
   ifVersion?: number;
 }
 
+export interface PointerHead {
+  version: number;
+  etag: string;
+  objId: string;
+}
+
 const POINTER_KEY = 'current.json';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const STAGING_TTL_MS = 60 * 60 * 1000;
@@ -211,6 +217,18 @@ export class VaultStorage {
     throw new VaultError('conflict', '活动指针正在更新，请重试');
   }
 
+  async readPointerHead(): Promise<PointerHead | null> {
+    try {
+      const { binding } = await this.client.head(this.bucketId, POINTER_KEY);
+      if (!binding.obj_id) throw new VaultError('invalid_envelope', '活动指针缺少对象 ID');
+      return { version: binding.version, etag: binding.etag, objId: binding.obj_id };
+    } catch (error) {
+      if (error instanceof VaultError) throw error;
+      if (isNotFoundError(error)) return null;
+      throw storageError(error);
+    }
+  }
+
   async publishPointer(pointer: Pointer, generation: StagedGeneration, previous?: StoredPointer): Promise<StoredPointer> {
     const staged = await this.stageJson(pointer);
     const publication: PutOperation = previous
@@ -370,7 +388,7 @@ export class VaultStorage {
     options: WriteConditions,
     releaseStagingSlot = false,
     beforeCommit?: () => Promise<void>,
-  ): Promise<{ version: number; etag: string }> {
+  ): Promise<{ version: number; etag: string; pointer?: PointerHead }> {
     const pointer = await this.requireActivePointer(generation);
     await beforeCommit?.();
     const staged = await this.stageJson(container);
@@ -393,8 +411,16 @@ export class VaultStorage {
         },
         ...(releaseStagingSlot ? [] : [release]),
       ], staged);
+      const pointerResult = results[releaseStagingSlot ? 1 : 0];
       const item = results[releaseStagingSlot ? 3 : 2];
-      if (item?.op === 'put') return item;
+      if (item?.op === 'put') {
+        return {
+          version: item.version, etag: item.etag,
+          ...(pointerResult?.op === 'put'
+            ? { pointer: { version: pointerResult.version, etag: pointerResult.etag, objId: pointer.objId } }
+            : {}),
+        };
+      }
     } catch (error) {
       if (!(error instanceof VaultError) || error.code !== 'uncertain_state') throw error;
     }

@@ -4,6 +4,9 @@ param([string] $SessionTokenFile, [switch] $Dev)
 
 $ErrorActionPreference = 'Stop'
 
+# Windows PowerShell 5.1 decodes native stdout with the console code page; the CLIs emit UTF-8 JSON.
+$previousOutputEncoding = [Console]::OutputEncoding
+
 function Invoke-ZoneCommand {
     param(
         [string[]] $CommandArgs,
@@ -182,6 +185,7 @@ $locationPushed = $false
 $exitCode = 0
 
 try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
     if ($SessionTokenFile) {
         $sessionFile = Get-Item -LiteralPath $SessionTokenFile
         if ($sessionFile.PSIsContainer) { throw '-SessionTokenFile must point to a file.' }
@@ -401,6 +405,11 @@ try {
     }
     if ($locationPushed) {
         Pop-Location
+    }
+    try {
+        [Console]::OutputEncoding = $previousOutputEncoding
+    } catch {
+        # The console can be gone when the host closed the pipeline.
     }
 }
 

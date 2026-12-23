@@ -4,6 +4,7 @@ import type { LocalizedText } from '../i18n/catalog';
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { passwordStrength } from '../vault/format';
+import { missingMasterPasswordRules } from '../vault/master-password';
 import { Modal } from './Modal';
 import { Icon } from './Icons';
 
@@ -24,6 +25,7 @@ export function ChangePasswordDialog({ busy, error, progress, onClose, onExport,
   const [acknowledged, setAcknowledged] = useState(false);
   const [localError, setLocalError] = useState<LocalizedText | null>(null);
   const strength = passwordStrength(next);
+  const missing = missingMasterPasswordRules(next);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -34,6 +36,10 @@ export function ChangePasswordDialog({ busy, error, progress, onClose, onExport,
     }
     if (!next) {
       setLocalError('请输入新主密码');
+      return;
+    }
+    if (missing.length) {
+      setLocalError('主密码未满足全部要求');
       return;
     }
     if (next !== confirm) {
@@ -75,7 +81,7 @@ export function ChangePasswordDialog({ busy, error, progress, onClose, onExport,
         </>
       }
     >
-      {error || localError ? <div className="notice error" style={{ marginBottom: 16 }}>{error ?? (localError && t(localError))}</div> : null}
+      {error || localError ? <div className="notice error" style={{ marginBottom: 16 }}>{localError ? t(localError) : error}</div> : null}
       {busy && progress ? <div className="note-box" style={{ marginBottom: 16 }}>{progress}</div> : null}
 
       <div className="warning-box">
@@ -109,10 +115,19 @@ export function ChangePasswordDialog({ busy, error, progress, onClose, onExport,
             className="form-input"
             type="password"
             value={next}
-            onChange={(event) => setNext(event.target.value)}
+            onChange={(event) => {
+              setNext(event.target.value);
+              setLocalError(null);
+            }}
             placeholder={t('输入新主密码')}
             autoComplete="new-password"
+            aria-describedby={missing.length ? 'new-master-rules' : undefined}
           />
+          {missing.length > 0 && (
+            <div id="new-master-rules" className="form-hint" aria-live="polite">
+              {t('还需满足')} · {missing.map((rule) => t(rule)).join(' · ')}
+            </div>
+          )}
         </div>
         <div className="strength">
           <div className="strength-top"><span>{t('密码强度')}</span><b>{t(strength.label)}</b></div>

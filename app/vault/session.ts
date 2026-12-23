@@ -4,6 +4,7 @@ import { VaultSession as SharedVaultSession } from '../../shared/vault/session';
 import type { VaultStorage } from '../../shared/vault/storage';
 import type { Keyring, Pointer, StagedGeneration, StoredObject, StoredPointer } from '../../shared/vault/types';
 import { buildBackup, parseAndValidateBackup, unlockBackup } from './backup';
+import { requireNewMasterPassword } from './master-password';
 import { listGenerationVersions, readGenerationRecords, writeReplacementGeneration } from './password-change';
 import type { ImportResult, PasswordChangeResult } from './types';
 
@@ -55,6 +56,7 @@ async function discardGeneration(storage: VaultStorage, generation: string, erro
 
 export class VaultSession extends SharedVaultSession {
   static async create(storage: VaultStorage, password: string): Promise<VaultSession> {
+    requireNewMasterPassword(password);
     const generation = newUuid();
     const { keyring, recipient } = await createKeyring(password, newUuid(), generation, onDemand);
     let staged: StagedGeneration;
@@ -120,6 +122,7 @@ export class VaultSession extends SharedVaultSession {
     if (!backupPromptAcknowledged || !newPassword) {
       throw new VaultError('password_change_failed', '修改主密码需要确认备份提示并填写新主密码');
     }
+    requireNewMasterPassword(newPassword);
     const keyring = this.keyring;
     const generation = keyring.generation_id;
     const previous = await this.storage.requireActivePointer(generation);
@@ -150,9 +153,13 @@ export class VaultSession extends SharedVaultSession {
     onVersion?: () => void,
   ): Promise<ImportResult> {
     const generation = target.keyring.generation_id;
+    this.activeRecipient();
     let staged: StagedGeneration;
     try {
-      staged = await writeReplacementGeneration(this.storage, source, target, onVersion);
+      staged = await writeReplacementGeneration(this.storage, source, target, () => {
+        this.activeRecipient();
+        onVersion?.();
+      });
       this.activeRecipient();
     } catch (error) {
       return discardGeneration(this.storage, generation, error);

@@ -55,16 +55,16 @@ DEFAULT_TIMEOUT_SEC = 600.0
 MODULE_SUITES: dict[str, dict[str, list[list[str]]]] = {
     # React/Vite static-web UI: typecheck, then build the gateway payload.
     "app": {
-        "unit": [["npx", "tsc", "--noEmit"]],
-        "dv": [["npm", "run", "build"]],
+        "unit": [["npx", "tsc", "--noEmit"], ["node", "--test", "--test-concurrency=1", "tests/unit/master-password.test.mjs", "tests/unit/idle-lock.test.mjs", "tests/unit/panel-access.test.mjs", "tests/unit/on-demand-item-unlock.test.mjs"]],
+        "dv": [["npm", "run", "build"], [sys.executable, "tests/dv/secret-box/run.py", "vault-policy", "--grep", "master-password[.]spec[.]mjs|idle-lock[.]spec[.]mjs|popup access"]],
         "integration": [["npm", "run", "build"], [sys.executable, "tests/dv/secret-box/run.py", "browser"]],
         "all": [["npm", "run", "build"]],
     },
     "extension": {
-        "unit": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs", "tests/unit/login-candidate.test.mjs"]],
+        "unit": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs", "tests/unit/login-candidate.test.mjs", "tests/unit/metadata-snapshot.test.mjs", "tests/unit/site-match.test.mjs", "tests/unit/zone-session.test.mjs"]],
         "dv": [[sys.executable, "tests/dv/secret-box/run.py", "extension-all", "--grep", "SC03 |CI01 |H01 |DV-008 |RT02 |H1 |A0[124] manage passwords|Compact prompt|Save panel T0[12356]|popup access|DV0[1-5] |PARITY-002 "]],
         "integration": [],
-        "all": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs", "tests/unit/login-candidate.test.mjs"]],
+        "all": [["node", "--test", "tests/unit/shadow-root.test.mjs", "tests/unit/content-runtime.test.mjs", "tests/unit/management-url.test.mjs", "tests/unit/save-panel.test.mjs", "tests/unit/login-candidate.test.mjs", "tests/unit/metadata-snapshot.test.mjs", "tests/unit/site-match.test.mjs", "tests/unit/zone-session.test.mjs"]],
     },
     # PIKG metadata and packaging; doctor validates app.json/pikg.json and the web payload.
     "packaging": {

@@ -3,17 +3,18 @@ import { VaultError } from '../shared/vault/errors';
 import { buildSecret, buildSummary } from '../shared/vault/items';
 import { VaultSession } from '../shared/vault/session';
 import { PanelAccess } from './panel-access';
-import type { VaultStorage, WriteConditions } from '../shared/vault/storage';
-import type { ItemContainer, PasswordInput } from '../shared/vault/types';
+import type { PointerHead, VaultStorage, WriteConditions } from '../shared/vault/storage';
+import type { ItemContainer, PasswordInput, StoredPointer } from '../shared/vault/types';
 import { originOf, passwordOriginMatch } from './credential-origin';
-import { selectLongestOriginMatches } from './origin-match';
+import { MetadataSnapshotCache, pointerHead, sameHead, type SnapshotEntry, type SnapshotVersion } from './metadata-snapshot';
+import { IndexedDbSnapshotPersistence } from './snapshot-store';
+import { pendingSiteCandidates, resolvePendingMatches, siteAccountCandidates } from './site-match';
 import type {
   AccountChoice, AutomaticFillChoice, Binding, Credentials, FillDecision, HintView, PasswordDetail, PopupItems, RankedAccountChoice, Result, SaveMode, SaveResult, SiteEpoch, Target,
   PanelLifecycle, VaultCommand, VaultPolicy, VaultRequest, VaultSessionReset,
 } from './protocol';
 import { accountSuggestionText, accountUseKey, HINT_TTL, INPUT_TTL, MINIMUM_GENERATED_PASSWORD_LENGTH,
   sameBinding, sameSiteEpoch, siteEpoch, validLoginCredentials } from './protocol';
-import { updateTarget } from './update-target';
 import { ZoneAccess, ZoneAuthorizationError } from './zone';
 
 type PreparedWrite = { record: ItemContainer; conditions: WriteConditions };
@@ -63,8 +64,6 @@ let access: ZoneAccess | undefined;
 let session: VaultSession | undefined;
 const panels = new PanelAccess();
 let expiresAt = 0;
-let webExpired = false;
-let webRevision = 0;
 let lockTimer: ReturnType<typeof setTimeout> | undefined;
 let revision = 0;
 const hints = new Map<string, Hint>();
@@ -75,35 +74,54 @@ const permits = new Map<number, (allowed: boolean) => void>();
 let permitCounter = 0;
 const accountUseRequests = new Map<number, (uses: Record<string, unknown>) => void>();
 let accountUseCounter = 0;
-type AccountMetadata = {
-  pointer: Awaited<ReturnType<VaultStorage['readPointer']>>;
-  items: Awaited<ReturnType<VaultStorage['listPasswordMetadata']>>;
-};
-let accountMetadata: { expiresAt: number; value: Promise<AccountMetadata> } | undefined;
+let metadataCache: MetadataSnapshotCache | undefined;
+const snapshotPersistence = new IndexedDbSnapshotPersistence();
 
-function lockSession() {
+function createMetadataCache(bindingId: string): MetadataSnapshotCache {
+  return new MetadataSnapshotCache({
+    bindingId,
+    persistence: snapshotPersistence,
+    source: {
+      readHead: async () => {
+        const storage = await authorizedStorage();
+        return await storage.readPointerHead();
+      },
+      readListing: async () => {
+        const storage = await authorizedStorage();
+        return await readListing(storage);
+      },
+    },
+  });
+}
+
+async function readListing(storage: VaultStorage): Promise<{ version: SnapshotVersion; entries: SnapshotEntry[] } | null> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const before = await storage.readPointer();
+    if (!before) return null;
+    const rows = await storage.listPasswordMetadata();
+    const after = await storage.readPointer();
+    if (after && after.value.generation === before.value.generation && sameHead(before, after)) {
+      return {
+        version: { generation: before.value.generation, ...pointerHead(before) },
+        entries: rows.map(({ metadata, recordVersion }) => ({ metadata, recordVersion })),
+      };
+    }
+  }
+  throw new VaultError('conflict', '保险箱列表正在更新，请重试');
+}
+
+function reset(connectionInvalid = false) {
+  const revokedExpiry = expiresAt;
+  revision++;
   clearTimeout(lockTimer);
   session?.lock();
   session = undefined;
   expiresAt = 0;
-  webExpired = false;
-  panels.reset();
-}
-
-function reset(connectionInvalid = false, webOnly = false) {
-  const revokedExpiry = expiresAt;
-  webRevision++;
-  if (webOnly) {
-    webExpired = true;
-  } else {
-    revision++;
-    lockSession();
-    access = binding ? new ZoneAccess(binding.appOrigin) : undefined;
-  }
+  access = binding ? new ZoneAccess(binding.appOrigin) : undefined;
+  if (connectionInvalid) void metadataCache?.invalidate();
   hints.clear();
   staging.clear();
   generatedDrafts.clear();
-  accountMetadata = undefined;
   for (const id of pendingByTab.keys()) clearTab(id);
   for (const respond of permits.values()) respond(false);
   permits.clear();
@@ -111,33 +129,38 @@ function reset(connectionInvalid = false, webOnly = false) {
   accountUseRequests.clear();
   if (binding && (revokedExpiry || connectionInvalid)) {
     self.postMessage({
-      channel: 'vault-session-reset', bindingId: binding.bindingId, connectionInvalid, webOnly,
+      channel: 'vault-session-reset', bindingId: binding.bindingId, connectionInvalid,
     } satisfies VaultSessionReset);
   }
 }
 
-function expireSession() {
-  if (expiresAt && !webExpired && Date.now() >= expiresAt) reset(false, panels.retained);
+function expireSession(now = Date.now()) {
+  if (expiresAt && now >= expiresAt) reset();
 }
 
 function scheduleLock() {
   clearTimeout(lockTimer);
   expireSession();
-  if (expiresAt && !webExpired) lockTimer = setTimeout(scheduleLock, Math.max(0, expiresAt - Date.now()));
+  if (expiresAt) lockTimer = setTimeout(scheduleLock, Math.max(0, expiresAt - Date.now()));
 }
 
 function canRead(panelId?: string) {
-  return panels.allows(panelId, expiresAt, webExpired ? expiresAt : Date.now());
+  const now = Date.now();
+  expireSession(now);
+  return panels.allows(panelId, expiresAt, now);
 }
 
 function sessionExpiry(panelId?: string) {
-  expireSession();
-  if (!webExpired) panels.admit(panelId, expiresAt, Date.now());
   return canRead(panelId) ? expiresAt : 0;
 }
 
 function setBinding(next: Binding | null) {
   if (sameBinding(binding, next)) return;
+  if (binding?.bindingId !== next?.bindingId) {
+    const previous = metadataCache;
+    metadataCache = next?.bindingId ? createMetadataCache(next.bindingId) : undefined;
+    void previous?.invalidate();
+  }
   reset();
   binding = next;
   access = next ? new ZoneAccess(next.appOrigin) : undefined;
@@ -146,7 +169,6 @@ function setBinding(next: Binding | null) {
 function applyPolicy(next: VaultPolicy) {
   if (next.revision < policy.revision) throw new Error('密匣授权状态已变化');
   if (next.revision === policy.revision) return;
-  accountMetadata = undefined;
   policy = next;
   setBinding(next.binding);
   for (const [tabId, pending] of pendingByTab) {
@@ -162,14 +184,14 @@ function checkRevision(expected: number) {
   if (revision !== expected) throw new Error('操作已失效，请重新开始');
 }
 
-async function authorizedStorage(): Promise<VaultStorage> {
+async function authorizedStorage(force = false): Promise<VaultStorage> {
   const current = binding;
   const currentAccess = access;
   const expected = revision;
   if (!current || !currentAccess) throw new Error('请先连接 BuckyOS 保险箱');
   let account: Binding;
   try {
-    account = await currentAccess.account();
+    account = await currentAccess.account({ refresh: force });
   } catch (error) {
     if (expected === revision && error instanceof ZoneAuthorizationError) reset(true);
     throw error;
@@ -200,18 +222,24 @@ async function unlockedSession(panelId?: string): Promise<VaultSession> {
   return current;
 }
 
-async function verifyCurrentSession(current: VaultSession) {
+async function verifyCurrentSession(current: VaultSession, force = false): Promise<StoredPointer> {
   const expected = revision;
-  const storage = await authorizedStorage();
+  const storage = await authorizedStorage(force);
   if (current !== session || current.isLocked) throw new Error('请先解锁保险箱');
+  let pointer: StoredPointer;
   try {
-    await storage.requireActivePointer(current.currentGeneration);
+    pointer = await storage.requireActivePointer(current.currentGeneration);
   } catch (error) {
-    if (error instanceof VaultError && error.code === 'conflict') reset();
+    if (error instanceof VaultError && error.code === 'conflict') {
+      void metadataCache?.invalidate();
+      reset();
+    }
     throw error;
   }
   checkRevision(expected);
   if (current !== session || current.isLocked) throw new Error('保险箱已锁定');
+  metadataCache?.observePointer(pointer);
+  return pointer;
 }
 
 async function prioritizeAccounts<T extends HintAccount>(accounts: T[], epoch: SiteEpoch): Promise<T[]> {
@@ -258,41 +286,34 @@ async function suggestionAccounts(accounts: HintAccount[], epoch: SiteEpoch) {
   })];
 }
 
-async function currentSiteMetadata() {
-  let { pointer, items } = await siteAccountMetadata();
-  const currentPointer = await (await authorizedStorage()).readPointer();
-  if (pointer?.objId !== currentPointer?.objId || pointer?.version !== currentPointer?.version) {
-    accountMetadata = undefined;
-    ({ pointer, items } = await siteAccountMetadata());
-    if (pointer?.objId !== currentPointer?.objId || pointer?.version !== currentPointer?.version) {
-      throw new VaultError('conflict', '保险箱状态已变化，请重新打开账号建议');
-    }
-  }
-  return items;
+async function currentSiteMetadata(): Promise<SnapshotEntry[]> {
+  const cache = metadataCache;
+  if (!cache) throw new Error('请先连接 BuckyOS 保险箱');
+  return await cache.read();
 }
 
-async function matches(pending: Pending): Promise<{ matchedId?: string; choices: HintAccount[]; preferredUpdateId?: string }> {
-  const account = pending.credentials.account.trim();
-  const entries: HintAccount[] = [];
-  for (const { metadata, recordVersion } of await currentSiteMetadata()) {
-    const source = originOf(metadata.url);
-    const originMatch = passwordOriginMatch(pending.target.origin, source);
-    if (!source || !originMatch || (originMatch === 'psl' && !siteEpoch(policy, source))) continue;
-    entries.push({ id: metadata.id, name: metadata.name, account: metadata.account, tag: metadata.tag, recordVersion,
-      updatedAt: metadata.updated_at, sourceOrigin: originMatch === 'psl' ? source : undefined });
-  }
+async function freshSiteMetadata(): Promise<SnapshotEntry[]> {
+  const cache = metadataCache;
+  if (!cache) throw new Error('请先连接 BuckyOS 保险箱');
+  return await cache.readFresh();
+}
+
+async function matches(pending: Pending, rows?: SnapshotEntry[]): Promise<{ matchedId?: string; choices: HintAccount[]; preferredUpdateId?: string }> {
+  const entries = pendingSiteCandidates(rows ?? await currentSiteMetadata(), pending.target.origin, {
+    allowPublicSuffix: (source) => !!siteEpoch(policy, source),
+  });
   const ordered = await prioritizeAccounts(entries, pending.epoch);
-  if (pending.filledItemId) {
-    const filled = ordered.find((entry) => entry.id === pending.filledItemId && !entry.sourceOrigin &&
-      (entry.account === account || !account));
-    if (filled) return { matchedId: filled.id, choices: [] as HintAccount[] };
-  }
-  return updateTarget(ordered, account, !!pending.usernameEdited, !!pending.currentPassword);
+  return resolvePendingMatches(ordered, {
+    account: pending.credentials.account,
+    usernameEdited: !!pending.usernameEdited,
+    hasCurrentPassword: !!pending.currentPassword,
+    filledItemId: pending.filledItemId,
+  });
 }
 
-async function classify(pending: Pending): Promise<{ action: 'new' | 'update' | 'none';
+async function classify(pending: Pending, rows?: SnapshotEntry[]): Promise<{ action: 'new' | 'update' | 'none';
   updates: HintAccount[]; matchedId?: string; preferredUpdateId?: string }> {
-  const { matchedId, choices, preferredUpdateId } = await matches(pending);
+  const { matchedId, choices, preferredUpdateId } = await matches(pending, rows);
   if (matchedId) return { action: 'none', updates: [] };
   return { action: choices.length ? 'update' : 'new', updates: choices, preferredUpdateId };
 }
@@ -303,27 +324,6 @@ function accountChoice({ id, name, account, tag, sourceOrigin }: HintAccount): A
 
 function rankedAccountChoice(account: HintAccount): RankedAccountChoice {
   return { ...accountChoice(account), updatedAt: account.updatedAt };
-}
-
-function siteAccountMetadata() {
-  if (accountMetadata && accountMetadata.expiresAt > Date.now()) return accountMetadata.value;
-  const lookup = {
-    expiresAt: Infinity,
-    value: authorizedStorage().then(async (storage) => ({
-      pointer: await storage.readPointer(),
-      items: await storage.listPasswordMetadata(),
-    })),
-  };
-  accountMetadata = lookup;
-  void lookup.value.then(() => {
-    lookup.expiresAt = Date.now() + 5_000;
-    setTimeout(() => {
-      if (accountMetadata === lookup) accountMetadata = undefined;
-    }, 5_000);
-  }, () => {
-    if (accountMetadata === lookup) accountMetadata = undefined;
-  });
-  return lookup.value;
 }
 
 function getHint(id: string): Hint {
@@ -354,19 +354,10 @@ function hintFor(target: Target, epoch: SiteEpoch, pending?: Pending, focusId?: 
 async function siteAccounts(origin: string, automatic = false): Promise<HintAccount[]> {
   const unlocked = session && !session.isLocked && canRead();
   if (automatic && !unlocked) return [];
-  const candidates: Array<{ item: HintAccount; source: string }> = [];
-  for (const { metadata, recordVersion } of await currentSiteMetadata()) {
-    const source = originOf(metadata.url);
-    if (!source) continue;
-    const match = passwordOriginMatch(origin, source);
-    if (!match || (match === 'psl' && (automatic || !siteEpoch(policy, source)))) continue;
-    candidates.push({
-      item: { id: metadata.id, name: metadata.name, account: metadata.account, tag: metadata.tag, recordVersion,
-        updatedAt: metadata.updated_at, sourceOrigin: match === 'psl' ? source : undefined },
-      source,
-    });
-  }
-  return selectLongestOriginMatches(origin, candidates);
+  return siteAccountCandidates(await currentSiteMetadata(), origin, {
+    automatic,
+    allowPublicSuffix: (source) => !!siteEpoch(policy, source),
+  });
 }
 
 async function hintView(hint: Hint): Promise<HintView> {
@@ -482,13 +473,20 @@ async function writePrepared(storage: VaultStorage, prepared: PreparedWrite, pen
     const existing = await storage.readContainer(record.generation_id, record.item_id).catch(() => null);
     return existing?.value.record_version_id === record.record_version_id;
   }
-  if (pending.result?.state === 'unknown' && await confirmed()) return saved;
+  if (pending.result?.state === 'unknown' && await confirmed()) {
+    metadataCache?.scheduleRevalidate(true);
+    return saved;
+  }
   try {
-    await storage.writeActiveContainer(record.generation_id, record, conditions, false, beforeCommit);
+    const written = await storage.writeActiveContainer(record.generation_id, record, conditions, false, beforeCommit);
+    await applyWrittenSnapshot(record, written.pointer);
     return saved;
   } catch (error) {
     if (error instanceof VaultError && error.code === 'conflict') {
-      if (await confirmed()) return saved;
+      if (await confirmed()) {
+        metadataCache?.scheduleRevalidate(true);
+        return saved;
+      }
       if (pending.result?.state === 'unknown') {
         return { state: 'unknown', message: '代际或条目已变化。无法确认原写入，请在网页 App 核对。' };
       }
@@ -496,6 +494,18 @@ async function writePrepared(storage: VaultStorage, prepared: PreparedWrite, pen
     }
     throw error;
   }
+}
+
+async function applyWrittenSnapshot(record: ItemContainer, pointer: PointerHead | undefined): Promise<void> {
+  const cache = metadataCache;
+  if (!cache) return;
+  if (record.container_version !== 2 || !pointer) {
+    cache.scheduleRevalidate(true);
+    return;
+  }
+  const head: SnapshotVersion = { generation: record.generation_id, ...pointer };
+  const applied = await cache.applyWrite(record.metadata, record.record_version_id, head).catch(() => false);
+  if (!applied) cache.scheduleRevalidate(true);
 }
 
 async function prepareUpdate(pending: Pending, choice: HintAccount): Promise<PreparedWrite> {
@@ -525,7 +535,7 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
   const expected = revision;
   const beforeCommit = async () => {
     // The storage method has captured its conditional pointer by this point.
-    const current = await classify(pending);
+    const current = await classify(pending, await freshSiteMetadata());
     if (current.action !== mode || (mode === 'update' && !current.updates.some((choice) =>
       choice.id === pending.sealed?.record.item_id))) {
       throw new VaultError('conflict', '已有账号或保险箱状态已变化，请重新确认');
@@ -539,11 +549,10 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
   pending.mode = mode;
   try {
     checkPending(hint, expected);
-    accountMetadata = undefined;
     const storage = await authorizedStorage();
     let prepared = pending.sealed;
     if (!prepared) {
-      const { action, updates } = await classify(pending);
+      const { action, updates } = await classify(pending, await freshSiteMetadata());
       if (action === 'none') throw new Error('凭据已保存，无需再次写入');
       if (mode === 'new') {
         if (action !== 'new') throw new Error('账号已存在，请重新确认');
@@ -558,14 +567,14 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
     checkPending(hint, expected);
     pending.sealed = prepared;
     pending.result = await writePrepared(storage, prepared, pending, beforeCommit, mode);
-    accountMetadata = undefined;
   } catch (error) {
-    accountMetadata = undefined;
     const unknown = error instanceof VaultError && error.code === 'uncertain_state';
     const retry = pending.result?.state === 'unknown';
     pending.result = unknown || retry
       ? { state: 'unknown', retry: mode, message: '暂无法确认写入结果。可以重试同一操作或在网页 App 核对。' }
       : { state: 'failed', message: `尚未保存。${error instanceof Error ? error.message : '请重试'}` };
+    // Before the retry prompt refreshes, align the snapshot with the server state that rejected the write.
+    if (pending.result.state !== 'unknown') await metadataCache?.revalidate({ force: true }).catch(() => undefined);
   }
   checkPending(hint, expected);
   if (pending.result.state === 'saved' || pending.result.state === 'unknown' && !pending.result.retry) {
@@ -612,8 +621,8 @@ async function handle(command: VaultCommand, panelId?: string): Promise<unknown>
       }
     }
     case 'check-connection':
-      if (session && !session.isLocked) await verifyCurrentSession(session);
-      else await authorizedStorage();
+      if (session && !session.isLocked) await verifyCurrentSession(session, true);
+      else await authorizedStorage(true);
       return { expiresAt: sessionExpiry(panelId) };
     case 'lock': reset(); return null;
     case 'unlock': {
@@ -622,10 +631,11 @@ async function handle(command: VaultCommand, panelId?: string): Promise<unknown>
       const storage = await authorizedStorage();
       const { pointer, keyring } = await readKeyring(storage);
       const next = await VaultSession.unlock(storage, pointer, keyring, command.password);
+      let active: StoredPointer;
       try {
         await authorizedStorage();
         checkRevision(expected);
-        await storage.requireActivePointer(next.currentGeneration);
+        active = await storage.requireActivePointer(next.currentGeneration);
         checkRevision(expected);
       } catch (error) {
         next.lock();
@@ -633,10 +643,8 @@ async function handle(command: VaultCommand, panelId?: string): Promise<unknown>
       }
       session?.lock();
       session = next;
+      metadataCache?.observePointer(active);
       expiresAt = Date.now() + command.duration * 60_000;
-      webExpired = false;
-      panels.reset();
-      panels.admit(panelId, expiresAt, Date.now());
       scheduleLock();
       return { expiresAt };
     }
@@ -702,7 +710,7 @@ async function handle(command: VaultCommand, panelId?: string): Promise<unknown>
         Date.now() < expires && (pendingByTab.get(target.tabId)?.createdAt ?? 0) <= submittedAt;
       if (!Number.isFinite(submittedAt) || !validLoginCredentials(credentials, currentPassword) || !currentAttempt()) return false;
       if (input) {
-        await siteAccountMetadata();
+        await currentSiteMetadata();
         if (!currentAttempt()) return false;
       }
       clearPending(target.tabId);
@@ -926,13 +934,7 @@ let queue = Promise.resolve();
 self.addEventListener('message', (event: MessageEvent<{ id: number; request: VaultRequest } | PanelLifecycle |
   { permit: number; allowed: boolean } | { accountUseRequest: number; uses: Record<string, unknown> }>) => {
   if ('panel' in event.data) {
-    const { panel, documentId } = event.data;
-    if (panel === 'open') panels.open(documentId);
-    else {
-      panels.close(documentId);
-      expireSession();
-      if (webExpired && !panels.retained) lockSession();
-    }
+    expireSession();
     return;
   }
   if ('accountUseRequest' in event.data) {
@@ -958,17 +960,14 @@ self.addEventListener('message', (event: MessageEvent<{ id: number; request: Vau
     return;
   }
   const expected = revision;
-  const expectedWeb = webRevision;
   // A dismissal can arrive while the stage is queued or while its metadata read is pending.
   if (request.command.type === 'submission-stage') staging.add(request.command);
   async function execute() {
     let result: Result<unknown>;
     try {
       checkRevision(expected);
-      if (!request.panelId && expectedWeb !== webRevision) throw new Error('操作已失效，请重新开始');
       result = { value: await handle(request.command, request.panelId) };
       checkRevision(expected);
-      if (!request.panelId && expectedWeb !== webRevision) throw new Error('操作已失效，请重新开始');
     } catch (error) {
       result = { error: error instanceof Error ? error.message : '保险箱操作失败' };
     } finally {

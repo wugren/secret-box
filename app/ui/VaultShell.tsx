@@ -5,6 +5,7 @@ import type { Identity } from '../buckyos-client';
 import { errorText, LocalizedError, message } from '../i18n/catalog';
 import type { LocalizedText, MessageKey } from '../i18n/catalog';
 import type { VaultSession } from '../vault/session';
+import { IdleLock } from '../vault/idle-lock';
 import { VaultError } from '../../shared/vault/errors';
 import type {
   ArticleInput,
@@ -34,7 +35,7 @@ import { HistoryDialog } from './HistoryDialog';
 import { BackupDialog } from './BackupDialog';
 import { defaultBackupFilename, suffixedBackupFilename } from './backup-filename';
 import { ChangePasswordDialog } from './ChangePasswordDialog';
-import { ConfirmDialog, ModalFeedback } from './Modal';
+import { ConfirmDialog, ModalFeedback, ModalLock } from './Modal';
 import { ToastHost, useToasts } from './Toast';
 
 type AccountIdentity = Extract<Identity, { kind: 'account' }>;
@@ -42,7 +43,7 @@ type AccountIdentity = Extract<Identity, { kind: 'account' }>;
 interface VaultShellProps {
   identity: AccountIdentity;
   session: VaultSession;
-  onLock: () => void;
+  onLock: (writes: ReadonlySet<Promise<unknown>>, expired: boolean) => void;
 }
 
 type ModalState =
@@ -164,9 +165,8 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const [backupError, setBackupError] = useState<LocalizedText | null>(null);
   const [passwordError, setPasswordError] = useState<LocalizedText | null>(null);
   const { toasts, notify } = useToasts();
-  const lastActivity = useRef(Date.now());
-  const locking = useRef(false);
-  const busyRef = useRef<string | null>(null);
+  const [idle] = useState(() => new IdleLock(Date.now()));
+  const pendingWrites = useRef(new Set<Promise<unknown>>());
   const articleRequest = useRef(0);
   const articleSavePending = useRef(false);
   const mobileManagement = useRef<HTMLDetailsElement>(null);
@@ -174,9 +174,63 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const listRequest = useRef(0);
   const historyRequest = useRef(0);
 
+  const handleLock = useCallback(() => {
+    if (session.isLocked) return;
+    const expired = idle.remaining(Date.now()) === 0;
+    idle.lock();
+    session.lock();
+    // Remove the entire unlocked tree before another event or a page-cache snapshot.
+    flushSync(() => onLock(pendingWrites.current, expired));
+  }, [idle, onLock, session]);
+
+  const hasAccess = useCallback(() => {
+    if (session.isLocked) return false;
+    if (idle.remaining(Date.now()) > 0) return true;
+    handleLock();
+    return false;
+  }, [handleLock, idle, session]);
+
   useEffect(() => {
-    busyRef.current = busy;
-  }, [busy]);
+    const guard = (event: Event) => {
+      if (event.isTrusted ? idle.touch(Date.now()) : hasAccess()) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      handleLock();
+    };
+    let timer: number;
+    const check = () => {
+      window.clearTimeout(timer);
+      const remaining = idle.remaining(Date.now());
+      if (remaining === 0) handleLock();
+      else timer = window.setTimeout(check, remaining);
+    };
+    const events = ['pointerdown', 'keydown', 'touchstart', 'wheel', 'beforeinput', 'input', 'click', 'submit', 'copy', 'cut', 'paste'];
+    for (const name of events) window.addEventListener(name, guard, { capture: true, passive: false });
+    window.addEventListener('pagehide', handleLock);
+    window.addEventListener('pageshow', check);
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
+    document.addEventListener('resume', check);
+    check();
+    return () => {
+      for (const name of events) window.removeEventListener(name, guard, true);
+      window.removeEventListener('pagehide', handleLock);
+      window.removeEventListener('pageshow', check);
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', check);
+      document.removeEventListener('resume', check);
+      window.clearTimeout(timer);
+    };
+  }, [handleLock, hasAccess, idle]);
+
+  const trackWrite = async <T,>(operation: Promise<T>): Promise<T> => {
+    pendingWrites.current.add(operation);
+    try {
+      return await operation;
+    } finally {
+      pendingWrites.current.delete(operation);
+    }
+  };
 
   const clearItem = useCallback(() => {
     itemRequest.current += 1;
@@ -196,7 +250,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
   const reload = useCallback(async (): Promise<boolean> => {
     const request = ++listRequest.current;
-    const isCurrent = () => listRequest.current === request && !session.isLocked && !locking.current;
+    const isCurrent = () => listRequest.current === request && hasAccess();
     clearItem();
     historyRequest.current += 1;
     setHistorySelected(null);
@@ -222,7 +276,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [clearItem, session]);
+  }, [clearItem, hasAccess, session]);
 
   useEffect(() => {
     void reload();
@@ -234,50 +288,15 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     };
   }, [reload]);
 
-  useEffect(() => {
-    const touch = () => {
-      lastActivity.current = Date.now();
-    };
-    const lockOnPageExit = () => {
-      locking.current = true;
-      session.lock();
-      // The browser may cache this document with its current DOM and React state.
-      flushSync(onLock);
-    };
-    window.addEventListener('pointerdown', touch, { passive: true });
-    window.addEventListener('keydown', touch);
-    window.addEventListener('touchstart', touch, { passive: true });
-    window.addEventListener('pagehide', lockOnPageExit);
-    const timer = window.setInterval(() => {
-      if (busyRef.current !== null || articleSavePending.current) {
-        lastActivity.current = Date.now();
-        return;
-      }
-      if (!locking.current && Date.now() - lastActivity.current > 5 * 60 * 1000) {
-        locking.current = true;
-        notify('5 分钟无操作，保险箱已自动锁定', 'warn');
-        session.lock();
-        onLock();
-      }
-    }, 15_000);
-    return () => {
-      window.removeEventListener('pointerdown', touch);
-      window.removeEventListener('keydown', touch);
-      window.removeEventListener('touchstart', touch);
-      window.removeEventListener('pagehide', lockOnPageExit);
-      window.clearInterval(timer);
-    };
-  }, [notify, onLock, session]);
-
   const replaceSummary = useCallback((summary: ItemSummary) => {
     setSummaries((current) => current.map((item) => (item.id === summary.id ? summary : item)));
   }, []);
 
   // Only the latest item action may display or copy its result.
   const readItem = async <T,>(id: string, read: () => Promise<T>, accept: (value: T) => void) => {
-    if (session.isLocked || locking.current) return;
+    if (!hasAccess()) return;
     const request = ++itemRequest.current;
-    const isCurrent = () => itemRequest.current === request && !session.isLocked && !locking.current;
+    const isCurrent = () => itemRequest.current === request && hasAccess();
     setPendingRead(id);
     setDetailError(null);
     try {
@@ -300,19 +319,19 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
   const copy = useCallback(
     async (text: string, label: MessageKey = '内容') => {
-      if (session.isLocked || locking.current) return;
+      if (!hasAccess()) return;
       if (!text) {
         notify('没有可复制的内容', 'warn');
         return;
       }
       try {
         await writeClipboard(text);
-        notify(message('已复制{label}', { label: { text: label } }));
+        if (hasAccess()) notify(message('已复制{label}', { label: { text: label } }));
       } catch {
-        notify('复制失败', 'warn');
+        if (hasAccess()) notify('复制失败', 'warn');
       }
     },
-    [notify, session],
+    [hasAccess, notify],
   );
 
   const handleReveal = ({ id }: ItemSummary) => {
@@ -334,11 +353,12 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     if (modal.kind === 'none') clearItem();
     setBusy(`favorite:${summary.id}`);
     try {
-      const next = await session.toggleFavorite(summary.id);
+      const next = await trackWrite(session.toggleFavorite(summary.id));
+      if (!hasAccess()) return;
       replaceSummary(next);
       notify(next.favorite ? '已加入收藏' : '已取消收藏');
     } catch (error) {
-      notify(errorText(error), 'error');
+      if (hasAccess()) notify(errorText(error), 'error');
     } finally {
       setBusy(null);
     }
@@ -348,11 +368,12 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     clearItem();
     setBusy(`restore:${summary.id}`);
     try {
-      const next = await session.setDeleted(summary.id, false);
+      const next = await trackWrite(session.setDeleted(summary.id, false));
+      if (!hasAccess()) return;
       replaceSummary(next);
       notify('已从回收站恢复');
     } catch (error) {
-      notify(errorText(error), 'error');
+      if (hasAccess()) notify(errorText(error), 'error');
     } finally {
       setBusy(null);
     }
@@ -375,7 +396,8 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setTagError(null);
     setBusy('tag');
     try {
-      const next = await session.updateSummary(modal.id, { tag });
+      const next = await trackWrite(session.updateSummary(modal.id, { tag }));
+      if (!hasAccess()) return;
       replaceSummary(next);
       setArticleDrafts((current) => {
         const draft = current.get(next.id);
@@ -385,7 +407,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       setModal({ kind: 'none' });
       notify('标签已更新');
     } catch (error) {
-      setTagError(errorText(error));
+      if (hasAccess()) setTagError(errorText(error));
     } finally {
       setBusy(null);
     }
@@ -396,10 +418,11 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setBusy('cleanup');
     try {
       await session.retryCleanup(pendingCleanup);
+      if (!hasAccess()) return;
       setPendingCleanup(null);
       notify('旧代际已清理');
     } catch (error) {
-      notify(message('清理仍未完成：{error}', { error: { text: errorText(error) } }), 'warn');
+      if (hasAccess()) notify(message('清理仍未完成：{error}', { error: { text: errorText(error) } }), 'warn');
     } finally {
       setBusy(null);
     }
@@ -411,12 +434,14 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setBusy('delete');
     try {
       if (modal.permanent) {
-        const { cleanupPending } = await session.permanentDelete(modal.id);
+        const { cleanupPending } = await trackWrite(session.permanentDelete(modal.id));
+        if (!hasAccess()) return;
         setSummaries((current) => current.filter((item) => item.id !== modal.id));
         if (cleanupPending) notify('条目已移除，历史密文等待清理', 'warn');
         else notify('条目已永久删除');
       } else {
-        const next = await session.setDeleted(modal.id, true);
+        const next = await trackWrite(session.setDeleted(modal.id, true));
+        if (!hasAccess()) return;
         replaceSummary(next);
         notify('条目已移入回收站');
       }
@@ -429,6 +454,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       });
       setModal({ kind: 'none' });
     } catch (error) {
+      if (!hasAccess()) return;
       if (!modal.permanent && error instanceof VaultError && error.code === 'quota_exceeded') {
         setModal({ kind: 'confirm', id: modal.id, permanent: true, quota: true });
         return;
@@ -454,12 +480,14 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setBusy('save');
     try {
       if (modal.mode === 'create') {
-        const next = await session.createItem(input);
+        const next = await trackWrite(session.createItem(input));
+        if (!hasAccess()) return;
         setSummaries((current) => [next, ...current]);
         notify('已加密保存到保险箱');
       } else if (modal.id) {
         const id = modal.id;
-        const next = await session.updateItem(id, input);
+        const next = await trackWrite(session.updateItem(id, input));
+        if (!hasAccess()) return;
         replaceSummary(next);
         clearItem();
         notify('修改已保存并重新加密');
@@ -471,7 +499,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       }
       setModal({ kind: 'none' });
     } catch (error) {
-      setEditorError(errorText(error));
+      if (hasAccess()) setEditorError(errorText(error));
     } finally {
       setBusy(null);
     }
@@ -509,7 +537,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     if (articleView?.kind !== 'read' || articleView.secret || articleView.loading) return;
     const { id } = articleView;
     const request = ++articleRequest.current;
-    const isCurrent = () => articleRequest.current === request && !session.isLocked && !locking.current;
+    const isCurrent = () => articleRequest.current === request && hasAccess();
     setArticleView({ kind: 'read', id, secret: null, loading: true });
     try {
       const secret = await session.openSecret(id, { cache: false });
@@ -564,8 +592,8 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setArticleSaving(true);
     setArticleSaveError(null);
     try {
-      const next = id ? await session.updateItem(id, input) : await session.createItem(input);
-      if (session.isLocked || locking.current) return;
+      const next = await trackWrite(id ? session.updateItem(id, input) : session.createItem(input));
+      if (!hasAccess()) return;
       if (id) replaceSummary(next);
       else setSummaries((current) => [next, ...current]);
       setArticleDrafts((current) => {
@@ -581,7 +609,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       });
       notify(id ? '修改已保存并重新加密' : '已加密保存到保险箱');
     } catch (error) {
-      if (!session.isLocked && !locking.current) setArticleSaveError(errorText(error));
+      if (hasAccess()) setArticleSaveError(errorText(error));
     } finally {
       articleSavePending.current = false;
       setArticleSaving(false);
@@ -591,6 +619,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
   const handleHistory = async (summary: ItemSummary) => {
     hideContent();
     const request = ++historyRequest.current;
+    const isCurrent = () => historyRequest.current === request && hasAccess();
     setModal({ kind: 'history', id: summary.id });
     setHistoryEntries([]);
     setHistorySelected(null);
@@ -598,45 +627,46 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setHistoryLoading(true);
     try {
       const entries = await session.listHistory(summary.id);
-      if (historyRequest.current !== request) return;
+      if (!isCurrent()) return;
       setHistoryEntries(entries);
       if (entries.length > 0) {
         const view = await session.readHistoryVersion(summary.id, entries[0].version);
-        if (historyRequest.current === request) setHistorySelected(view);
+        if (isCurrent()) setHistorySelected(view);
       }
     } catch (error) {
-      if (historyRequest.current === request) setHistoryError(errorText(error));
+      if (isCurrent()) setHistoryError(errorText(error));
     } finally {
-      if (historyRequest.current === request) setHistoryLoading(false);
+      if (isCurrent()) setHistoryLoading(false);
     }
   };
 
   const handleHistorySelect = async (version: number) => {
     if (modal.kind !== 'history') return;
     const request = ++historyRequest.current;
+    const isCurrent = () => historyRequest.current === request && hasAccess();
     const historyId = modal.id;
     setHistorySelected(null);
     setHistoryLoading(true);
     setHistoryError(null);
     try {
       const view = await session.readHistoryVersion(historyId, version);
-      if (historyRequest.current === request) setHistorySelected(view);
+      if (isCurrent()) setHistorySelected(view);
     } catch (error) {
-      if (historyRequest.current !== request) return;
+      if (!isCurrent()) return;
       setHistoryError(errorText(error));
       if ((error as { code?: string }).code === 'not_found') {
         try {
           const entries = await session.listHistory(historyId);
-          if (historyRequest.current !== request) return;
+          if (!isCurrent()) return;
           setHistoryEntries(entries);
           setHistorySelected(null);
           notify('该历史版本已不存在，已刷新历史记录', 'warn');
         } catch (refreshError) {
-          if (historyRequest.current === request) setHistoryError(errorText(refreshError));
+          if (isCurrent()) setHistoryError(errorText(refreshError));
         }
       }
     } finally {
-      if (historyRequest.current === request) setHistoryLoading(false);
+      if (isCurrent()) setHistoryLoading(false);
     }
   };
 
@@ -653,16 +683,19 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
 
       // The native picker needs the click's user activation.
       const directory = await pickBackupDirectory();
-      if (!directory) return;
+      if (!directory || !hasAccess()) return;
 
       setProgress('正在读取全部版本…');
       const archive = await session.exportBackup((done, total) => {
-        setProgress(message('正在读取版本 {done}/{total}', { done, total }));
+        if (hasAccess()) setProgress(message('正在读取版本 {done}/{total}', { done, total }));
       });
+      if (!hasAccess()) return;
       setProgress('正在保存备份…');
       const savedFileName = await saveBackupArchive(directory, archive, fileName);
+      if (!hasAccess()) return;
       notify(message('已导出加密备份 {fileName}', { fileName: savedFileName }));
     } catch (error) {
+      if (!hasAccess()) return;
       const feedback = errorText(error);
       setExportError(feedback);
       notify(feedback, 'error');
@@ -678,9 +711,11 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setBusy('import');
     setProgress('正在校验备份并写入新代际…');
     try {
-      const result = await session.importBackup(archive, password, targetPassword, confirmed);
+      const result = await trackWrite(session.importBackup(archive, password, targetPassword, confirmed));
+      if (!hasAccess()) return;
       setProgress('正在重新加载保险箱…');
       const reloaded = await reload();
+      if (!hasAccess()) return;
       setModal({ kind: 'none' });
       if (reloaded) {
         notify('备份已导入，当前保险箱已被完全覆盖');
@@ -690,7 +725,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       if (result.cleanupWarning) notify('导入/改密已生效，但旧数据清理未完成；旧密文可能仍可用旧主密码解密。', 'warn');
       if (result.cleanupGeneration) setPendingCleanup(result.cleanupGeneration);
     } catch (error) {
-      setBackupError(errorText(error));
+      if (hasAccess()) setBackupError(errorText(error));
     } finally {
       setBusy(null);
       setProgress(null);
@@ -703,11 +738,13 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
     setBusy('password');
     setProgress('正在验证当前主密码…');
     try {
-      const result = await session.changePassword(current, next, acknowledged, (done, total) => {
-        setProgress(message('正在重新加密版本 {done}/{total}', { done, total }));
-      });
+      const result = await trackWrite(session.changePassword(current, next, acknowledged, (done, total) => {
+        if (hasAccess()) setProgress(message('正在重新加密版本 {done}/{total}', { done, total }));
+      }));
+      if (!hasAccess()) return;
       setProgress('正在重新加载保险箱…');
       const reloaded = await reload();
+      if (!hasAccess()) return;
       setModal({ kind: 'none' });
       if (reloaded) {
         notify('主密码已修改，旧主密码不再解锁当前数据；旧备份仍需旧密码，建议立即导出新备份');
@@ -717,21 +754,11 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       if (result.cleanupWarning) notify('导入/改密已生效，但旧数据清理未完成；旧密文可能仍可用旧主密码解密。', 'warn');
       if (result.cleanupGeneration) setPendingCleanup(result.cleanupGeneration);
     } catch (error) {
-      setPasswordError(errorText(error));
+      if (hasAccess()) setPasswordError(errorText(error));
     } finally {
       setBusy(null);
       setProgress(null);
     }
-  };
-
-  const handleLock = () => {
-    if (busy === 'import' || busy === 'password') {
-      notify('导入/改密进行中，完成或失败后才能锁定', 'warn');
-      return;
-    }
-    locking.current = true;
-    session.lock();
-    onLock();
   };
 
   const filtered = useMemo(() => {
@@ -867,7 +894,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
               <div className="row"><Icon name="shield" /> {t('保险箱已加密')}</div>
               <p>{t('AES-256-GCM · 数据仅保存在 BuckyOS')}</p>
             </div>
-            <button className="lock-btn" type="button" onClick={handleLock} disabled={busy === 'import' || busy === 'password'}>
+            <button className="lock-btn" type="button" onClick={handleLock}>
               <Icon name="logout" /> {t('立即锁定')}
             </button>
           </div>
@@ -1087,6 +1114,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
         </div>
       </div>
 
+      <ModalLock.Provider value={handleLock}>
       <ModalFeedback.Provider value={<ToastHost toasts={toasts} />}>
       {detailSummary ? (
         <ItemDetailDialog
@@ -1194,6 +1222,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
       ) : null}
 
       </ModalFeedback.Provider>
+      </ModalLock.Provider>
       {modal.kind === 'none' ? <ToastHost toasts={toasts} /> : null}
     </>
   );

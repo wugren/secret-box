@@ -294,7 +294,7 @@ const browserTest = test.extend({
   },
 });
 
-registerPopupCases(browserTest, { appOrigin, master, secretFixtures });
+registerPopupCases(browserTest, { appOrigin, master, secretFixtures, fixtureSnapshot });
 
 const saveTitle = '密匣保存提示';
 const accountsTitle = '密匣账号列表';
@@ -6664,4 +6664,401 @@ browserTest('LD04 prepared usernames follow the longest-match filter', async ({ 
   const save = await run.waitForHint(saveTitle, 'other-value');
   await expect(save.locator('main')).not.toContainText('related-user');
   await save.getByRole('button', { name: '忽略' }).click();
+});
+
+async function fixtureSnapshot(run, command) {
+  return await run.worker.evaluate(async (request) => {
+    const channel = new BroadcastChannel('fixture-snapshot');
+    const requestId = `${Date.now()}-${Math.random()}`;
+    try {
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('fixture snapshot request timed out')), 5000);
+        channel.onmessage = ({ data }) => {
+          if (data?.requestId !== requestId) return;
+          clearTimeout(timer);
+          if (data.ok) resolve(data.result);
+          else reject(new Error(data.error));
+        };
+        channel.postMessage({ ...request, requestId });
+      });
+    } finally {
+      channel.close();
+    }
+  }, command);
+}
+
+async function fixtureCounts(run) {
+  return await run.worker.evaluate(() => new Promise((resolve, reject) => {
+    const channel = new BroadcastChannel('dv-panel');
+    const timer = setTimeout(() => { channel.close(); reject(new Error('fixture probe timed out')); }, 3000);
+    channel.onmessage = ({ data }) => { clearTimeout(timer); channel.close(); resolve(data); };
+    channel.postMessage({ probe: true });
+  }));
+}
+
+async function fixtureSignal(run, message) {
+  await run.worker.evaluate((payload) => new Promise((resolve) => {
+    const channel = new BroadcastChannel('dv-panel');
+    channel.onmessage = () => { channel.close(); resolve(); };
+    channel.postMessage(payload);
+  }), message);
+}
+
+async function storedSnapshots(run) {
+  return await run.control.evaluate(async () => {
+    if (!(await indexedDB.databases()).some(({ name }) => name === 'secret-box-metadata')) return [];
+    const opening = indexedDB.open('secret-box-metadata');
+    const database = await new Promise((resolve, reject) => {
+      opening.onsuccess = () => resolve(opening.result);
+      opening.onerror = () => reject(opening.error);
+    });
+    try {
+      if (!database.objectStoreNames.contains('snapshots')) return [];
+      const transaction = database.transaction('snapshots', 'readonly');
+      const request = transaction.objectStore('snapshots').getAll();
+      const values = await new Promise((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      return values.map((snapshot) => ({
+        bindingId: snapshot.bindingId, version: snapshot.version, savedAt: snapshot.savedAt,
+        accounts: snapshot.entries.map(({ metadata }) => metadata.account),
+        entries: snapshot.entries.map(({ metadata, recordVersion }) => ({ id: metadata.id, account: metadata.account, recordVersion })),
+      }));
+    } finally {
+      database.close();
+    }
+  });
+}
+
+async function stopPopupPolling(run) {
+  await run.control.evaluate(() => {
+    for (let id = 1; id < 1000; id += 1) window.clearInterval(id);
+  });
+}
+
+async function clickUntil(click, check) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (await check().catch(() => false)) return;
+    await click().catch(() => undefined);
+    try {
+      await expect.poll(check, { timeout: 2000 }).toBe(true);
+      return;
+    } catch {
+      // A click inside the extension iframe can occasionally be dropped; retry the action.
+    }
+  }
+  await expect.poll(check, { timeout: 5000 }).toBe(true);
+}
+
+async function clickSavePrompt(save, name, expected) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const text = await save.locator('main').innerText().catch(() => '');
+    if (text.includes(expected)) return;
+    const button = save.getByRole('button', { name, exact: true });
+    if (await button.isEnabled().catch(() => false)) await button.click().catch(() => undefined);
+    try {
+      await expect(save.locator('main')).toContainText(expected, { timeout: 2000 });
+      return;
+    } catch {
+      // A click inside the extension iframe can occasionally be dropped; retry while the button is enabled.
+    }
+  }
+  await expect(save.locator('main')).toContainText(expected, { timeout: 5000 });
+}
+
+browserTest('SN01 suggestions and save prompts render from the snapshot while server metadata is held', async ({ run }) => {
+  test.setTimeout(75_000);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const before = await fixtureCounts(run);
+  await fixtureSnapshot(run, { action: 'hold' });
+  try {
+    const state = await run.ask({ type: 'state', captureTarget: true });
+    expect(state.toolbarAccounts?.length).toBeGreaterThan(0);
+    await run.page.locator('#password').press('ArrowDown');
+    const hint = await run.waitForHint(accountsTitle, 'alice');
+    await expect(hint.locator('main')).toContainText('bob');
+
+    await run.load({ style: 'native' });
+    await run.fill('local-new-account', 'local-new-password');
+    await run.page.locator('#login').click();
+    const save = await run.waitForHint(saveTitle, 'local-new-account');
+    await expect(save.getByRole('button', { name: '保存登录信息' })).toBeVisible();
+    const after = await fixtureCounts(run);
+    expect(after.storage.listPasswordMetadata).toBe(before.storage.listPasswordMetadata);
+
+    await run.ask({ type: 'lock' });
+    await run.load({ style: 'native' });
+    await run.page.locator('#password').press('ArrowDown');
+    const locked = await run.waitForHint(accountsTitle, 'alice');
+    await expect(locked.locator('main')).toContainText('bob');
+    expect((await fixtureCounts(run)).storage.listPasswordMetadata).toBe(before.storage.listPasswordMetadata);
+  } finally {
+    await fixtureSnapshot(run, { action: 'release' });
+  }
+});
+
+browserTest('SN02 first match persists the snapshot, a restarted worker matches locally and rebinding drops old data or a new generation drops old data', async ({ run }) => {
+  test.setTimeout(120_000);
+  expect(await storedSnapshots(run)).toEqual([]);
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const info = await fixtureSnapshot(run, { action: 'info' });
+  await run.page.locator('#password').press('ArrowDown');
+  await run.waitForHint(accountsTitle, 'alice');
+  const [initial] = await storedSnapshots(run);
+  expect(initial.version).toEqual({ generation: info.generation, ...info.pointer });
+  expect(initial.accounts).toContain('alice');
+  expect((await fixtureCounts(run)).storage.listPasswordMetadata).toBeGreaterThan(0);
+
+  await run.worker.evaluate(() => chrome.offscreen.closeDocument());
+  await run.load({ style: 'native' });
+  await fixtureSnapshot(run, { action: 'hold' });
+  try {
+    await run.page.locator('#password').press('ArrowDown');
+    await run.waitForHint(accountsTitle, 'alice');
+    expect((await fixtureCounts(run)).storage.listPasswordMetadata).toBe(0);
+  } finally {
+    await fixtureSnapshot(run, { action: 'release' });
+  }
+
+  const binding = (await run.ask({ type: 'state' })).binding;
+  await run.ask({ type: 'unbind' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+  await run.ask({ type: 'bind', appOrigin });
+  const rebound = (await run.ask({ type: 'state' })).binding;
+  expect(rebound.bindingId).not.toBe(binding.bindingId);
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  await run.waitForHint(accountsTitle, 'alice');
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  expect((await storedSnapshots(run))[0].bindingId).toBe(rebound.bindingId);
+
+  await run.ask({ type: 'unlock', password: master, duration: 5 });
+  const switched = await fixtureSnapshot(run, { action: 'newGeneration' });
+  expect(switched.generation).not.toBe(info.generation);
+  await run.ask({ type: 'unlock', password: master, duration: 5 });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+  await run.load({ style: 'native' });
+  await expect.poll(async () => {
+    const [snapshot] = await storedSnapshots(run);
+    return snapshot?.version.generation === switched.generation;
+  }).toBe(true);
+  expect((await storedSnapshots(run))[0].accounts).toEqual([]);
+});
+
+browserTest('SN03 version checks stay cheap until the server pointer advances, then refresh the snapshot', async ({ run }) => {
+  test.setTimeout(120_000);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const baseline = await fixtureCounts(run);
+  await fixtureSignal(run, { offset: 6_000 });
+  await run.ask({ type: 'state', captureTarget: true });
+  await expect.poll(async () => (await fixtureCounts(run)).storage.readPointerHead).toBeGreaterThan(baseline.storage.readPointerHead);
+  let counts = await fixtureCounts(run);
+  expect(counts.storage.listPasswordMetadata).toBe(baseline.storage.listPasswordMetadata);
+  await run.ask({ type: 'state', captureTarget: true });
+  expect((await fixtureCounts(run)).storage.readPointerHead).toBe(counts.storage.readPointerHead);
+
+  const items = (await run.ask({ type: 'items' })).items;
+  const bobId = items.find(({ account }) => account === 'bob').id;
+  const conflictId = items.find(({ account }) => account === 'conflict').id;
+  const added = await fixtureSnapshot(run, { action: 'add', input: {
+    type: 'password', name: 'Late record', account: 'newcomer', password: 'fixture-N1!', url: loginOrigin, tag: 'fixture', note: '',
+  } });
+  await fixtureSnapshot(run, { action: 'update', id: bobId, input: {
+    type: 'password', name: 'Bob work', account: 'bob-renamed', password: 'fixture-B9!', url: loginOrigin, tag: 'fixture', note: '',
+  } });
+  await fixtureSnapshot(run, { action: 'delete', id: conflictId });
+  await fixtureSnapshot(run, { action: 'fail', head: true });
+  await fixtureSignal(run, { offset: 12_000 });
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const staleHint = await run.waitForHint(accountsTitle, 'alice');
+  await expect(staleHint.locator('main')).not.toContainText('newcomer');
+  await fixtureSnapshot(run, { action: 'fail', head: false });
+  await run.ask({ type: 'check-connection' });
+  await expect.poll(async () => {
+    const [snapshot] = await storedSnapshots(run);
+    return snapshot?.accounts.includes('newcomer') && snapshot.accounts.includes('bob-renamed') &&
+      !snapshot.accounts.includes('conflict') && snapshot.entries.some(({ id }) => id === added.id);
+  }).toBe(true);
+  const refreshedInfo = await fixtureSnapshot(run, { action: 'info' });
+  const [refreshed] = await storedSnapshots(run);
+  expect(refreshed.version).toEqual({ generation: refreshedInfo.generation, ...refreshedInfo.pointer });
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const hint = await run.waitForHint(accountsTitle, 'newcomer');
+  await expect(hint.locator('main')).toContainText('bob-renamed');
+  await expect(hint.locator('main')).not.toContainText('conflict');
+
+  await run.load({ style: 'native' });
+  await fixtureSnapshot(run, { action: 'fail', listing: true, head: true });
+  try {
+    await fixtureSignal(run, { offset: 24_000 });
+    const stable = await storedSnapshots(run);
+    const beforeFailure = await fixtureCounts(run);
+    await run.ask({ type: 'state', captureTarget: true });
+    await expect.poll(async () => (await fixtureCounts(run)).storage.readPointerHead).toBeGreaterThan(beforeFailure.storage.readPointerHead);
+    expect(await storedSnapshots(run)).toEqual(stable);
+    await run.load({ style: 'native' });
+    await run.page.locator('#password').press('ArrowDown');
+    const stillLocal = await run.waitForHint(accountsTitle, 'newcomer');
+    await expect(stillLocal.locator('main')).toContainText('bob-renamed');
+  } finally {
+    await fixtureSnapshot(run, { action: 'fail', listing: false, head: false });
+  }
+});
+
+browserTest('SN04 filling a stale snapshot record is rejected by the server and then uses the refreshed password', async ({ run }) => {
+  test.setTimeout(120_000);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const alice = (await run.ask({ type: 'items' })).items.find(({ account }) => account === 'alice');
+  await fixtureSnapshot(run, { action: 'fail', head: true });
+  try {
+    const updated = await fixtureSnapshot(run, { action: 'update', id: alice.id, input: {
+      type: 'password', name: 'Alice personal', account: 'alice', password: 'fixture-A9!', url: loginOrigin, tag: 'fixture', note: 'fixture note',
+    } });
+    const stale = (await storedSnapshots(run))[0].entries.find(({ id }) => id === alice.id);
+    expect(stale.recordVersion).not.toBe(updated.recordVersion);
+    await run.load({ style: 'native' });
+    await run.page.locator('#password').press('ArrowDown');
+    const hint = await run.waitForHint(accountsTitle, 'alice');
+    await clickUntil(() => hint.getByRole('button', { name: /alice/u }).click(),
+      async () => (await hint.locator('main').innerText().catch(() => '')).includes('条目已变化'));
+    await expect(run.page.locator('#password')).toHaveValue('');
+
+    await fixtureSnapshot(run, { action: 'fail', head: false });
+    await run.ask({ type: 'check-connection' });
+    await expect.poll(async () => (await storedSnapshots(run))[0].entries.find(({ id }) => id === alice.id)?.recordVersion)
+      .toBe(updated.recordVersion);
+    await run.load({ style: 'native' });
+    await run.page.locator('#password').press('ArrowDown');
+    const refreshed = await run.waitForHint(accountsTitle, 'alice');
+    await clickUntil(() => refreshed.getByRole('button', { name: /alice/u }).click(),
+      async () => (await run.page.locator('#password').inputValue()) === 'fixture-A9!');
+    await expect(run.page.locator('#password')).toHaveValue('fixture-A9!');
+  } finally {
+    await fixtureSnapshot(run, { action: 'fail', head: false });
+  }
+});
+
+browserTest('SN05 a stale snapshot save is rejected as a duplicate, corrected to an update and refreshes immediately', async ({ run }) => {
+  test.setTimeout(150_000);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await fixtureSnapshot(run, { action: 'fail', head: true });
+  try {
+    const added = await fixtureSnapshot(run, { action: 'add', input: {
+      type: 'password', name: 'Late server account', account: 'late-account', password: 'server-pw', url: loginOrigin, tag: 'fixture', note: '',
+    } });
+    await run.fill('late-account', 'typed-pw');
+    await run.page.locator('#login').click();
+    const save = await run.waitForHint(saveTitle, 'late-account');
+    await expect(save.getByRole('button', { name: '保存登录信息' })).toBeVisible();
+    await clickSavePrompt(save, '保存登录信息', '尚未保存');
+    expect(await fixtureSnapshot(run, { action: 'account', account: 'late-account' })).toHaveLength(1);
+
+    await fixtureSnapshot(run, { action: 'fail', head: false });
+    await clickSavePrompt(save, '保存登录信息', '更新密码');
+    await clickSavePrompt(save, '更新密码', '密码已更新');
+    const stored = await fixtureSnapshot(run, { action: 'account', account: 'late-account' });
+    expect(stored).toHaveLength(1);
+    expect(stored[0].id).toBe(added.id);
+    expect(stored[0].recordVersion).not.toBe(added.recordVersion);
+    expect((await run.ask({ type: 'detail', itemId: added.id })).secret.password).toBe('typed-pw');
+    const info = await fixtureSnapshot(run, { action: 'info' });
+    await expect.poll(async () => {
+      const [snapshot] = await storedSnapshots(run);
+      return snapshot?.version.version === info.pointer.version &&
+        snapshot.accounts.filter((account) => account === 'late-account').length === 1;
+    }).toBe(true);
+  } finally {
+    await fixtureSnapshot(run, { action: 'fail', head: false });
+  }
+});
+
+browserTest('SN06 connection checks force a fresh identity while local panels reuse the session; logout revokes access', async ({ run }) => {
+  test.setTimeout(75_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const before = await fixtureCounts(run);
+  await run.ask({ type: 'state', captureTarget: true });
+  await run.page.locator('#password').press('ArrowDown');
+  await run.waitForHint(accountsTitle, 'alice');
+  await run.ask({ type: 'items' });
+  const local = await fixtureCounts(run);
+  expect(local.account.refresh).toBe(before.account.refresh);
+  expect(local.account.total).toBeGreaterThan(before.account.total);
+
+  await run.ask({ type: 'check-connection' });
+  const checked = await fixtureCounts(run);
+  expect(checked.account.refresh).toBe(before.account.refresh + 1);
+
+  await fixtureSignal(run, { logout: true });
+  await expect(run.ask({ type: 'check-connection' })).rejects.toThrow(/BuckyOS 会话已失效/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+});
+
+browserTest('SN07 an account switch is detected on the next connection check and revokes access', async ({ run }) => {
+  test.setTimeout(75_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await fixtureSignal(run, { switchAccount: true });
+  await expect(run.ask({ type: 'check-connection' })).rejects.toThrow(/BuckyOS 账号已切换/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+});
+
+browserTest('SN08 writes update the snapshot immediately and version checks stay throttled without new polling', async ({ run }) => {
+  test.setTimeout(120_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const baseline = await fixtureCounts(run);
+  await run.ask({ type: 'unlock', password: master, duration: 5 });
+  await run.ask({ type: 'items' });
+  let counts = await fixtureCounts(run);
+  expect(counts.storage.listPasswordMetadata).toBe(baseline.storage.listPasswordMetadata);
+
+  await fixtureSignal(run, { offset: 6_000 });
+  await run.ask({ type: 'state', captureTarget: true });
+  await expect.poll(async () => (await fixtureCounts(run)).storage.readPointerHead).toBeGreaterThan(baseline.storage.readPointerHead);
+  counts = await fixtureCounts(run);
+  expect(counts.storage.listPasswordMetadata).toBe(baseline.storage.listPasswordMetadata);
+  await run.ask({ type: 'state', captureTarget: true });
+  expect((await fixtureCounts(run)).storage.readPointerHead).toBe(counts.storage.readPointerHead);
+  await run.page.waitForTimeout(1_200);
+  expect((await fixtureCounts(run)).storage.readPointerHead).toBe(counts.storage.readPointerHead);
+
+  await run.fill('fresh-account', 'fresh-password');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'fresh-account');
+  await clickSavePrompt(save, '保存登录信息', '已加密保存');
+  const info = await fixtureSnapshot(run, { action: 'info' });
+  await expect.poll(async () => {
+    const [snapshot] = await storedSnapshots(run);
+    return snapshot?.version.version === info.pointer.version &&
+      snapshot.accounts.filter((account) => account === 'fresh-account').length === 1;
+  }).toBe(true);
+  const saved = await fixtureCounts(run);
+  await fixtureSignal(run, { offset: 24_000 });
+  await run.load({ style: 'native' });
+  await run.ask({ type: 'state', captureTarget: true });
+  await expect.poll(async () => (await fixtureCounts(run)).storage.readPointerHead).toBeGreaterThan(saved.storage.readPointerHead);
+  expect((await fixtureCounts(run)).storage.listPasswordMetadata).toBe(saved.storage.listPasswordMetadata);
 });

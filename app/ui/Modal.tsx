@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import { Icon } from './Icons';
 
 export const ModalFeedback = createContext<ReactNode>(null);
+export const ModalLock = createContext<(() => void) | null>(null);
 
 interface ModalProps {
   title: string;
@@ -34,6 +35,7 @@ export function Modal({
 }: ModalProps) {
   const { t } = useLocale();
   const feedback = useContext(ModalFeedback);
+  const onLock = useContext(ModalLock);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const presentation = drawer ? ' drawer-overlay' : centered ? ' dialog-overlay' : '';
 
@@ -69,6 +71,11 @@ export function Modal({
             </h2>
             {subtitle ? <p><bdi>{subtitle}</bdi></p> : null}
           </div>
+          {onLock && (
+            <button className="icon-btn" type="button" onClick={onLock} title={t('立即锁定')} aria-label={t('立即锁定')}>
+              <Icon name="lock" />
+            </button>
+          )}
           <button className="icon-btn" type="button" onClick={onClose} aria-label={t('关闭')} disabled={!dismissible}>
             <Icon name="x" />
           </button>

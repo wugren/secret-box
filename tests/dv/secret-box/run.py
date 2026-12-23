@@ -79,7 +79,7 @@ elif len(sys.argv) == 3 and sys.argv[1] == "package":
 elif sys.argv[1:] == ["browser"]:
     run_npm("ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=test_dir)
     run_npm("test", "--", "launch.spec.mjs", cwd=test_dir)
-elif sys.argv[1:2] in (["extension"], ["extension-navigation"], ["extension-all"]):
+elif sys.argv[1:2] in (["extension"], ["extension-navigation"], ["extension-all"], ["vault-policy"]):
     if sys.argv[1] != "extension-navigation":
         # The extension's management links are checked against the actual web app.
         run_npm("run", "build")
@@ -89,6 +89,7 @@ elif sys.argv[1:2] in (["extension"], ["extension-navigation"], ["extension-all"
         "extension": ["extension.spec.mjs"],
         "extension-navigation": ["extension-navigation.spec.mjs"],
         "extension-all": ["extension.spec.mjs", "extension-navigation.spec.mjs"],
+        "vault-policy": ["master-password.spec.mjs", "idle-lock.spec.mjs", "extension.spec.mjs"],
     }[sys.argv[1]]
     node = shutil.which("node")
     if not node:
@@ -96,4 +97,4 @@ elif sys.argv[1:2] in (["extension"], ["extension-navigation"], ["extension-all"
     cli = test_dir / "node_modules" / "playwright" / "cli.js"
     subprocess.run([node, str(cli), "test", *specs, "--workers", "3", *sys.argv[2:]], cwd=test_dir, check=True)
 else:
-    raise SystemExit("Usage: run.py build | web | package [--built | PIKG] | browser | (extension | extension-navigation | extension-all) [Playwright options]")
+    raise SystemExit("Usage: run.py build | web | package [--built | PIKG] | browser | (extension | extension-navigation | extension-all | vault-policy) [Playwright options]")

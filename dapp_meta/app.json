@@ -2,7 +2,7 @@
   "schema_version": 1,
   "did": "did:bns:secret-box.wugren100",
   "name": "secret-box",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "owner": "did:bns:wugren100",
   "author": "did:bns:wugren100",
   "show_name": "Secret Box",
@@ -13,10 +13,34 @@
       "zh-CN": "密匣",
       "zh-TW": "密匣"
     },
-    "summary": {},
-    "description": {},
+    "summary": {
+      "en": "An app that encrypts and stores user information.",
+      "zh-CN": "一个加密保存用户信息的app",
+      "zh-TW": "一個加密儲存使用者資訊的app",
+      "ja": "ユーザー情報を暗号化して保存するアプリ",
+      "ko": "사용자 정보를 암호화하여 저장하는 앱",
+      "fr": "Une application qui chiffre et stocke les informations de l'utilisateur.",
+      "de": "Eine App, die Benutzerinformationen verschlüsselt speichert.",
+      "es": "Una aplicación que cifra y almacena la información del usuario.",
+      "ru": "Приложение, которое шифрует и хранит информацию пользователя.",
+      "ar": "تطبيق لتشفير معلومات المستخدم وتخزينها"
+    },
+    "description": {
+      "en": "An app that encrypts and stores user information.",
+      "zh-CN": "一个加密保存用户信息的app",
+      "zh-TW": "一個加密儲存使用者資訊的app",
+      "ja": "ユーザー情報を暗号化して保存するアプリ",
+      "ko": "사용자 정보를 암호화하여 저장하는 앱",
+      "fr": "Une application qui chiffre et stocke les informations de l'utilisateur.",
+      "de": "Eine App, die Benutzerinformationen verschlüsselt speichert.",
+      "es": "Una aplicación que cifra y almacena la información del usuario.",
+      "ru": "Приложение, которое шифрует и хранит информацию пользователя.",
+      "ar": "تطبيق لتشفير معلومات المستخدم وتخزينها"
+    },
     "icons": {},
-    "links": {},
+    "links": {
+      "app_icon_url": "secret-box.svg"
+    },
     "license": ""
   },
   "categories": [

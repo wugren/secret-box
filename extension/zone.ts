@@ -7,6 +7,7 @@ import { checkedAppCallback, selectAppInstance } from './app-launch';
 
 type AccountSession = { binding: Binding; token: string; expiresAt: number };
 const FETCH_TIMEOUT = 10_000;
+const SESSION_REFRESH_MARGIN = 30_000;
 
 export class ZoneAuthorizationError extends Error {}
 
@@ -19,7 +20,10 @@ export class ZoneAccess {
     this.appOrigin = appOriginOf(appOrigin);
   }
 
-  private currentSession(): Promise<AccountSession> {
+  private currentSession(force = false): Promise<AccountSession> {
+    if (!force && this.session && this.session.expiresAt > Date.now() + SESSION_REFRESH_MARGIN) {
+      return Promise.resolve(this.session);
+    }
     if (!this.refresh) {
       this.session = undefined;
       this.refresh = this.refreshSession().finally(() => { this.refresh = undefined; });
@@ -27,15 +31,15 @@ export class ZoneAccess {
     return this.refresh;
   }
 
-  async account(): Promise<Binding> {
-    return (await this.currentSession()).binding;
+  async account(options: { refresh?: boolean } = {}): Promise<Binding> {
+    return (await this.currentSession(options.refresh === true)).binding;
   }
 
   async prepareAppLaunch(binding: Binding): Promise<string> {
     const loginRequired = new ZoneAuthorizationError('BuckyOS 会话已失效，请重新登录后再打开密匣');
     const unavailable = new Error('无法连接 BuckyOS 获取密匣授权，请重试');
     const boundSession = async () => {
-      const session = await this.currentSession().catch(error => {
+      const session = await this.currentSession(true).catch(error => {
         throw error instanceof ZoneAuthorizationError ? loginRequired : unavailable;
       });
       if (session.binding.userId !== binding.userId || session.binding.appOrigin !== binding.appOrigin ||

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "output_dir": "../dapp_dist",
-  "pikg_file": "secret-box-0.1.6.pikg",
+  "pikg_file": "secret-box-0.1.7.pikg",
   "sub_pkgs": {
     "web": {
       "required": true,

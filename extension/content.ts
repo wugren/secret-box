@@ -3240,6 +3240,18 @@ function attach() {
     return target.input;
   }
 
+  async function deliverFill(message: Extract<PageCommand, { type: 'form-fill' }>) {
+    if (message.automatic) return fillAutomatically(message);
+    if (!message.hintId) {
+      // A toolbar message can wait in a suspended tab while the vault is locked.
+      if (!message.grantId || Date.now() >= message.expiresAt) return false;
+      const epoch = monitoring ?? (await ask<{ epoch: SiteEpoch | null }>({ type: 'site-status' }))?.epoch;
+      if (!epoch || !await ask<boolean>({ type: 'site-fill-check', grantId: message.grantId, epoch })) return false;
+    }
+    if (message.field) return fillManualField(message);
+    return fill(message.formId, message.credentials, message.expiresAt, message.hintId, message.grantId, message.itemId);
+  }
+
   function fillManualField(message: Extract<PageCommand, { type: 'form-fill' }>) {
     const { field } = message;
     if (!field || Date.now() >= message.expiresAt) return false;
@@ -3342,13 +3354,7 @@ function attach() {
         }
         break;
       case 'form-fill':
-        if (message.field) {
-          respond(fillManualField(message));
-          break;
-        }
-        void (message.automatic ? fillAutomatically(message)
-          : fill(message.formId, message.credentials, message.expiresAt, message.hintId, message.grantId, message.itemId))
-          .then(respond, () => respond(false));
+        void deliverFill(message).then(respond, () => respond(false));
         return true;
       case 'generation-target': {
         const generation = generateTarget(message.formId, message.hintId);

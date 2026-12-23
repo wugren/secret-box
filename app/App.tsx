@@ -87,6 +87,7 @@ export default function App() {
   };
 
   const handleUnlock = async (password: string) => {
+    if (busy) return;
     setError(null);
     if (!vault) {
       throw new LocalizedError('保险箱尚未初始化，请刷新页面重试');
@@ -121,19 +122,17 @@ export default function App() {
     }
   };
 
-  const handleLock = useCallback(async () => {
-    session?.lock();
+  const handleLock = useCallback(async (writes: ReadonlySet<Promise<unknown>>, expired: boolean) => {
     setSession(null);
-    if (vault) {
-      try {
-        const pointer = await vault.storage.readPointer();
-        setVault({ storage: vault.storage, pointer });
-      } catch {
-        // Keep the previous pointer; unlock will surface the storage error.
-      }
-    }
     setMode('unlock');
-  }, [session, vault]);
+    setError(expired ? '5 分钟无操作，保险箱已自动锁定' : null);
+    // A commit may already be in flight. Unlock reads the current pointer after it settles.
+    if (writes.size) {
+      setBusy(true);
+      await Promise.allSettled(writes);
+      setBusy(false);
+    }
+  }, []);
 
   return (
     <LocaleProvider accountId={identity?.kind === 'account' ? identity.user_id : undefined}>

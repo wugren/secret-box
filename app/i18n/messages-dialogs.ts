@@ -1,5 +1,36 @@
 // Translation order: zh-TW, en, ja, ko, fr, de, es, ru, ar.
 export const dialogMessages = {
+  '至少 10 个字符': [
+    '至少 10 個字元', 'At least 10 characters', '10 文字以上', '10자 이상', 'Au moins 10 caractères',
+    'Mindestens 10 Zeichen', 'Al menos 10 caracteres', 'Не менее 10 символов', '10 أحرف على الأقل',
+  ],
+  '大写字母 (A–Z)': [
+    '大寫字母 (A–Z)', 'Uppercase letter (A–Z)', '英大文字 (A–Z)', '영문 대문자 (A–Z)', 'Majuscule (A–Z)',
+    'Großbuchstabe (A–Z)', 'Mayúscula (A–Z)', 'Заглавная буква (A–Z)', 'حرف كبير (A–Z)',
+  ],
+  '小写字母 (a–z)': [
+    '小寫字母 (a–z)', 'Lowercase letter (a–z)', '英小文字 (a–z)', '영문 소문자 (a–z)', 'Minuscule (a–z)',
+    'Kleinbuchstabe (a–z)', 'Minúscula (a–z)', 'Строчная буква (a–z)', 'حرف صغير (a–z)',
+  ],
+  '数字 (0–9)': [
+    '數字 (0–9)', 'Digit (0–9)', '数字 (0–9)', '숫자 (0–9)', 'Chiffre (0–9)',
+    'Ziffer (0–9)', 'Dígito (0–9)', 'Цифра (0–9)', 'رقم (0–9)',
+  ],
+  '特殊字符（标点或符号）': [
+    '特殊字元（標點或符號）', 'Special character (punctuation or symbol)', '特殊文字（句読点または記号）',
+    '특수 문자(문장 부호 또는 기호)', 'Caractère spécial (ponctuation ou symbole)', 'Sonderzeichen (Satzzeichen oder Symbol)',
+    'Carácter especial (puntuación o símbolo)', 'Спецсимвол (знак препинания или символ)', 'حرف خاص (علامة ترقيم أو رمز)',
+  ],
+  '主密码未满足全部要求': [
+    '主密碼未滿足全部要求', 'The master password does not meet all requirements', 'マスターパスワードがすべての要件を満たしていません',
+    '마스터 비밀번호가 모든 조건을 충족하지 않습니다', 'Le mot de passe principal ne remplit pas toutes les conditions',
+    'Das Master-Passwort erfüllt nicht alle Anforderungen', 'La contraseña maestra no cumple todos los requisitos',
+    'Мастер-пароль не соответствует всем требованиям', 'كلمة المرور الرئيسية لا تستوفي جميع المتطلبات',
+  ],
+  '还需满足': [
+    '還需滿足', 'Still required', '未達成の要件', '추가로 필요한 조건', 'Conditions restantes',
+    'Noch erforderlich', 'Requisitos pendientes', 'Осталось выполнить', 'المتطلبات المتبقية',
+  ],
   '恢复单条记录': [
     '復原單筆記錄', 'Recover an item', 'レコードを復元', '항목 복원', 'Récupérer un élément',
     'Eintrag wiederherstellen', 'Recuperar un elemento', 'Восстановить запись', 'استعادة عنصر',

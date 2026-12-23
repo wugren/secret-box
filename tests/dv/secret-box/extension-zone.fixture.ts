@@ -11,8 +11,17 @@ const generation = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 // The DV worker runs in an isolated extension profile. Observe command names only.
 const panelClock = new BroadcastChannel('dv-panel');
 const realNow = Date.now;
+let clockOffset = 0;
+Date.now = () => realNow() + clockOffset;
 let loginExpired = false;
+let accountSwitched = false;
 const panelReads = { items: 0, 'toolbar-accounts': 0, 'check-connection': 0 };
+const storageReads = { readPointerHead: 0, listPasswordMetadata: 0, readPointer: 0, readContainer: 0, listItemBindings: 0 };
+const accountReads = { total: 0, refresh: 0 };
+let listingFailure = false;
+let headFailure = false;
+let snapshotHold: Promise<void> | undefined;
+let releaseSnapshotHold: (() => void) | undefined;
 self.addEventListener('message', ({ data }) => {
   const command = data?.request?.command?.type;
   if (command === 'items' || command === 'toolbar-accounts' || command === 'check-connection') {
@@ -20,9 +29,10 @@ self.addEventListener('message', ({ data }) => {
   }
 });
 panelClock.onmessage = ({ data }) => {
-  if (data.offset !== undefined) Date.now = () => realNow() + data.offset;
+  if (data.offset !== undefined) clockOffset = data.offset;
   if (data.logout) loginExpired = true;
-  panelClock.postMessage(panelReads);
+  if (data.switchAccount) accountSwitched = true;
+  panelClock.postMessage({ ...panelReads, storage: { ...storageReads }, account: { ...accountReads } });
 };
 const master = 'fixture-master-password';
 const origin = 'https://id1.cloud.huawei.com';
@@ -61,8 +71,22 @@ metadataControl.onmessage = ({ data: command }) => {
   }
 };
 
+const snapshotControl = new BroadcastChannel('fixture-snapshot');
+snapshotControl.onmessage = ({ data: command }) => {
+  void (async () => {
+    try {
+      const fixture = await data;
+      const result = await fixture.control(command);
+      snapshotControl.postMessage({ requestId: command.requestId, ok: true, result });
+    } catch (error) {
+      snapshotControl.postMessage({ requestId: command.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  })();
+};
+
 async function setup() {
-  const { keyring } = await createKeyring(master, newUuid(), generation);
+  let { keyring } = await createKeyring(master, newUuid(), generation);
+  let activeGeneration = generation;
   let pointer: StoredPointer = {
     value: { format: 'secret-vault-pointer', pointer_version: 1, generation, updated_at: keyring.created_at },
     version: 1, etag: 'pointer', objId: 'fixture-pointer',
@@ -116,17 +140,111 @@ async function setup() {
   }
   let conflictExercised = false;
   let toolbarReads = 0;
+  async function waitSnapshotGate() {
+    if (snapshotHold) await snapshotHold;
+  }
+  function pointerHead() {
+    return { version: pointer.version, etag: pointer.etag, objId: pointer.objId };
+  }
+  function recordsForAccount(account: string) {
+    return [...records.keys()].flatMap((id) => {
+      const { value } = latest(id);
+      return value.container_version === 2 && value.metadata.account === account
+        ? [{ id, name: value.metadata.name, deleted: value.metadata.deleted, recordVersion: value.record_version_id }] : [];
+    });
+  }
+  async function control(command: Record<string, unknown>) {
+    switch (command.action) {
+      case 'info':
+        return { pointer: pointerHead(), generation: activeGeneration, records: records.size };
+      case 'fail':
+        listingFailure = command.listing === true;
+        headFailure = command.head === true;
+        return true;
+      case 'hold':
+        snapshotHold = new Promise<void>((resolve) => { releaseSnapshotHold = resolve; });
+        return true;
+      case 'release':
+        releaseSnapshotHold?.();
+        releaseSnapshotHold = undefined;
+        snapshotHold = undefined;
+        return true;
+      case 'add': {
+        const input = command.input as PasswordInput;
+        const id = typeof command.id === 'string' ? command.id : newUuid();
+        const record = await sealRecord(keyring, buildSummary(id, input), buildSecret(input));
+        append(record);
+        return { id, recordVersion: record.record_version_id, pointer: pointerHead() };
+      }
+      case 'update': {
+        const id = String(command.id);
+        const stored = latest(id).value;
+        if (stored.container_version !== 2) throw new Error('expected password record');
+        const input = command.input as PasswordInput;
+        const record = await sealRecord(keyring, buildSummary(id, input, stored.metadata), buildSecret(input));
+        append(record);
+        return { id, recordVersion: record.record_version_id, pointer: pointerHead() };
+      }
+      case 'delete': {
+        const id = String(command.id);
+        const stored = latest(id).value;
+        if (stored.container_version !== 2) throw new Error('expected password record');
+        const { name, account, tag, url } = stored.metadata;
+        const input: PasswordInput = { type: 'password', name, account, password: 'fixture-deleted', url, tag, note: '' };
+        const summary = buildSummary(id, input, stored.metadata);
+        summary.deleted = true;
+        const record = await sealRecord(keyring, summary, buildSecret(input));
+        append(record);
+        return { id, recordVersion: record.record_version_id, pointer: pointerHead() };
+      }
+      case 'account': {
+        const account = String(command.account);
+        return recordsForAccount(account);
+      }
+      case 'newGeneration': {
+        const next = newUuid();
+        const created = await createKeyring(command.legacy === true ? 'old' : master, newUuid(), next);
+        keyring = created.keyring;
+        activeGeneration = next;
+        records.clear();
+        pointer = {
+          value: { format: 'secret-vault-pointer', pointer_version: 1, generation: next, updated_at: keyring.created_at },
+          version: 1, etag: 'pointer-new', objId: 'fixture-pointer-2',
+        };
+        return { generation: next, pointer: pointerHead() };
+      }
+      default:
+        throw new Error(`Unknown snapshot control action: ${String(command.action)}`);
+    }
+  }
   return {
-    readPointer: async () => pointer,
+    control,
+    readPointerHead: async () => {
+      await waitSnapshotGate();
+      if (headFailure) throw new VaultError('storage_unavailable', 'fixture head failure');
+      return pointerHead();
+    },
+    readPointer: async () => {
+      await waitSnapshotGate();
+      return pointer;
+    },
     readKeyring: async () => ({ value: keyring, version: 1, etag: 'keyring' }),
-    requireActivePointer: async () => pointer,
-    listItemBindings: async () => [...records.keys()].map((id) => ({ key: `generations/${generation}/items/${id}.json`,
-      version: latest(id).version })),
+    requireActivePointer: async () => {
+      await waitSnapshotGate();
+      return pointer;
+    },
+    listItemBindings: async () => {
+      await waitSnapshotGate();
+      return [...records.keys()].map((id) => ({ key: `generations/${activeGeneration}/items/${id}.json`,
+        version: latest(id).version }));
+    },
     listPasswordMetadata: async () => {
       if (heldMetadata) {
         metadataControl.postMessage('waiting');
         await heldMetadata;
       }
+      await waitSnapshotGate();
+      if (listingFailure) throw new VaultError('storage_unavailable', 'fixture listing failure');
       return [...records.keys()].flatMap((id) => {
         const { value } = latest(id);
         return value.container_version === 2 && !value.metadata.deleted
@@ -181,7 +299,7 @@ async function setup() {
           JSON.stringify(records.get(record.item_id)?.find((stored) => stored.version === previous.version)) !== previousVersion)) {
         throw new Error('update did not preserve prior record version');
       }
-      return result;
+      return { ...result, pointer: pointerHead() };
     },
   };
 }
@@ -193,9 +311,12 @@ export class ZoneAccess {
     return new RealZoneAccess(this.appOrigin).prepareAppLaunch(binding);
   }
 
-  async account(): Promise<Binding> {
+  async account(options: { refresh?: boolean } = {}): Promise<Binding> {
+    accountReads.total += 1;
+    if (options.refresh === true) accountReads.refresh += 1;
     if (loginExpired) throw new ZoneAuthorizationError('BuckyOS 会话已失效，请重新登录后再打开密匣');
-    return { appOrigin: this.appOrigin, userId: 'fixture-account', zoneHost: 'vault.example.test', label: 'Fixture' };
+    return { appOrigin: this.appOrigin, userId: accountSwitched ? 'fixture-account-2' : 'fixture-account',
+      zoneHost: 'vault.example.test', label: 'Fixture' };
   }
 
   storage(): VaultStorage {
@@ -203,7 +324,9 @@ export class ZoneAccess {
     return new Proxy({}, {
       get(_target, property) {
         if (property === 'then') return undefined;
+        const name = String(property);
         return async (...args: unknown[]) => {
+          if (name in storageReads) storageReads[name as keyof typeof storageReads]++;
           if (unreadable && property === 'readContainer' && args[1] === unreadableId) {
             throw new VaultError('not_found', 'fixture record temporarily unavailable');
           }

@@ -20,7 +20,7 @@ const password = {
 const article = {
   type: 'article', name: 'Sample title', tag: 'test', blocks: [{ type: 'paragraph', text: 'synthetic body' }],
 };
-const master = 'synthetic master';
+const master = 'Synthetic-master-1';
 const ids = rows => rows.map(row => row.id).sort();
 
 function installMarkers(t) {

@@ -227,7 +227,7 @@ const offscreenUrl = chrome.runtime.getURL('offscreen.html');
 let opening: Promise<void> | undefined;
 let authorizationRev = 0;
 const activeFills = new Map<string, {
-  target: Target; hintId?: string; automatic?: string; authorization: number; expiresAt: number;
+  target: Target; hintId?: string; automatic?: string; field?: ManualFillField; authorization: number; expiresAt: number;
 }>();
 
 async function ensureOffscreen() {
@@ -246,12 +246,15 @@ async function ensureOffscreen() {
 }
 
 async function vault<T = unknown>(command: VaultCommand, binding: Binding | null, expectedSite?: SiteAccess, panelId?: string): Promise<T> {
+  const authorization = authorizationRev;
   await ensureOffscreen();
   const policy = await profile();
   if (!sameBinding(binding, policy.binding)) throw new Error('密匣绑定已变化，请重新操作');
   if (expectedSite && !sameSiteEpoch(expectedSite.epoch, (await siteAccess(policy, expectedSite))?.epoch ?? null)) {
     throw new Error('站点授权已变化，请重新操作');
   }
+  // A lock may have reached the worker while the unlock was waiting for the offscreen document.
+  if (command.type === 'unlock' && authorization !== authorizationRev) throw new Error('密匣授权状态已变化，请重新解锁');
   const reply = await within(chrome.runtime.sendMessage({ channel: 'vault', policy, command, panelId } satisfies VaultRequest) as Promise<Result<T> | undefined>,
     95_000, '密钥操作超时，请重试');
   if (!reply) throw new Error('密钥工作进程不可用，请重试');
@@ -1358,8 +1361,8 @@ async function fill(saved: VaultPolicy, target: Target, itemId: string, epoch: S
   if (decision.kind === 'locked') return false;
   const { credentials, expiresAt } = decision;
   if (Date.now() >= expiresAt) throw new Error('密匣授权状态已变化，请重新填充');
-  const grantId = hintId || automatic ? crypto.randomUUID() : undefined;
-  if (grantId) activeFills.set(grantId, { target, hintId, authorization: expected, expiresAt, automatic: automatic?.id });
+  const grantId = crypto.randomUUID();
+  activeFills.set(grantId, { target, hintId, authorization: expected, expiresAt, automatic: automatic?.id, field: manual?.field });
   try {
     if (!await notify<boolean>(target, {
       type: 'form-fill', formId: target.formId, itemId, hintId, grantId, credentials, expiresAt, automatic: automatic?.id,
@@ -1368,7 +1371,7 @@ async function fill(saved: VaultPolicy, target: Target, itemId: string, epoch: S
       throw new Error('登录字段或填充授权已变化，请重新选择账号');
     }
   } finally {
-    if (grantId) activeFills.delete(grantId);
+    activeFills.delete(grantId);
   }
   await markAccountUsed(epoch, itemId);
   return true;
@@ -1591,7 +1594,8 @@ async function handleSite(message: SiteRequest, saved: VaultPolicy, sender: chro
       if (!grant || grant.authorization !== authorizationRev || grant.expiresAt <= Date.now() ||
           grant.target.tabId !== target.tabId || grant.target.documentId !== target.documentId ||
           grant.target.origin !== target.origin) return false;
-      await verifyTarget(grant.target, true, grant.hintId, grant.automatic);
+      await verifyTarget(grant.target, true, grant.hintId, grant.automatic, grant.field);
+      if (grant.field) await verifyToolbarFocus(saved, grant.target);
       if (grant.automatic) await verifyFillSite(await verifyBinding(saved.binding), grant.target, epoch, true);
       const state = await vault<{ expiresAt: number }>({ type: 'check-connection' }, saved.binding, authorized);
       return state.expiresAt === grant.expiresAt && grant.expiresAt > Date.now() &&
@@ -1803,6 +1807,7 @@ async function unregisterLegacyScripts() {
 }
 
 async function handle(message: ExtensionRequest & { panelToken?: string }, sender: chrome.runtime.MessageSender): Promise<unknown> {
+  const requestAuthorization = authorizationRev;
   let submitted: TrackedLogin | undefined;
   if (message.type === 'login-hint-started' || message.type === 'login-hint-rendered') {
     if (typeof message.hintId === 'string' && topHintSender(sender, message.hintId)) {
@@ -2241,6 +2246,7 @@ async function handle(message: ExtensionRequest & { panelToken?: string }, sende
       if ((resume && !resume.save && (!message.fillId || message.fillId !== resume.selectedItemId)) ||
           (message.fillId && (!resume || resume.save))) throw new Error('账号选择已变化，请重新操作');
       await verifyBinding(binding);
+      if (requestAuthorization !== authorizationRev) throw new Error('密匣授权状态已变化，请重新解锁');
       const state = await vault({ type: 'unlock', password: message.password, duration: message.duration }, binding, undefined, panelId);
       if (resume && message.hintId) {
         const current = await resolveHint(await verifyBinding(binding), message.hintId);
@@ -2277,11 +2283,10 @@ async function handle(message: ExtensionRequest & { panelToken?: string }, sende
     case 'check-connection':
     case 'items':
     case 'detail': {
-      const expected = authorizationRev;
       await verifyBinding(binding);
       const value = await vault(message, binding, undefined, panelId);
       await verifyBinding(binding);
-      if (expected !== authorizationRev) throw new Error('密匣授权状态已变化');
+      if (requestAuthorization !== authorizationRev) throw new Error('密匣授权状态已变化');
       return value;
     }
     case 'toolbar-field':
@@ -2305,6 +2310,7 @@ async function handle(message: ExtensionRequest & { panelToken?: string }, sende
       const target = { ...access.document, formId: '' };
       const formId = manual?.formId ?? await notify<string | null>(target, { type: 'form-target', field });
       if (!formId) throw new Error('无法确认登录表单，请先聚焦用户名或密码框');
+      if (requestAuthorization !== authorizationRev) throw new Error('密匣授权状态已变化，请重新填充');
       if (message.type === 'toolbar-field') return { ...target, formId };
       return fill(saved, { ...target, formId }, message.itemId, access.epoch, undefined, false, undefined, manual);
     }
@@ -2470,8 +2476,10 @@ chrome.runtime.onMessage.addListener((message: ExtensionRequest | WritePermissio
   if ('channel' in message) {
     if (sender.url !== offscreenUrl || sender.tab) return false;
     if (message.channel === 'write-permission') action = writePermission(message);
-    else if (message.channel === 'vault-session-reset') action = resetLoginSession(message.bindingId, Date.now());
-    else if (message.channel === 'account-use-times' && Array.isArray(message.keys)) {
+    else if (message.channel === 'vault-session-reset') {
+      authorizationRev++;
+      action = resetLoginSession(message.bindingId, Date.now());
+    } else if (message.channel === 'account-use-times' && Array.isArray(message.keys)) {
       action = chrome.storage.local.get(message.keys.filter((key) => typeof key === 'string' && key.startsWith('account-used:')));
     } else return false;
   } else {

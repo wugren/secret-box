@@ -5,6 +5,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import type { Identity } from '../buckyos-client';
 import { passwordStrength } from '../vault/format';
+import { missingMasterPasswordRules } from '../vault/master-password';
 import { Icon } from './Icons';
 import { ExtensionDownload } from './ExtensionDownload';
 
@@ -28,7 +29,8 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
   const isAccount = identity?.kind === 'account';
   const isSetup = mode === 'setup';
   const strength = passwordStrength(password);
-  const displayError = error ?? localError;
+  const missing = isSetup ? missingMasterPasswordRules(password) : [];
+  const displayError = localError ?? error;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -39,6 +41,10 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
     }
     if (!password) {
       setLocalError('请输入主密码');
+      return;
+    }
+    if (missing.length) {
+      setLocalError('主密码未满足全部要求');
       return;
     }
     if (isSetup && password !== confirm) {
@@ -120,9 +126,13 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
                   id="masterPwd"
                   type={visible ? 'text' : 'password'}
                   value={password}
-                  onChange={(event) => setPassword(event.target.value)}
+                  onChange={(event) => {
+                    setPassword(event.target.value);
+                    setLocalError(null);
+                  }}
                   placeholder={isSetup ? t('设置一个强主密码') : t('输入主密码')}
-                  autoComplete="current-password"
+                  autoComplete={isSetup ? 'new-password' : 'current-password'}
+                  aria-describedby={missing.length ? 'master-rules' : undefined}
                   autoFocus
                 />
                 <button
@@ -137,6 +147,11 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
 
               {isSetup ? (
                 <>
+                  {missing.length > 0 && (
+                    <div id="master-rules" className="form-hint" aria-live="polite">
+                      {t('还需满足')} · {missing.map((rule) => t(rule)).join(' · ')}
+                    </div>
+                  )}
                   <div className="field" style={{ marginTop: 14 }}>
                     <label className="field-label" htmlFor="masterPwd2">
                       {t('确认主密码')}

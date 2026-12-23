@@ -9,8 +9,8 @@ import sys
 
 args = sys.argv[1:]
 case = os.environ["ZONE_CASE"]
-meta = json.loads(Path("dapp_meta/app.json").read_text())
-node = json.loads(Path(os.environ["BUCKYOS_ROOT"], "etc/node_identity.json").read_text())
+meta = json.loads(Path("dapp_meta/app.json").read_text(encoding="utf8"))
+node = json.loads(Path(os.environ["BUCKYOS_ROOT"], "etc/node_identity.json").read_text(encoding="utf8"))
 zone, owner = node["zone_did"], node["owner_did"]
 version = meta["version"]
 app = {"did": "did:bns:secret-box." + owner.split(":")[-1], "version": version}
@@ -62,7 +62,7 @@ if "status" in args:
         fail("RESOURCE_NOT_FOUND", "APP_NOT_INSTALLED")
     digest = "sha256:" + "0" * 64
     if final and case != "stale":
-        digest = submitted.read_text()
+        digest = submitted.read_text(encoding="utf8")
     elif case == "same":
         digest = "sha256:" + hashlib.sha256(next(Path("dist/dev").glob("*.pikg")).read_bytes()).hexdigest()
     if final:
@@ -81,7 +81,7 @@ status = {"readiness": {"install": "OFFLINE_READY"}}
 if "fetch" in args:
     assert case == "fresh"
     assert option("--plan").endswith(".install-plan.json")
-    Path(option("--plan")).write_text(json.dumps({"app": app, "plan_use": "FRESH_INSTALL"}))
+    Path(option("--plan")).write_text(json.dumps({"app": app, "plan_use": "FRESH_INSTALL"}), encoding="utf8")
     reply({"status": status})
 if "--dry-run" in args:
     if case == "blocked":
@@ -91,5 +91,5 @@ if "--dry-run" in args:
     reply({"plan": {"app": app, "plan_use": "UPGRADE"}, "status": status})
 assert "install" in args and not submitted.exists()
 assert ("--plan" in args) == (case == "fresh")
-submitted.write_text(digest)
+submitted.write_text(digest, encoding="utf8")
 reply({"task_id": "demo", "status": {"task_outcome": "Failed" if case == "failed" else "Succeeded"}})
