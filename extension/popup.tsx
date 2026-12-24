@@ -346,7 +346,7 @@ function Popup() {
   const sourceOrigin = (() => {
     try {
       const url = new URL(detail?.secret.url ?? '');
-      if (url.protocol === 'https:') return url.origin;
+      if (url.protocol === 'https:' || url.protocol === 'http:') return url.origin;
     } catch {
       return undefined;
     }

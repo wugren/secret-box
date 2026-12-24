@@ -40,13 +40,6 @@ export interface TrackedLogin {
   accountHashBeforeStep?: string;
   actions: string[];
   sourceRouteChanged?: boolean;
-  paypalDeveloper?: boolean;
-  paypalAccount?: boolean;
-  paypalAccountRedirect?: boolean;
-  paypalManualOnly?: boolean;
-  paypalManualHintId?: string;
-  paypalVerifiedReturn?: { documentId: string; location: ResultLocation; sourceDocumentId: string; observationId: string };
-  paypalAccountHash?: string;
   declaredAuth?: DeclaredAuth;
   declaredPhase?: 'service' | 'authorized';
   declaredNavigationKeys?: string[];
@@ -80,6 +73,8 @@ export interface TrackedLogin {
   presented?: boolean;
   autoPresented?: boolean;
   autoNewPresented?: boolean;
+  destinationDomReady?: boolean;
+  resultConfirmed?: boolean;
 }
 
 const prefix = 'login-navigation:';
@@ -223,13 +218,16 @@ export function linkedDeclaredTransition(login: TrackedLogin, details: chrome.we
   }
 }
 
+export type TransitionReport = { address: string; fingerprint: string; observedAt: number; challenge?: boolean; nativeQuery?: boolean;
+  scriptContinuation?: boolean; submissionId?: string };
+export type ContinuationReason = 'origin-unmatched' | 'browser-initiated' | 'transition-unmatched' | 'start-unmatched';
+
 export function linkedTransition(login: TrackedLogin, details: chrome.webNavigation.WebNavigationTransitionCallbackDetails,
-  committedAt: number, report?: { address: string; fingerprint: string; observedAt: number; challenge?: boolean; nativeQuery?: boolean;
-    paypalVerificationReturn?: boolean },
-  start?: NavigationStart) {
+  committedAt: number, report?: TransitionReport, start?: NavigationStart) {
   const qualifiers = details.transitionQualifiers;
   if (qualifiers.includes('from_address_bar') || qualifiers.includes('forward_back')) return;
   if (!['link', 'form_submit', 'auto_subframe', 'manual_subframe'].includes(details.transitionType)) return;
+  if (report?.scriptContinuation) return;
   const from = login.destination ?? login.source;
   if (!start && login.attempt && login.attempt.from !== from.documentId) return;
   const attempt = start ?? login.attempt;
@@ -247,8 +245,7 @@ export function linkedTransition(login: TrackedLogin, details: chrome.webNavigat
   if (details.transitionType === 'form_submit') {
     if (login.input && !login.navigationOnly) return;
     const linkedChallenge = reported && report?.challenge;
-    if (login.destination ? linkedChallenge : (login.actions.includes(address) ||
-      (login.paypalAccount && linkedChallenge && report.paypalVerificationReturn))) return 'form';
+    if (login.destination ? linkedChallenge : login.actions.includes(address)) return 'form';
     return;
   }
   // In a child frame Chromium can report a native user submission as manual_subframe.
@@ -260,4 +257,34 @@ export function linkedTransition(login: TrackedLogin, details: chrome.webNavigat
   if (!login.destination && !login.input && details.frameId === from.frameId && login.attempt?.from === from.documentId &&
       attempt?.browserTime === login.attempt.browserTime && qualifiers.includes('client_redirect') &&
       details.transitionType !== 'link') return 'script';
+}
+
+// A verification or guidance step on the current top-level destination can continue the same login
+// in a new same-origin document. Plain links, reloads, browser-initiated and cross-origin navigations stay unrelated.
+export function linkedContinuation(login: TrackedLogin, details: chrome.webNavigation.WebNavigationTransitionCallbackDetails,
+  start?: NavigationStart, report?: TransitionReport): 'continue' | ContinuationReason | undefined {
+  const destination = login.destination;
+  if (!destination || destination.frameId !== 0 || details.frameId !== 0 || login.source.frameId !== 0) return;
+  const navigation = navigationAddress(details.url);
+  const origin = navigation ? new URL(navigation).origin : undefined;
+  if (destination.origin !== login.source.origin || !origin || origin !== login.source.origin) return 'origin-unmatched';
+  const qualifiers = details.transitionQualifiers;
+  if (qualifiers.includes('from_address_bar') || qualifiers.includes('forward_back')) return 'browser-initiated';
+  const form = details.transitionType === 'form_submit';
+  const script = details.transitionType === 'link' && qualifiers.includes('client_redirect');
+  const continuationReport = report?.scriptContinuation === true && !report.challenge && report.submissionId === undefined;
+  if (!form && !script && !continuationReport) return 'transition-unmatched';
+  const attempt = start ?? login.attempt;
+  const committed = navigationFingerprint(details.url);
+  if (!attempt?.fingerprint || login.attempt?.from !== destination.documentId ||
+      attempt.browserTime > details.timeStamp || attempt.observedAt < Math.floor(login.submittedAt) || !committed) return 'start-unmatched';
+  const serverRedirect = qualifiers.includes('server_redirect');
+  if (!serverRedirect && attempt.fingerprint !== committed) return 'start-unmatched';
+  if (!form && !script) {
+    if (!report || report.address !== (attempt.address ?? navigation) || report.fingerprint !== attempt.fingerprint ||
+        Math.abs(report.observedAt - attempt.observedAt) > 1000 || (!serverRedirect && report.fingerprint !== committed)) {
+      return 'start-unmatched';
+    }
+  }
+  return 'continue';
 }

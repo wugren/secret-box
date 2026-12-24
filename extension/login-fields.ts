@@ -1,4 +1,5 @@
 import { htmlUsernameCandidates } from './username-context';
+import { ACCOUNT_FIELD as accountName, OTP_FIELD as otpName, OTP_WITH_COMPANION as otpWithCompanion, SEARCH_FIELD, SIGN_OUT_LABEL as signOut } from './login-labels';
 
 export interface LoginFields {
   account: HTMLInputElement;
@@ -21,11 +22,7 @@ const currentValue: InputValue = (field) => field.value;
 const observedPasswords = new WeakSet<HTMLInputElement>();
 const textTypes = ['text', 'email', 'tel', 'url', 'search', 'number'];
 const boundary = 'form, fieldset, dialog, [role="form"], [role="group"], [role="dialog"]';
-const accountName = /user(?:\s*name)?|login|account|e-?mail|phone|用户名|账号|帐号|邮箱|手机号/iu;
 const passwordName = /pass(?:word|code)|pas(?:word|code)|pswrd|psw|pswd|pwd|parole|watchword|pasahitza|parol|lozinka|sifr|contrasenya|heslo|adgangskode|losen|wachtwoord|paswoord|salasana|passe|contrasinal|passwort|jelszo|sandi|signum|slaptazodis|kata|passord|haslo|senha|geslo|contrasena|khau/iu;
-const otpName = /(?:\b|_)(?:otp|otc|totp|sms|2fa|mfa)(?:\b|_)|one.?time|verif(?:y|ication)?.?code|(?:\b|_)vcode|(?:second|two|2).?factor|wfls-token|email_code|captcha|验证码/iu;
-const otpWithCompanion = /(?:otp|otc|totp|sms|2fa|mfa).?(?:code|token|input|val|pin|login|verif|pass|pwd|psw|auth|field)|(?:verif(?:y|ication)?|email|phone|text|login|input|txt|user|sms|mfa).?(?:otp|otc|totp|sms|2fa|mfa)/iu;
-const signOut = /^(?:log\s*out|log\s*off|sign\s*out|退出登录|退出登入|登出|注销登录)$/iu;
 const actionControl = 'button, [role="button"], input[type="button"], input[type="submit"], a[href]';
 
 export function label(element: Element): string {
@@ -185,7 +182,7 @@ export function possibleUsername(input: HTMLInputElement) {
 export function standaloneUsernameInput(input: HTMLInputElement) {
   return textAccount(input) && input.type !== 'search' &&
     [input.name, input.id].some((name) => /\p{Letter}\P{Letter}*\p{Letter}/u.test(name)) &&
-    ![input.name, input.id, input.getAttribute('label') ?? ''].some((label) => /search/iu.test(label));
+    ![input.name, input.id, input.getAttribute('label') ?? ''].some((label) => SEARCH_FIELD.test(label));
 }
 
 function usableValue(value: string) {
@@ -297,7 +294,7 @@ export function unownedRegion(control: Element): Element | ShadowRoot | null {
   const accounts = controls.filter((field) => possibleUsername(field) || (
     field.type === 'text' && textAccount(field) && ['', 'on', 'off'].includes(field.autocomplete) &&
     !field.closest('search, [role="search"], [role="searchbox"]') &&
-    ![field.name, field.id, field.placeholder, field.getAttribute('aria-label') ?? ''].some((text) => /search|搜索|搜尋/iu.test(text))));
+    ![field.name, field.id, field.placeholder, field.getAttribute('aria-label') ?? ''].some((text) => SEARCH_FIELD.test(text))));
   if (accounts.length < 2) return region;
   const identifiedAccounts = separateLogins ? accounts : accounts.filter(possibleUsername);
   function hasSingleLoginPair(group: Element) {

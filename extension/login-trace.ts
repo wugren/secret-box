@@ -22,8 +22,8 @@ export function recordLoginTrace(tabId: number | undefined, code: string) {
 }
 
 export async function startLoginTrace(tab: chrome.tabs.Tab | undefined) {
-  if (tab?.id === undefined || !tab.url?.startsWith('https://')) {
-    throw new Error('请在 Chrome 主窗口选中 HTTPS 登录标签页，再启动诊断');
+  if (tab?.id === undefined || !/^https?:\/\//u.test(tab.url ?? '')) {
+    throw new Error('请在 Chrome 主窗口选中 HTTP(S) 登录标签页，再启动诊断');
   }
   const startedAt = Date.now();
   const current = { tabId: tab.id, startedAt, until: startedAt + duration, events: [] };

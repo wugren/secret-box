@@ -1,10 +1,8 @@
 import { hasAutocomplete, label, visible } from './login-fields';
+import { FLUTTER_ACCOUNT as accountLabel, FLUTTER_LOGIN as loginLabel, FLUTTER_PASSWORD as passwordLabel } from './login-labels';
 
 const semanticsHost = 'flutter-view > flt-semantics-host';
 const groupSelector = 'flt-semantics[role="group"]';
-const loginLabel = /^(?:log ?in|sign ?in|登录|登入|登陆)$/iu;
-const accountLabel = /^(?:user ?name|account|e-?mail(?: address)?|phone(?: number)?|用户名|账号|帐号|邮箱|手机号)$/iu;
-const passwordLabel = /^(?:current password|password|当前密码|密码)$/iu;
 
 export function watchFlutterSemantics(): () => void {
   const attempted = new WeakSet<HTMLElement>();

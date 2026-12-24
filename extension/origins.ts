@@ -20,8 +20,8 @@ export function passwordManagementUrl(binding: Pick<Binding, 'appOrigin' | 'zone
 
 export function sitePermission(origin: string): string {
   const url = new URL(origin);
-  if (url.protocol !== 'https:' || url.origin !== origin || url.username || url.password) {
-    throw new Error('仅支持 HTTPS 站点');
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.origin !== origin || url.username || url.password) {
+    throw new Error('仅支持 HTTP(S) 站点');
   }
-  return `https://${url.hostname}/*`;
+  return `${url.protocol}//${url.hostname}/*`;
 }

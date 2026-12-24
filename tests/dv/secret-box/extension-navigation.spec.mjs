@@ -49,82 +49,132 @@ const inputs = '<input id="username" name="username" ht="input_pwdlogin_account"
 const success = '<h1>Welcome to the test account</h1>';
 
 async function paypalResponse(route, url, releaseResource) {
-  const mode = url.searchParams.get('fixture');
+  const mode = url.searchParams.get('fixture') ?? '';
   const post = route.request().method() === 'POST';
+  const fields = post ? new URLSearchParams(route.request().postData() ?? '') : new URLSearchParams();
   const html = (body) => route.fulfill({ contentType: 'text/html; charset=utf-8', body });
-  const returnPage = (destination, wait = false) => {
-    const ready = wait ? 'fetch("/signin/fixture-return-ready")' : 'Promise.resolve()';
-    return html('<h1>Returning to the dashboard</h1><script>addEventListener("load", () => ' +
-      ready + '.then(() => location.replace(' + JSON.stringify(destination) + ')));</script>');
-  };
+  const accountAction = paypal + '/us/myaccount/home?fixture=' + mode;
+  const verifyAction = paypal + '/us/authflow/verify?fixture=' + mode;
+  const passkeyAction = paypal + '/signin/activate-web-authn?fixture=' + mode;
+  const multi = mode.startsWith('multi-');
+  const signInAction = mode === 'developer' ? paypalDashboard + '?fixture=developer' :
+    mode === 'multi-cross' ? paypalDashboard + '?fixture=' + mode :
+    mode.startsWith('verify') || multi ? verifyAction : accountAction;
+  const signInPage = (alert) => html((alert ? '<p role="alert">Incorrect password</p>' : '') +
+    '<form id="account-form" onsubmit="return false">' +
+    '<input id="username" name="login_email" type="email" autocomplete="username" required>' +
+    '<button id="next" type="button">Next</button></form>' +
+    '<form id="password-form" method="post" action="' + signInAction + '"' + (alert ? '' : ' hidden') + '>' +
+    '<input id="password" name="password" type="password" autocomplete="current-password" required>' +
+    '<button id="native" type="submit">Log in</button></form>' +
+    '<script>document.getElementById("next").addEventListener("click", function () {' +
+    'document.getElementById("account-form").hidden = true;' +
+    'document.getElementById("password-form").hidden = false;' +
+    'document.getElementById("password").focus();});</script>');
+  const multiSignInPage = () => html('<form method="post" action="' + signInAction + '">' +
+    '<input id="username" name="login_email" type="email" autocomplete="username" required>' +
+    '<input id="password" name="password" type="password" autocomplete="current-password" required>' +
+    '<button id="native" type="submit">Log in</button></form>');
+  const codePage = (alert, action) => html((alert ? '<p role="alert">Incorrect verification code</p>' : '') +
+    '<form method="post" action="' + action + '"><input name="code" autocomplete="one-time-code" required>' +
+    '<button id="verify" type="submit">Verify code</button>' +
+    '<button id="cancel" type="button">Cancel</button></form>' +
+    '<a href="' + paypal + '/us/home">Home</a>');
+  const verifyForm = (alert, plain = false) => html((alert ? '<p role="alert">Incorrect verification code</p>' : '') +
+    '<form method="post" action="' + verifyAction + '"><input name="code" ' +
+    (plain ? 'inputmode="numeric" autocomplete="off"' : 'autocomplete="one-time-code"') + ' required>' +
+    '<button id="verify" type="submit">Verify code</button></form>');
+  const accountHome = () => html('<header><button type="button">Log out</button></header><h1>Account home</h1>' +
+    (mode === 'multi-slow-result' ? '<img src="' + paypal + '/signin/fixture-image?fixture=' + mode + '">' : ''));
   if (url.origin === paypalDeveloper) {
     if (url.pathname === '/') {
-      const query = new URLSearchParams({ intent: 'developer', returnUri: paypalDashboard, fixture: mode });
-      const entry = (paypal + '/signin?' + query).replaceAll('&', '&amp;');
-      return html('<a href="' + entry + '">Log in to Dashboard</a>');
+      return html('<a href="' + paypal + '/us/signin?intent=developer&returnUri=' +
+        encodeURIComponent(paypalDashboard) + '&fixture=' + mode + '">Log in to Dashboard</a>');
     }
-    if (url.pathname === '/dashboard/') {
-      const account = mode === 'await-user' ? '' :
-        mode === 'verify-failed' ? 'paypal-verification@example.test' : 'Fixture Account';
-      const email = mode === 'await-user' ? 'paypal-attribution@example.test' :
-        mode === 'retry' ? 'paypal-retry@example.test' :
-        mode === 'unrelated' ? 'paypal-unrelated@example.test' :
-        mode === 'verify-failed' ? 'previous-session@example.test' : 'paypal-verification@example.test';
-      const bootstrap = JSON.stringify({ user: { email }, stepUpNeeded: false });
-      return html('<script type="application/json" id="server-data">' + bootstrap + '</script>' +
-        '<h1>Developer Dashboard</h1><div class="top-nav-header__left"><strong>' + account + '</strong></div>' +
-        '<script>document.querySelector("#server-data").remove();</script>' +
-        '<script>document.addEventListener("fixture-dashboard-ready", () => {' +
-        'document.querySelector("strong").textContent = "Fixture Account";});</script>');
+    if (url.pathname === '/dashboard/' && mode === 'multi-cross') {
+      return html('<header><button type="button">Log out</button></header><h1>Developer Dashboard</h1>' +
+        '<form method="post" action="' + paypalDashboard + '?fixture=' + mode + '&step=form"><button id="continue-form" type="submit">Continue</button></form>' +
+        '<button id="continue-script" type="button">Refresh view</button>' +
+        '<script>document.getElementById("continue-script").addEventListener("click", () => {' +
+        'setTimeout(() => location.replace(' + JSON.stringify(paypalDashboard + '?fixture=' + mode + '&step=script') + '), 0);});</script>');
     }
+    if (url.pathname === '/dashboard/') return html('<h1>Developer Dashboard</h1>');
     return html('<h1>Signed in</h1>');
   }
-  if (url.pathname === '/signin') {
-    const fields = new URLSearchParams(route.request().postData() ?? '');
-    const failed = post && fields.get('password') === 'wrong-fixture-password';
-    if (post && !failed) {
-      if (mode === 'intermediate') return returnPage(paypalDashboard + '?fixture=await-user', true);
-      return returnPage(mode === 'unrelated' ? paypalDeveloper + '/unrelated' : paypalDashboard + '?fixture=retry');
-    }
-    const action = mode?.startsWith('verify-') ? ' action="' + paypalVerification + '?fixture=' + mode + '"' : '';
-    return html((failed ? '<p role="alert">Incorrect password</p>' : '') + '<form method="post"' + action + '>' +
-      '<input id="username" name="email" type="email" autocomplete="username" required>' +
-      '<input id="password" name="password" type="password" autocomplete="current-password" required>' +
-      '<button id="native">Log in</button></form>');
-  }
-  if (url.pathname === '/signin/fixture-return-ready') {
-    await releaseResource;
-    return route.fulfill({ status: 204 });
-  }
-  if (url.pathname === '/authflow/fixture-image') {
+  if (url.pathname === '/signin/fixture-image') {
     await releaseResource;
     return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" />' });
   }
-  if (url.pathname === '/authflow/verify') {
-    const fields = new URLSearchParams(route.request().postData() ?? '');
-    const destination = paypalDashboard + '?fixture=' + mode;
-    const rejected = mode === 'verify-code-rejected';
-    const scripted = mode === 'verify-script' || mode === 'verify-early-script' || rejected;
-    if (post && fields.has('code')) {
-      if (scripted) return route.fulfill({ status: rejected ? 422 : 204 });
-      return returnPage(destination);
-    }
-    return html('<form method="post"><input name="code" autocomplete="one-time-code" required><button>Verify code</button>' +
-      '<button type="button" id="resend">Resend code</button><button type="button" id="cancel">Cancel</button></form>' +
-      '<div role="status"></div><div role="alert">' + (rejected ? 'Incorrect code' : '') + '</div>' +
-      '<script>const form = document.querySelector("form");' +
-      'const go = () => location.replace(' + JSON.stringify(destination) + ');' +
-      'document.querySelector("#cancel").addEventListener("click", go);' +
-      'document.addEventListener("fixture-verification-expired", go);' +
-      'document.querySelector("#resend").addEventListener("click", () => {' +
-      'document.querySelector("[role=status]").textContent = "New code sent";});' +
-      (scripted ? 'form.addEventListener("submit", async (event) => { event.preventDefault();' +
-        'const reply = await fetch(form.action, { method: "POST", body: new URLSearchParams(new FormData(form)) });' +
-        'if (!reply.ok) { const alert = document.querySelector("[role=alert]"); alert.replaceWith(alert.cloneNode(true)); }' +
-        'requestAnimationFrame(go); });' : '') + '</script>' +
-      (mode?.startsWith('verify-early-') ? '<img src="/authflow/fixture-image">' : ''));
+  if (url.pathname === '/signin' || /^\/[a-z0-9]{2}\/signin$/u.test(url.pathname)) return multi ? multiSignInPage() : signInPage(false);
+  if (multi && url.pathname === '/signin/activate-web-authn') {
+    const skip = mode === 'multi-script-sync'
+      ? 'location.replace(' + JSON.stringify(accountAction) + ');'
+      : 'setTimeout(() => location.replace(' + JSON.stringify(accountAction) + '), 0);';
+    return html('<h1>Create a passkey</h1><button id="skip" type="button">Skip</button>' +
+      '<script>document.getElementById("skip").addEventListener("click", () => {' + skip + '});</script>');
   }
+  if (url.pathname === '/us/authflow/verify') {
+    if (multi) {
+      if (mode === 'multi-wait') {
+        return html('<h1>Check your email</h1><form method="post" action="' + verifyAction + '">' +
+          '<input id="username" name="login_email" type="email" autocomplete="username" required>' +
+          '<input id="password" name="password" type="password" autocomplete="current-password" required>' +
+          '<button id="verify" type="submit">Log in</button></form>' +
+          '<img src="' + paypal + '/signin/fixture-image?fixture=' + mode + '">');
+      }
+      if (mode === 'multi-form') {
+        if (post && fields.has('code') && fields.get('code') === '123456') {
+          return route.fulfill({ status: 302, headers: { location: accountAction } });
+        }
+        // A code input without the generic one-time-code marker: the native form submit has no challenge report.
+        return verifyForm(false, true);
+      }
+      if (mode === 'multi-fail') {
+        if (post && fields.has('code')) {
+          if (fields.get('code') === '123456') return route.fulfill({ status: 302, headers: { location: passkeyAction } });
+          return verifyForm(true);
+        }
+        return verifyForm(false);
+      }
+      if (mode === 'multi-error') return verifyForm(true);
+      if (mode === 'multi-home-link') {
+        return html('<h1>Check your email</h1><input id="code" name="code" autocomplete="one-time-code" aria-label="Security code">' +
+          '<a href="' + paypal + '/us/home">Home</a>');
+      }
+      if (mode === 'multi-script-sync') {
+        return html('<h1>Check your email</h1><input id="code" name="code" autocomplete="one-time-code" aria-label="Security code">' +
+          '<button id="verify-script" type="button">Continue</button>' +
+          '<script>document.getElementById("verify-script").addEventListener("click", () => {' +
+          'location.replace(' + JSON.stringify(passkeyAction) + ');});</script>');
+      }
+      return html('<h1>Check your email</h1><input id="code" name="code" autocomplete="one-time-code" aria-label="Security code">' +
+        '<button id="verify-script" type="button">Continue</button>' +
+        (mode === 'multi-slow-verify' ? '<img src="' + paypal + '/signin/fixture-image?fixture=' + mode + '">' : '') +
+        '<script>document.getElementById("verify-script").addEventListener("click", () => {' +
+        'setTimeout(() => location.replace(' + JSON.stringify(passkeyAction) + '), 0);});' +
+        'setTimeout(() => { const note = document.createElement("span"); note.hidden = true; document.body.append(note); }, 350);</script>');
+    }
+    return codePage(false, accountAction);
+  }
+  if (url.pathname === '/us/myaccount/home') {
+    if (multi) return accountHome();
+    if (post && fields.has('code')) return fields.get('code') === '123456' ? html('<h1>Account home</h1>') : codePage(true, accountAction);
+    if (post && fields.has('password') && fields.get('password') !== 'valid-fixture-password') return signInPage(true);
+    return html('<h1>Account home</h1>');
+  }
+  if (url.pathname === '/us/home') return html('<h1>PayPal home</h1>');
   return route.abort();
+}
+
+async function scriptFill(page, account, password) {
+  await page.evaluate(([user, pass]) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    const inputs = [document.querySelector('#username'), document.querySelector('#password')];
+    if (!setter || !inputs.every((input) => input instanceof HTMLInputElement)) throw new Error('fixture login inputs missing');
+    setter.call(inputs[0], user);
+    setter.call(inputs[1], pass);
+    for (const input of inputs) input.dispatchEvent(new Event('input', { bubbles: true }));
+  }, [account, password]);
 }
 
 async function response(route, releaseResource) {
@@ -296,13 +346,27 @@ const panelDv = test.extend({
         await page.bringToFront();
         await page.goto(paypalDeveloper + '/?fixture=' + mode);
         await page.getByRole('link', { name: 'Log in to Dashboard' }).click();
-        await expect(page).toHaveURL(new RegExp('^https://www\\.paypal\\.com/signin\\?', 'u'));
+        await expect(page).toHaveURL(new RegExp('^https://www\\.paypal\\.com/us/signin\\?', 'u'));
+        await monitorLogin(paypal);
+        await worker.evaluate(() => globalThis.secretBoxLoginTrace.start());
+      }
+      async function loadPayPalAccount(mode, path = '/us/signin') {
+        await internals.reload();
+        await page.bringToFront();
+        await page.goto(paypal + path + '?intent=login&fixture=' + mode, { waitUntil: 'load' });
         await monitorLogin(paypal);
         await worker.evaluate(() => globalThis.secretBoxLoginTrace.start());
       }
       async function fill(account, password) {
         await page.locator('#username').fill(account);
         await page.locator('#password').fill(password);
+      }
+      async function paypalSignIn(account, password) {
+        await page.locator('#username').fill(account);
+        await page.locator('#next').click();
+        await expect(page.locator('#password')).toBeVisible();
+        await page.locator('#password').fill(password);
+        await page.locator('#native').click();
       }
       function submit(method = 'click') {
         if (method === 'enter') return page.locator('#password').press('Enter');
@@ -337,7 +401,7 @@ const panelDv = test.extend({
       }
       const pending = () => worker.evaluate(async (id) => (await chrome.storage.session.get('login-navigation:' + id))['login-navigation:' + id], tabId);
       try {
-        await use({ context, worker, extension, page, tabId: () => tabId, ask, load, loadPayPal, fill, submit, promptUrl, prompt,
+        await use({ context, worker, extension, page, tabId: () => tabId, ask, load, loadPayPal, loadPayPalAccount, fill, paypalSignIn, submit, promptUrl, prompt,
           chromePrompt, noPrompt, pending, calls, releaseResource: held.resolve });
       } finally {
         const events = await worker.evaluate(() => globalThis.navigationEvents).catch(() => []);
@@ -808,22 +872,13 @@ compact('Compact prompt T02 grows and shrinks during edits and scrolls for long 
   expect((await run.ask({ type: 'items' })).items.filter((item) => item.account === longAccount)).toHaveLength(1);
 });
 
-dv('PayPal TC-001 prompts once after authentication and saves to the login origin', async ({ run }) => {
-  const account = 'paypal-attribution@example.test';
+dv('PayPal TC-001 prompts once after a new-path account login and saves to the login origin', async ({ run }) => {
+  const account = 'paypal-generic@example.test';
   const password = 'valid-fixture-password';
   const before = (await run.ask({ type: 'items' })).items;
-  const related = before.find((item) => item.account === account);
-  expect(related).toBeDefined();
-  expect((await run.ask({ type: 'detail', itemId: related.id })).secret).toMatchObject({ url: paypalDeveloper, password });
-  await run.loadPayPal('intermediate');
-  await run.fill(account, password);
-  await run.submit();
-  await expect(run.page.getByRole('heading', { name: 'Returning to the dashboard' })).toBeVisible();
-  await run.noPrompt();
-  run.releaseResource();
-  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=await-user');
-  await run.noPrompt();
-  await run.page.evaluate(() => document.dispatchEvent(new Event('fixture-dashboard-ready')));
+  await run.loadPayPalAccount('account', '/cn/signin');
+  await run.paypalSignIn(account, password);
+  await expect(run.page).toHaveURL(paypal + '/us/myaccount/home?fixture=account');
   const prompt = await run.prompt(account);
   expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
   await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
@@ -838,76 +893,693 @@ dv('PayPal TC-001 prompts once after authentication and saves to the login origi
   expect(secret).toMatchObject({ url: paypal, password });
 });
 
-dv('PayPal TC-002 waits for a successful retry', async ({ run }) => {
+dv('PayPal TC-002 prompts on a verification page and discards cancellation', async ({ run }) => {
+  const account = 'paypal-verify@example.test';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('verify-cancel');
+  await run.paypalSignIn(account, 'valid-fixture-password');
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=verify-cancel');
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await run.page.getByRole('button', { name: 'Cancel' }).click();
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const trace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  expect(trace.events.map((entry) => entry.code).some((code) => code === 'save-offer-cancelled' || code === 'save-offer-failed')).toBe(true);
+  await run.noPrompt();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
+});
+
+dv('PayPal TC-002 withdraws on verification failure without extra prompt or writes', async ({ run }) => {
+  const account = 'paypal-verify-fail@example.test';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('verify-fail');
+  await run.paypalSignIn(account, 'valid-fixture-password');
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=verify-fail');
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  await run.page.locator('[autocomplete=one-time-code]').fill('000000');
+  await run.page.getByRole('button', { name: 'Verify code' }).click();
+  await expect(run.page.getByRole('alert')).toHaveText('Incorrect verification code');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await run.page.locator('[autocomplete=one-time-code]').fill('123456');
+  await run.page.getByRole('button', { name: 'Verify code' }).click();
+  await expect(run.page).toHaveURL(paypal + '/us/myaccount/home?fixture=verify-fail');
+  await expect(run.page.getByRole('heading', { name: 'Account home' })).toBeVisible();
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+});
+
+dv('PayPal TC-002 prompts once after a failed password retry succeeds', async ({ run }) => {
   const account = 'paypal-retry@example.test';
   const before = (await run.ask({ type: 'items' })).items;
-  await run.loadPayPal('retry');
-  await run.fill(account, 'wrong-fixture-password');
-  await run.submit();
+  await run.loadPayPalAccount('account');
+  await run.paypalSignIn(account, 'wrong-fixture-password');
   await expect(run.page.getByRole('alert')).toHaveText('Incorrect password');
   await run.noPrompt();
   expect((await run.ask({ type: 'items' })).items).toEqual(before);
   await run.fill(account, 'valid-fixture-password');
   await run.submit();
-  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=retry');
-  await run.prompt(account);
+  await expect(run.page.getByRole('heading', { name: 'Account home' })).toBeVisible();
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await prompt.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(prompt.getByText('已加密保存')).toBeVisible();
+  const { items } = await run.ask({ type: 'items' });
+  const added = items.filter((item) => !before.some((existing) => existing.id === item.id));
+  expect(added).toHaveLength(1);
+  expect(added[0].account).toBe(account);
+  expect((await run.ask({ type: 'detail', itemId: added[0].id })).secret).toMatchObject({
+    url: paypal, password: 'valid-fixture-password',
+  });
+});
+
+dv('PayPal TC-002 discards unrelated navigation from a verification page', async ({ run }) => {
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('verify-unrelated');
+  await run.paypalSignIn('paypal-unrelated@example.test', 'valid-fixture-password');
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=verify-unrelated');
+  const prompt = await run.prompt('paypal-unrelated@example.test');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await run.page.getByRole('link', { name: 'Home' }).click();
+  await expect(run.page).toHaveURL(paypal + '/us/home');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const trace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  expect(trace.events.map((entry) => entry.code)).toEqual(expect.arrayContaining([
+    'navigation-with-prior-result', 'navigation-association-rejected',
+  ]));
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
+});
+
+dv('PayPal TC-002 discards verification page refresh without extra prompt or writes', async ({ run }) => {
+  const account = 'paypal-refresh@example.test';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('verify-refresh');
+  await run.paypalSignIn(account, 'valid-fixture-password');
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=verify-refresh');
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await run.page.reload();
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=verify-refresh');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const trace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  expect(trace.events.map((entry) => entry.code)).toEqual(expect.arrayContaining([
+    'navigation-with-prior-result', 'navigation-association-rejected',
+  ]));
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
+});
+
+dv('PayPal TC-003 handles Developer login through generic evidence and saves to the login origin', async ({ run }) => {
+  const account = 'paypal-developer@example.test';
+  const password = 'valid-fixture-password';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPal('developer');
+  await run.paypalSignIn(account, password);
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=developer');
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await prompt.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(prompt.getByText('已加密保存')).toBeVisible();
+  const { items } = await run.ask({ type: 'items' });
+  const added = items.filter((item) => !before.some((existing) => existing.id === item.id));
+  expect(added).toHaveLength(1);
+  expect(added[0].account).toBe(account);
+  expect((await run.ask({ type: 'detail', itemId: added[0].id })).secret).toMatchObject({ url: paypal, password });
+  await prompt.close();
+  await run.loadPayPal('developer');
+  await run.paypalSignIn(account, password);
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=developer');
+  const update = await run.prompt('更新密码');
+  await expect(update.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(items);
+  await update.getByRole('button', { name: '保留原密码' }).click();
+  await expect.poll(() => update.isClosed()).toBe(true);
+});
+
+dv('PayPal multi-step TC-001 prompts once on a verification page with a pending resource and advances without a second prompt', async ({ run }) => {
+  const account = 'paypal-multi-marked@example.test';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-slow-verify');
+  await run.page.locator('#username').fill(account);
+  await run.page.locator('#password').fill('valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-slow-verify');
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await run.page.locator('#verify-script').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/signin/activate-web-authn?fixture=multi-slow-verify');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await run.page.locator('#skip').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/myaccount/home?fixture=multi-slow-verify');
+  await expect(run.page.getByRole('heading', { name: 'Account home' })).toBeVisible();
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  run.releaseResource();
+});
+
+dv('PayPal multi-step TC-002 advances through a native verification form redirect with a single unmarked prompt', async ({ run }) => {
+  const account = 'paypal-multi-form@example.test';
+  const password = 'valid-fixture-password';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-form');
+  await scriptFill(run.page, account, password);
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-form');
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  await run.page.locator('input[name=code]').fill('123456');
+  await run.page.locator('#verify').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/myaccount/home?fixture=multi-form');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  const trace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  const codes = trace.events.map((entry) => entry.code);
+  expect(codes).toEqual(expect.arrayContaining(['navigation-form-associated', 'navigation-continuation-associated', 'save-hint-created']));
+  expect(codes).not.toContain('navigation-observed');
+  expect(codes).not.toContain('result-signed-in-signal');
+});
+
+dv('PayPal multi-step TC-001 prompts on an unmarked verification page and saves to the login origin', async ({ run }) => {
+  const account = 'paypal-multi-early@example.test';
+  const password = 'valid-fixture-password';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, account, password);
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  await expect(run.page.getByRole('heading', { name: 'Check your email' })).toBeVisible();
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  const trace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  const codes = trace.events.map((entry) => entry.code);
+  expect(codes).toEqual(expect.arrayContaining([
+    'unmarked-login-staged', 'navigation-form-associated', 'destination-dom-ready', 'save-offer-ready', 'save-hint-created',
+  ]));
+  expect(codes).not.toContain('save-offer-target-unavailable');
+  expect(codes).not.toContain('result-signed-in-signal');
+  expect(codes).not.toContain('result-confirmed');
+  const serialized = JSON.stringify(trace);
+  expect(serialized).not.toContain('paypal.com');
+  expect(serialized).not.toContain(account);
+  expect(serialized).not.toContain(password);
+  await prompt.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(prompt.getByText('已加密保存')).toBeVisible();
+  const { items } = await run.ask({ type: 'items' });
+  const added = items.filter((item) => !before.some((existing) => existing.id === item.id));
+  expect(added).toHaveLength(1);
+  expect(added[0].account).toBe(account);
+  expect((await run.ask({ type: 'detail', itemId: added[0].id })).secret).toMatchObject({ url: paypal, password });
+});
+
+dv('PayPal multi-step TC-001 keeps one unmarked prompt while advancing through verification and passkey guidance', async ({ run }) => {
+  const account = 'paypal-multi-script@example.test';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, account, 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  await expect(run.page.getByRole('heading', { name: 'Check your email' })).toBeVisible();
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  await run.page.locator('#verify-script').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/signin/activate-web-authn?fixture=multi-script');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await run.page.locator('#skip').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/myaccount/home?fixture=multi-script');
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  const trace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  const codes = trace.events.map((entry) => entry.code);
+  expect(codes).toEqual(expect.arrayContaining(['navigation-observed', 'navigation-continuation-associated', 'save-hint-created']));
+  expect(codes).not.toContain('navigation-script-associated');
+  const serialized = JSON.stringify(trace);
+  expect(serialized).not.toContain('paypal.com');
+  expect(serialized).not.toContain(account);
+});
+
+dv('PayPal multi-step TC-001 advances through an interaction-following same-origin script navigation', async ({ run }) => {
+  const account = 'paypal-multi-sync@example.test';
+  const password = 'valid-fixture-password';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-script-sync');
+  await scriptFill(run.page, account, password);
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script-sync');
+  await expect(run.page.getByRole('heading', { name: 'Check your email' })).toBeVisible();
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await run.page.locator('#verify-script').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/signin/activate-web-authn?fixture=multi-script-sync');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await run.page.locator('#skip').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/myaccount/home?fixture=multi-script-sync');
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  const trace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  const codes = trace.events.map((entry) => entry.code);
+  expect(codes).toEqual(expect.arrayContaining([
+    'navigation-observed', 'navigation-continuation-associated', 'save-hint-created',
+  ]));
+  expect(codes).not.toContain('navigation-script-associated');
+  expect(codes).not.toContain('navigation-continuation-origin-unmatched');
+  expect(codes).not.toContain('navigation-continuation-transition-unmatched');
+  const serialized = JSON.stringify(trace);
+  expect(serialized).not.toContain('paypal.com');
+  expect(serialized).not.toContain(account);
+  expect(serialized).not.toContain(password);
+});
+
+dv('PayPal multi-step TC-003 classifies and updates an existing record from the unmarked verification prompt', async ({ run }) => {
+  const account = 'paypal-multi-update@example.test';
+  const oldPassword = 'valid-fixture-password';
+  const newPassword = 'fixture-replacement-password';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, account, oldPassword);
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  const created = await run.prompt(account);
+  await created.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(created.getByText('已加密保存')).toBeVisible();
+  const afterFirst = (await run.ask({ type: 'items' })).items;
+  const saved = afterFirst.filter((item) => item.account === account);
+  expect(saved).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret).toMatchObject({ url: paypal, password: oldPassword });
+  await created.close();
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, account, newPassword);
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  const update = await run.prompt('更新密码');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 2 });
+  await expect(update.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(afterFirst);
+  await update.getByRole('button', { name: '更新密码' }).click();
+  await expect(update.getByText('密码已更新')).toBeVisible();
+  const updated = (await run.ask({ type: 'items' })).items;
+  expect(updated.map((item) => item.id)).toEqual(afterFirst.map((item) => item.id));
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret).toMatchObject({ url: paypal, password: newPassword });
+  expect(updated.length).toBeGreaterThanOrEqual(before.length + 1);
+});
+
+dv('PayPal multi-step TC-003 respects ignore and never-ask preferences on the unmarked verification prompt', async ({ run }) => {
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, 'paypal-multi-ignore@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  const first = await run.prompt('paypal-multi-ignore@example.test');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await first.getByRole('button', { name: '忽略' }).click();
+  await expect.poll(() => first.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, 'paypal-multi-never@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  const second = await run.prompt('paypal-multi-never@example.test');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 2 });
+  await second.getByRole('button', { name: '此站点不再自动询问' }).click();
+  await expect.poll(() => second.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, 'paypal-multi-blocked@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  await expect.poll(() => run.pending()).toBeUndefined();
+  await expect.poll(async () => (await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read()))
+    .events.map((entry) => entry.code)).toContain('save-prompt-suppressed');
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 2 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+});
+
+dv('PayPal multi-step TC-004 discards unrelated navigation from an unmarked verification page', async ({ run }) => {
+  const account = 'paypal-multi-unrelated@example.test';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-home-link');
+  await scriptFill(run.page, account, 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-home-link');
+  await expect(run.page.getByRole('heading', { name: 'Check your email' })).toBeVisible();
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await run.page.getByRole('link', { name: 'Home' }).click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/home');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const trace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  expect(trace.events.map((entry) => entry.code)).toEqual(expect.arrayContaining([
+    'navigation-with-prior-result', 'navigation-association-rejected', 'navigation-continuation-transition-unmatched',
+  ]));
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await expect(run.ask({ type: 'open-pending' })).rejects.toThrow();
+});
+
+dv('PayPal multi-step TC-004 discards browser-initiated and cross-site navigation from a verification page', async ({ run }) => {
+  const before = (await run.ask({ type: 'items' })).items;
+  const resetCalls = () => run.worker.evaluate(() => { globalThis.openCalls = 0; globalThis.fallbackCalls = 0; });
+  await run.loadPayPalAccount('multi-home-link');
+  await scriptFill(run.page, 'paypal-multi-typed@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-home-link');
+  const typedPrompt = await run.prompt('paypal-multi-typed@example.test');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  const cdp = await run.context.newCDPSession(run.page);
+  await cdp.send('Page.navigate', { url: paypal + '/us/home', transitionType: 'typed' });
+  await expect(run.page).toHaveURL(paypal + '/us/home');
+  await expect.poll(() => typedPrompt.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const typedTrace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  expect(typedTrace.events.map((entry) => entry.code)).toEqual(expect.arrayContaining([
+    'navigation-with-prior-result', 'navigation-association-rejected', 'navigation-continuation-transition-unmatched',
+  ]));
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await resetCalls();
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, 'paypal-multi-cross@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  const crossPrompt = await run.prompt('paypal-multi-cross@example.test');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await run.page.goto('https://developer.paypal.com/dashboard/?fixture=cross');
+  await expect.poll(() => crossPrompt.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const crossTrace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  expect(crossTrace.events.map((entry) => entry.code)).toEqual(expect.arrayContaining([
+    'navigation-with-prior-result', 'navigation-association-rejected', 'navigation-continuation-origin-unmatched',
+  ]));
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await resetCalls();
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, 'paypal-multi-back@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  const backPrompt = await run.prompt('paypal-multi-back@example.test');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await run.page.goBack();
+  await expect(run.page).toHaveURL(paypal + '/us/signin?intent=login&fixture=multi-script');
+  await expect.poll(() => backPrompt.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const backTrace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  expect(backTrace.events.map((entry) => entry.code)).toEqual(expect.arrayContaining([
+    'navigation-with-prior-result', 'navigation-association-rejected', 'navigation-continuation-browser-initiated',
+  ]));
+  await run.noPrompt();
   expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
 });
 
-dv('PayPal TC-003 waits through verification and discards cancellation', async ({ run }) => {
-  test.setTimeout(75_000);
-  const account = 'paypal-verification@example.test';
+dv('PayPal multi-step TC-004 does not advance or confirm an unmarked login on a cross-origin destination', async ({ run }) => {
   const before = (await run.ask({ type: 'items' })).items;
-  for (const mode of ['cancel', 'timeout', 'early-timeout', 'failed', 'code-rejected', 'native', 'script', 'early-script']) {
-    const fixture = 'verify-' + mode;
-    await run.loadPayPal(fixture);
-    await run.fill(account, 'valid-fixture-password');
-    await run.submit();
-    await expect(run.page).toHaveURL(paypalVerification + '?fixture=' + fixture);
-    await expect(run.page.locator('[autocomplete="one-time-code"]')).toBeVisible();
-    await expect.poll(() => run.pending()).toMatchObject({
-      destination: { origin: paypal }, completed: !mode.startsWith('early-'),
-    });
-    await run.noPrompt();
-    if (mode === 'cancel') {
-      await run.page.getByRole('button', { name: 'Cancel' }).click();
-    } else if (mode === 'timeout' || mode === 'early-timeout') {
-      await run.page.evaluate(() => document.dispatchEvent(new Event('fixture-verification-expired')));
-    } else {
-      if (mode === 'script') {
-        await run.page.getByRole('button', { name: 'Resend code' }).click();
-        await expect(run.page.getByRole('status')).toHaveText('New code sent');
-        await run.noPrompt();
-      }
-      await run.page.locator('[autocomplete="one-time-code"]').fill('123456');
-      await run.page.getByRole('button', { name: 'Verify code' }).click();
-    }
-    await expect(run.page).toHaveURL(paypalDashboard + '?fixture=' + fixture);
-    if (mode === 'native' || mode.endsWith('script')) {
-      const prompt = await run.prompt(account);
-      await prompt.getByRole('button', { name: '忽略' }).click();
-      await expect.poll(() => prompt.isClosed()).toBe(true);
-    } else {
-      await run.noPrompt();
-      expect((await run.ask({ type: 'items' })).items).toEqual(before);
-    }
-  }
-  expect(await run.calls()).toEqual({ open: 0, fallback: 3 });
-});
-
-dv('PayPal TC-004 rejects manual navigation and unrelated results', async ({ run }) => {
-  const before = (await run.ask({ type: 'items' })).items;
-  await run.loadPayPal('unrelated');
-  await run.fill('paypal-unrelated@example.test', 'valid-fixture-password');
-  await run.page.goto(paypalDashboard + '?fixture=unrelated');
+  await run.loadPayPalAccount('multi-cross');
+  await scriptFill(run.page, 'paypal-multi-cross-origin@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=multi-cross');
+  await expect(run.page.getByRole('heading', { name: 'Developer Dashboard' })).toBeVisible();
   await run.noPrompt();
-  await run.loadPayPal('unrelated');
-  await run.fill('paypal-unrelated@example.test', 'valid-fixture-password');
-  await run.submit();
-  await expect(run.page).toHaveURL(paypalDeveloper + '/unrelated');
+  expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
+  await run.page.keyboard.press('Tab');
+  await run.page.locator('#continue-form').evaluate((button) => button.form.submit());
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=multi-cross&step=form');
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const formTrace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  expect(formTrace.events.map((entry) => entry.code)).toEqual(expect.arrayContaining([
+    'navigation-with-prior-result', 'navigation-association-rejected', 'navigation-continuation-origin-unmatched',
+  ]));
   await run.noPrompt();
   expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
   expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await run.loadPayPalAccount('multi-cross');
+  await scriptFill(run.page, 'paypal-multi-cross-script@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=multi-cross');
+  await expect(run.page.getByRole('heading', { name: 'Developer Dashboard' })).toBeVisible();
+  await run.page.keyboard.press('Tab');
+  await run.page.evaluate((url) => { setTimeout(() => location.replace(url), 0); },
+    paypalDashboard + '?fixture=multi-cross&step=script');
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=multi-cross&step=script');
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const scriptTrace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  const scriptCodes = scriptTrace.events.map((entry) => entry.code);
+  expect(scriptCodes).toEqual(expect.arrayContaining([
+    'navigation-observed', 'navigation-with-prior-result', 'navigation-association-rejected', 'navigation-continuation-origin-unmatched',
+  ]));
+  expect(scriptCodes).not.toContain('navigation-script-associated');
+  expect(scriptCodes).not.toContain('navigation-continuation-associated');
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await run.loadPayPalAccount('multi-cross');
+  await scriptFill(run.page, 'paypal-multi-cross-sync@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=multi-cross');
+  await expect(run.page.getByRole('heading', { name: 'Developer Dashboard' })).toBeVisible();
+  await run.page.keyboard.press('Tab');
+  await run.page.evaluate((url) => { location.replace(url); },
+    paypalDashboard + '?fixture=multi-cross&step=script-sync');
+  await expect(run.page).toHaveURL(paypalDashboard + '?fixture=multi-cross&step=script-sync');
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const syncTrace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  const syncCodes = syncTrace.events.map((entry) => entry.code);
+  expect(syncCodes).toEqual(expect.arrayContaining([
+    'navigation-observed', 'navigation-with-prior-result', 'navigation-association-rejected', 'navigation-continuation-origin-unmatched',
+  ]));
+  expect(syncCodes).not.toContain('navigation-script-associated');
+  expect(syncCodes).not.toContain('navigation-continuation-associated');
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 0 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+});
+
+dv('PayPal multi-step TC-005 withdraws a shown prompt when verification fails', async ({ run }) => {
+  const account = 'paypal-multi-fail-marked@example.test';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-fail');
+  await run.page.locator('#username').fill(account);
+  await run.page.locator('#password').fill('valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-fail');
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await run.page.locator('input[name=code]').fill('000000');
+  await run.page.locator('#verify').click({ noWaitAfter: true });
+  await expect(run.page.getByRole('alert')).toHaveText('Incorrect verification code');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+});
+
+dv('PayPal multi-step TC-005 prompts after retrying a failed verification step', async ({ run }) => {
+  const account = 'paypal-multi-fail-retry@example.test';
+  const password = 'valid-fixture-password';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-fail');
+  await scriptFill(run.page, account, password);
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-fail');
+  const first = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await run.page.locator('input[name=code]').fill('000000');
+  await run.page.locator('#verify').click({ noWaitAfter: true });
+  await expect(run.page.getByRole('alert')).toHaveText('Incorrect verification code');
+  await expect.poll(() => first.isClosed()).toBe(true);
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await run.page.locator('input[name=code]').fill('123456');
+  await run.page.locator('#verify').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/signin/activate-web-authn?fixture=multi-fail');
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 2 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await prompt.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(prompt.getByText('已加密保存')).toBeVisible();
+  const { items } = await run.ask({ type: 'items' });
+  const added = items.filter((item) => !before.some((existing) => existing.id === item.id));
+  expect(added).toHaveLength(1);
+  expect(added[0].account).toBe(account);
+  expect((await run.ask({ type: 'detail', itemId: added[0].id })).secret).toMatchObject({ url: paypal, password });
+});
+
+dv('PayPal multi-step TC-007 traces unmarked multi-step early prompt codes without sensitive page data', async ({ run }) => {
+  const account = 'paypal-multi-trace@example.test';
+  await run.loadPayPalAccount('multi-script');
+  await scriptFill(run.page, account, 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-script');
+  const traceCodes = async () => (await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read()))
+    .events.map((entry) => entry.code);
+  const prompt = await run.prompt(account);
+  await expect.poll(traceCodes).toContain('save-hint-created');
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  await run.page.locator('#verify-script').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/signin/activate-web-authn?fixture=multi-script');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await run.page.locator('#skip').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/myaccount/home?fixture=multi-script');
+  await run.noPrompt();
+  const trace = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  const codes = trace.events.map((entry) => entry.code);
+  expect(codes).toEqual(expect.arrayContaining([
+    'unmarked-login-staged', 'navigation-form-associated', 'result-waiting-document-ready', 'destination-dom-ready',
+    'save-offer-dom-ready', 'save-offer-ready', 'navigation-observed', 'navigation-continuation-associated', 'save-hint-created',
+  ]));
+  expect(codes).not.toContain('save-offer-target-unavailable');
+  expect(codes).not.toContain('result-signed-in-signal');
+  expect(codes).not.toContain('result-confirmed');
+  const serialized = JSON.stringify(trace);
+  expect(serialized).not.toContain('paypal.com');
+  expect(serialized).not.toContain(account);
+  expect(serialized).not.toContain('valid-fixture-password');
+  await run.loadPayPalAccount('multi-home-link');
+  await scriptFill(run.page, 'paypal-multi-trace-reject@example.test', 'valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-home-link');
+  const rejectedPrompt = await run.prompt('paypal-multi-trace-reject@example.test');
+  await run.page.getByRole('link', { name: 'Home' }).click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/home');
+  await expect.poll(() => rejectedPrompt.isClosed()).toBe(true);
+  await expect.poll(() => run.pending()).toBeUndefined();
+  const rejected = await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read());
+  expect(rejected.events.map((entry) => entry.code)).toEqual(expect.arrayContaining([
+    'navigation-with-prior-result', 'navigation-association-rejected', 'navigation-continuation-transition-unmatched',
+  ]));
+  await run.loadPayPalAccount('multi-error');
+  await run.page.locator('#username').fill('paypal-multi-trace-error@example.test');
+  await run.page.locator('#password').fill('valid-fixture-password');
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page.getByRole('alert')).toHaveText('Incorrect verification code');
+  await expect.poll(async () => (await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read()))
+    .events.map((entry) => entry.code)).toContain('save-offer-retry-pending');
+  await run.noPrompt();
+});
+
+dv('PayPal multi-step TC-007 records save-offer early-return codes for deferred checks', async ({ run }) => {
+  const traceCodes = async () => (await run.worker.evaluate(() => globalThis.secretBoxLoginTrace.read()))
+    .events.map((entry) => entry.code);
+  const startWaiting = async (suffix) => {
+    await run.loadPayPalAccount('multi-wait');
+    await run.page.locator('#username').fill('paypal-multi-defer-' + suffix + '@example.test');
+    await run.page.locator('#password').fill('valid-fixture-password');
+    await run.page.locator('#native').click({ noWaitAfter: true });
+    await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-wait');
+    await expect.poll(traceCodes).toContain('save-offer-waiting');
+  };
+  const interrupt = () => run.page.getByRole('heading', { name: 'Check your email' }).click({ noWaitAfter: true });
+  await startWaiting('submitter');
+  await run.worker.evaluate(() => {
+    globalThis.__secretBoxPermissionsContains = chrome.permissions.contains.bind(chrome.permissions);
+    chrome.permissions.contains = (request) => (request?.permissions?.includes('webNavigation')
+      ? Promise.resolve(false) : globalThis.__secretBoxPermissionsContains(request));
+  });
+  await interrupt();
+  await expect.poll(traceCodes).toContain('save-offer-submitter-unavailable');
+  await run.worker.evaluate(() => { chrome.permissions.contains = globalThis.__secretBoxPermissionsContains; });
+  await startWaiting('site');
+  await run.worker.evaluate(() => {
+    const original = chrome.scripting.executeScript.bind(chrome.scripting);
+    globalThis.__secretBoxExecuteScript = original;
+    globalThis.__secretBoxFailExecuteScript = true;
+    chrome.scripting.executeScript = (...args) => (globalThis.__secretBoxFailExecuteScript
+      ? Promise.reject(new Error('fixture scripting unavailable'))
+      : original(...args));
+  });
+  await interrupt();
+  await expect.poll(traceCodes).toContain('save-offer-site-unavailable');
+  await run.worker.evaluate(() => { chrome.scripting.executeScript = globalThis.__secretBoxExecuteScript; });
+  await startWaiting('location');
+  await run.worker.evaluate(() => {
+    globalThis.__secretBoxTabsGet = chrome.tabs.get.bind(chrome.tabs);
+    chrome.tabs.get = async (id) => ({ ...(await globalThis.__secretBoxTabsGet(id)), url: 'https://www.paypal.com/us/myaccount/home?moved=1' });
+  });
+  await interrupt();
+  await expect.poll(traceCodes).toContain('save-offer-location-unavailable');
+  await run.worker.evaluate(() => { chrome.tabs.get = globalThis.__secretBoxTabsGet; });
+  await startWaiting('candidate');
+  const tabId = await run.tabId();
+  await run.worker.evaluate((id) => {
+    globalThis.__secretBoxTabsGet = chrome.tabs.get.bind(chrome.tabs);
+    let triggered = false;
+    chrome.tabs.get = async (tabId, ...rest) => {
+      const tab = await globalThis.__secretBoxTabsGet(tabId, ...rest);
+      if (!triggered) {
+        triggered = true;
+        void chrome.tabs.update(id, { url: 'https://www.paypal.com/us/home' });
+        for (let attempt = 0; attempt < 60; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          const stored = await chrome.storage.session.get('login-navigation:' + id);
+          if (!stored['login-navigation:' + id]) break;
+        }
+      }
+      return tab;
+    };
+  }, tabId);
+  await interrupt();
+  await expect.poll(traceCodes).toContain('save-offer-candidate-changed');
+  await run.worker.evaluate(() => { chrome.tabs.get = globalThis.__secretBoxTabsGet; });
+  await expect.poll(() => run.pending()).toBeUndefined();
+  await run.noPrompt();
+  run.releaseResource();
+});
+
+dv('PayPal multi-step TC-001 prompts for an unmarked login on the verification page before a pending resource', async ({ run }) => {
+  const account = 'paypal-multi-slow-result@example.test';
+  const password = 'valid-fixture-password';
+  const before = (await run.ask({ type: 'items' })).items;
+  await run.loadPayPalAccount('multi-slow-result');
+  await scriptFill(run.page, account, password);
+  await run.page.locator('#native').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/authflow/verify?fixture=multi-slow-result');
+  const prompt = await run.prompt(account);
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  await expect(prompt.getByText(paypal, { exact: true })).toBeVisible();
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  await run.page.locator('#verify-script').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/signin/activate-web-authn?fixture=multi-slow-result');
+  await expect.poll(() => prompt.isClosed()).toBe(true);
+  await run.page.locator('#skip').click({ noWaitAfter: true });
+  await expect(run.page).toHaveURL(paypal + '/us/myaccount/home?fixture=multi-slow-result');
+  await expect(run.page.getByRole('heading', { name: 'Account home' })).toBeVisible();
+  await run.noPrompt();
+  expect(await run.calls()).toEqual({ open: 0, fallback: 1 });
+  expect((await run.ask({ type: 'items' })).items).toEqual(before);
+  run.releaseResource();
 });
 
 dv('DV-001 matches Chrome for immediate and delayed Huawei-style OAuth', async ({ run }) => {

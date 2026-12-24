@@ -18,6 +18,11 @@ const flutterOrigin = 'https://v.mynode.site';
 const matchingOrigins = [flutterOrigin, relatedSource, relatedTarget, 'https://profile.psl-fixture.test', 'https://different.psl-fixture.test',
   'https://profile.psl-fixture.test:444', 'https://second.github.io', 'https://two.alpha.ck', 'https://another.one.alpha.ck', 'https://two.www.ck',
   'https://entry.realm-rank.test', 'https://empty.realm-rank.test', 'https://unmarked.fixture-user.test', 'https://opaque.example.test'];
+const httpOrigin = 'http://plain.fixture.test';
+const httpsPairOrigin = 'https://plain.fixture.test';
+const unprotectedHttpOrigin = 'http://vault.example.test';
+const httpFrameOrigin = 'http://frame.plain.fixture.test';
+const loopbackHttpOrigin = 'http://localhost';
 const master = 'fixture-master-password';
 let extensionDirectory;
 
@@ -30,7 +35,7 @@ const secretFixtures = { alice: 'fixture-A1!', bob: 'fixture-B2!' };
 const scriptLoginFields = '<input id="email" name="email" autocomplete="off"><input type="password" hidden>' +
   '<input id="pwd" name="password" type="password" autocomplete="new-password">';
 
-function loginHtml(style, outcome) {
+function loginHtml(style, outcome, lang) {
   if (style === 'shadow-probe') return '<button id="other">Learn more</button><textarea id="user"></textarea>';
   const next = outcome === 'fail'
     ? 'document.querySelector("#password").setAttribute("aria-invalid","true");' +
@@ -117,6 +122,60 @@ function loginHtml(style, outcome) {
     '<script>async function login(){' + (outcome === 'claim' ? '' : 'await fetch("/api-login",{method:"POST"});') + next + '}</script>';
   if (style === 'native') return '<main><form method="post" action="' + (outcome === 'fail' ? '/login-retry' : '/done') + '">' + fields +
     '<button type="submit" id="login">Log in</button></form>' + extras + '</main>';
+  if (style === 'spanish-widget') return '<main><div id="widget">' +
+    '<label for="user">Usuario</label><input id="user" name="campo_usuario">' +
+    '<label for="password">Contraseña</label><input id="password" type="password" autocomplete="off">' +
+    '<button type="button" id="login">Iniciar sesión</button></div></main><script>' +
+    'document.querySelector("#login").addEventListener("click", async () => {' +
+    'await fetch("/api-login", {method:"POST"});' +
+    'document.querySelector("main").innerHTML = \'<h1>Inicio de sesión correcto</h1><a href="/login">Cerrar sesión</a>\';' +
+    '});</script>';
+  if (style === 'exit-only') return '<main><form id="login-form" method="post" action="/never">' + fields +
+    '<button type="submit" id="login">Log in</button></form></main><script>' +
+    'document.getElementById("login-form").addEventListener("submit", (event) => {' +
+    'event.preventDefault(); document.querySelector("main").innerHTML = \'<h1>Account home</h1><a href="/login">Sign out</a>\'; });</script>';
+  if (style === 'remain') return '<main><form id="login-form" method="post" action="/never">' + fields +
+    '<button type="submit" id="login">Log in</button></form></main><script>' +
+    'document.getElementById("login-form").addEventListener("submit", (event) => event.preventDefault());</script>';
+  if (style === 'exit-failure') return '<main><form id="login-form" method="post" action="/never">' + fields +
+    '<button type="submit" id="login">Log in</button></form></main><script>' +
+    'document.getElementById("login-form").addEventListener("submit", (event) => {' +
+    'event.preventDefault(); document.querySelector("main").innerHTML = \'<h1>Login failed</h1>\'; });</script>';
+  if (style === 'exit-navigate') return '<main><form id="login-form" method="post" action="/never">' + fields +
+    '<button type="submit" id="login">Log in</button></form></main><script>' +
+    'document.getElementById("login-form").addEventListener("submit", (event) => {' +
+    'event.preventDefault(); document.querySelector("main").insertAdjacentHTML("beforeend",' +
+    '\'<a id="continue" href="/outside">Continue browsing</a>\'); });</script>';
+  if (style === 'exit-route-change') return '<main><form id="login-form" method="post" action="/never">' + fields +
+    '<button type="submit" id="login">Log in</button></form></main><script>' +
+    'document.getElementById("login-form").addEventListener("submit", (event) => {' +
+    'event.preventDefault();' +
+    'window.navigation?.updateCurrentEntry?.({ state: { phase: "after-login" } });' +
+    'setTimeout(() => { document.querySelector("main").innerHTML =' +
+    '\'<h1>Account home</h1><a href="/login">Sign out</a>\'; }, 50); });</script>';
+  const localized = {
+    de: ['Benutzername', 'Passwort', 'Anmelden', 'Anmeldung erfolgreich', 'Abmelden'],
+    fr: ["Nom d'utilisateur", 'Mot de passe', 'Se connecter', 'Connexion réussie', 'Se déconnecter'],
+    es: ['Usuario', 'Contraseña', 'Iniciar sesión', 'Inicio de sesión correcto', 'Cerrar sesión'],
+    it: ['Nome utente', 'Password', 'Accedi', 'Accesso riuscito', 'Disconnetti'],
+    nl: ['Gebruikersnaam', 'Wachtwoord', 'Inloggen', 'Succesvol ingelogd', 'Uitloggen'],
+    pt: ['Usuário', 'Senha', 'Entrar', 'Login realizado com sucesso', 'Sair'],
+    zh: ['用户名', '密码', '登录', '登录成功', '退出登录'],
+  }[lang ?? 'de'];
+  if (style === 'localized-widget') return '<main><div id="widget">' +
+    '<label for="user">' + localized[0] + '</label><input id="user" name="campo_usuario">' +
+    '<label for="password">' + localized[1] + '</label><input id="password" type="password" autocomplete="off">' +
+    '<button type="button" id="login">' + localized[2] + '</button></div></main><script>' +
+    'document.querySelector("#login").addEventListener("click", async () => {' +
+    'await fetch("/api-login", {method:"POST"});' +
+    'document.querySelector("main").innerHTML = \'<h1>' + localized[3] + '</h1><a href="/login">' + localized[4] + '</a>\';' +
+    '});</script>';
+  if (style === 'localized-nonlogin') return '<main><div id="widget">' +
+    '<label for="user">' + localized[0] + '</label><input id="user" name="campo_usuario">' +
+    '<input id="password" type="password" autocomplete="off">' +
+    '<button type="button" id="search">Buscar</button>' +
+    '<button type="button" id="signup">Crear cuenta</button>' +
+    '<button type="button" id="forgot">Olvidé mi contraseña</button></div></main>';
   if (style === 'flutter') return '<main><flutter-view><flt-semantics-host><flt-semantics role="group">' +
     fields + '<flt-semantics role="button" id="login" onclick="login()">Log in</flt-semantics>' +
     '</flt-semantics></flt-semantics-host></flutter-view></main>' + script;
@@ -177,9 +236,10 @@ const browserTest = test.extend({
       const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker', { timeout: 15_000 });
       const extension = 'chrome-extension://' + new URL(worker.url()).hostname;
       await worker.evaluate(() => { chrome.action.openPopup = undefined; });
-      await context.route('https://**/*', async (route) => {
+      const fixtureOrigins = [loginOrigin, otherOrigin, appOrigin, httpOrigin, httpsPairOrigin, unprotectedHttpOrigin, httpFrameOrigin, loopbackHttpOrigin, ...matchingOrigins];
+      const routeFixture = async (route) => {
         const url = new URL(route.request().url());
-        if (![loginOrigin, otherOrigin, appOrigin, ...matchingOrigins].includes(url.origin)) return route.abort();
+        if (!fixtureOrigins.includes(url.origin)) return route.abort();
         if (route.request().resourceType() === 'fetch' || route.request().resourceType() === 'xhr') {
           return route.fulfill({ status: url.pathname === '/api-fail' ? 400 : 200, body: '' });
         }
@@ -199,9 +259,11 @@ const browserTest = test.extend({
               'document.querySelector("#pwd").addEventListener("keydown", (event) =>' +
               '{ if (event.key === "Enter") { event.preventDefault(); login() } });</script>'
           : url.pathname === '/login-retry' ? loginHtml('native', 'fail')
-          : loginHtml(url.searchParams.get('style') ?? 'huawei', url.searchParams.get('outcome'));
+          : loginHtml(url.searchParams.get('style') ?? 'huawei', url.searchParams.get('outcome'), url.searchParams.get('lang'));
         await route.fulfill({ contentType: 'text/html; charset=utf-8', body });
-      });
+      };
+      await context.route('https://**/*', routeFixture);
+      await context.route('http://**/*', routeFixture);
       const control = context.pages()[0];
       await control.goto(extension + '/popup.html');
       async function ask(message) {
@@ -271,8 +333,19 @@ const browserTest = test.extend({
           const active = await frame(title);
           return active ? (await active.locator('main').innerText({ timeout: 1500 }).catch(() => '')) : '';
         }, { timeout: 12_000 }).toContain(text);
-        const current = await frame(title);
-        await waitForHintLayout(current);
+        let current;
+        await expect.poll(async () => {
+          current = await frame(title);
+          return current ? current.evaluate(() => {
+            const bounds = document.querySelector('main')?.getBoundingClientRect();
+            return !!bounds && bounds.top >= -1 && bounds.bottom <= innerHeight + 1;
+          }).catch(() => false) : false;
+        }, { timeout: 12_000 }).toBe(true);
+        if (title === saveTitle) {
+          // Give the prompt frame a painted surface before tests click inside it.
+          await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))).catch(() => undefined);
+          await new Promise((resolveDelay) => setTimeout(resolveDelay, 200));
+        }
         return current;
       }
       async function unlock() {
@@ -312,6 +385,33 @@ async function waitForHintLayout(frame) {
     const bounds = document.querySelector('main')?.getBoundingClientRect();
     return !!bounds && bounds.top >= -1 && bounds.bottom <= innerHeight + 1;
   })).toBe(true);
+}
+// After a prompt appears, its iframe may not be composited for a moment, so a coordinate click can
+// fall through without reaching the page; a browser may also replace the panel with a standalone
+// prompt window. Resolve the hint again on every attempt: click first, then activate the focused
+// button with Enter when the prompt has not advanced.
+async function confirmHintAction(run, account, buttonName, doneText) {
+  let attempt = 0;
+  await expect.poll(async () => {
+    for (const candidate of await run.hints(saveTitle)) {
+      const text = await candidate.locator('main').innerText({ timeout: 1000 }).catch(() => '');
+      if (!text.includes(account)) continue;
+      if (text.includes(doneText)) return true;
+      const button = candidate.getByRole('button', { name: buttonName });
+      if (!await button.isEnabled({ timeout: 1000 }).catch(() => false)) continue;
+      attempt++;
+      if (attempt % 2 === 1) {
+        await button.click({ timeout: 1500 }).catch(() => undefined);
+      } else {
+        await button.focus({ timeout: 1000 }).catch(() => undefined);
+        await (candidate.keyboard ?? run.page.keyboard).press('Enter').catch(() => undefined);
+      }
+    }
+    return false;
+  }, { timeout: 25_000 }).toBe(true);
+}
+async function confirmSavedHint(run, account) {
+  await confirmHintAction(run, account, '保存登录信息', '已加密保存');
 }
 async function noSave(run) {
   await expectHintCount(run, saveTitle, 0);
@@ -1708,6 +1808,20 @@ function checkAppleTrace(events) {
     'popup-window-requested', 'popup-window-opened', 'popup-view-started', 'popup-rendered',
     'save-panel-requested', 'save-panel-opened', 'save-panel-inactive',
     'save-prompt-suppressed', 'submission-discarded',
+    'confirmation-failed', 'credentials-duplicate', 'destination-dom-ready', 'login-action-ambiguous',
+    'login-autofill-unmatched', 'login-callback-rejected', 'login-form-unmatched', 'login-group-unmatched',
+    'login-password-empty', 'login-password-fill-confirmed', 'login-password-fill-invalidated', 'login-password-fill-mismatch',
+    'login-password-target-mismatch', 'login-password-unavailable', 'login-reminder-expired', 'login-reminder-superseded',
+    'login-username-ambiguous', 'login-username-empty', 'login-username-fill-confirmed', 'login-username-fill-invalidated',
+    'login-username-fill-mismatch', 'login-username-invalid', 'login-username-unavailable', 'navigation-continuation-browser-initiated',
+    'navigation-continuation-origin-unmatched', 'navigation-continuation-start-unmatched', 'navigation-continuation-transition-unmatched', 'navigation-failed',
+    'navigation-observation-aborted', 'navigation-observation-unsupported', 'parent-reload-result-transferred', 'popup-open-failed',
+    'popup-view-failed', 'renderer-reload-aborted', 'renderer-reload-observed', 'result-signed-in-signal',
+    'result-site-unavailable', 'result-waiting-document-ready', 'save-offer-cancelled', 'save-offer-candidate-changed',
+    'save-offer-dom-ready', 'save-offer-failed', 'save-offer-interruption-rechecked', 'save-offer-link-unproven',
+    'save-offer-location-unavailable', 'save-offer-ready', 'save-offer-retry-pending', 'save-offer-site-unavailable',
+    'save-offer-submitter-unavailable', 'save-offer-target-unavailable', 'submission-document-rejected', 'submission-frame-rejected',
+    'submission-site-rejected', 'submission-storage-failed', 'submission-storage-rejected', 'unmarked-login-staged',
   ]);
   expect(events[0].code).toBe('trace-started');
   for (const event of events) {
@@ -2452,7 +2566,6 @@ browserTest('PARITY-049 recovers an authorized monitor when the first document i
 
   for (const [reason, deniedOrigin] of [
     ['page-monitor-node-permission-missing', appOrigin],
-    ['page-monitor-ancestor-permission-missing', otherOrigin],
     ['page-monitor-binding-required', undefined],
   ]) {
     await test.step(reason, async () => {
@@ -2468,23 +2581,13 @@ browserTest('PARITY-049 recovers an authorized monitor when the first document i
       }
       try {
         await run.page.bringToFront();
-        const inFrame = deniedOrigin === otherOrigin;
-        const url = inFrame ? otherOrigin + '/fixture-login?style=script-login-parent&outcome=permission-denied' : loginUrl;
-        await run.page.goto(url);
+        await run.page.goto(loginUrl);
         await run.worker.evaluate(() => secretBoxLoginTrace.start());
         const trace = () => run.worker.evaluate(() => secretBoxLoginTrace.read().events.map(({ code }) => code));
         await expect.poll(trace).toContain(reason);
-        if (inFrame) {
-          const child = run.page.frameLocator('iframe');
-          await child.locator('#email').fill('unavailable-monitor');
-          await child.locator('#pwd').fill('fixture-unauthorized-password');
-          await child.locator('#dologin').click();
-          await expect(run.page.getByRole('heading', { name: 'Account settings' })).toBeVisible();
-        } else {
-          await run.fill('unavailable-monitor', 'fixture-unauthorized-password');
-          await run.page.locator('#login').click();
-          await expect(run.page).toHaveURL(loginOrigin + '/done');
-        }
+        await run.fill('unavailable-monitor', 'fixture-unauthorized-password');
+        await run.page.locator('#login').click();
+        await expect(run.page).toHaveURL(loginOrigin + '/done');
         expect(await trace()).not.toContain('login-submitted');
         await noSave(run);
       } finally {
@@ -2493,6 +2596,31 @@ browserTest('PARITY-049 recovers an authorized monitor when the first document i
         }
       }
     });
+  }
+});
+
+browserTest('PARITY-049a authorized child frames stay monitored when an ancestor loses host permission', async ({ run }) => {
+  await run.unlock();
+  await run.worker.evaluate((origin) => {
+    const contains = chrome.permissions.contains;
+    globalThis.fixtureRestorePermissions = () => { chrome.permissions.contains = contains; };
+    chrome.permissions.contains = (permissions, ...args) => permissions.origins?.includes(origin + '/*')
+      ? Promise.resolve(false) : contains.call(chrome.permissions, permissions, ...args);
+  }, otherOrigin);
+  try {
+    await run.page.goto(otherOrigin + '/fixture-login?style=script-login-parent&outcome=permission-denied');
+    await run.worker.evaluate(() => secretBoxLoginTrace.start());
+    const trace = () => run.worker.evaluate(() => secretBoxLoginTrace.read().events.map(({ code }) => code));
+    await expect.poll(trace).toContain('page-monitor-site-permission-missing');
+    const child = run.page.frameLocator('iframe');
+    await child.locator('#email').fill('ancestor-permission-monitored');
+    await child.locator('#pwd').fill('fixture-ancestor-password');
+    await child.locator('#dologin').click();
+    await expect(run.page.getByRole('heading', { name: 'Account settings' })).toBeVisible();
+    await expect.poll(trace).toContain('login-submitted');
+    await noSave(run);
+  } finally {
+    await run.worker.evaluate(() => fixtureRestorePermissions());
   }
 });
 
@@ -2678,7 +2806,7 @@ browserTest('DV02 a locked ordinary form requires unlock and explicit confirmati
   await run.page.locator('#login').click();
   await expect(run.page.getByText('Sign out')).toBeVisible();
   await expect.poll(() => run.worker.evaluate(() => secretBoxLoginTrace.read().events.map(({ code }) => code)),
-    { timeout: 12000 }).toContain('result-confirmed');
+    { timeout: 12000 }).toContain('save-offer-ready');
   const hint = await run.waitForHint(saveTitle, 'alice');
   await expectHintCount(run, saveTitle, 1);
   await expect(hint.getByText(loginOrigin, { exact: true })).toBeVisible();
@@ -3654,6 +3782,33 @@ browserTest.describe('Chrome password autofill', () => {
       route.fulfill({ status: route.request().url().includes('fail=1') ? 401 : 200 }));
   }
 
+  async function serveReset(run, origin) {
+    await run.page.route(origin + '/fixture-login*', (route) => route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: '<main role="group"><button id="help">Help</button>' +
+        '<input id="user" name="username" autocomplete="username" required>' +
+        '<input id="password" name="password" type="password" autocomplete="current-password">' +
+        '<button id="login">Sign in</button>' +
+        '<form id="reset-form"><button type="reset" id="reset">Reset</button></form></main><script>' +
+        'document.getElementById("login").onclick=async()=>{const r=await fetch("/auth",{method:"POST"});' +
+        'document.querySelector("main").innerHTML=r.ok?"<h1>Signed in</h1>":"<p role=alert>Login failed</p>"}</script>',
+    }));
+    await run.page.route(origin + '/auth*', (route) => route.fulfill({ status: 200 }));
+  }
+
+  async function serveSingle(run, origin) {
+    await run.page.route(origin + '/fixture-login*', (route) => route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: '<main role="group"><button id="help">Help</button>' +
+        '<input id="user" name="username" autocomplete="username" required>' +
+        '<input id="password" name="password" type="password" autocomplete="current-password">' +
+        '<button id="login">Sign in</button></main><script>' +
+        'document.getElementById("login").onclick=async()=>{const r=await fetch("/auth",{method:"POST"});' +
+        'document.querySelector("main").innerHTML=r.ok?"<h1>Signed in</h1>":"<p role=alert>Login failed</p>"}</script>',
+    }));
+    await run.page.route(origin + '/auth*', (route) => route.fulfill({ status: 200 }));
+  }
+
   async function advanceSplit(run, root, account, password) {
     await expect(root.locator('#password')).not.toBeInViewport();
     await root.locator('#help').click();
@@ -3956,7 +4111,7 @@ browserTest.describe('Chrome password autofill', () => {
     const records = async () => (await run.ask({ type: 'items' })).items;
     const before = await records();
     for (const mode of ['script', 'changed', 'restored', 'rangeRestored', 'rangeCleared', 'cleared', 'moved',
-      'replaced', 'cancelled', 'invalidated', 'expired', 'failure']) {
+      'replaced', 'cancelled', 'invalidated', 'failure']) {
       if (mode === 'changed') await seedNativeAccount(run.context, origin, account, password);
       await run.load(mode === 'failure' ? { origin, fail: '1' } : { origin });
       await run.worker.evaluate(() => secretBoxLoginTrace.start());
@@ -3966,7 +4121,7 @@ browserTest.describe('Chrome password autofill', () => {
         await run.page.locator('#password').evaluate((input) => { input.value = 'synthetic-password'; });
       } else await advanceSplit(run, run.page, account, password);
       await run.page.locator('#finish').evaluate((button) => { button.textContent = 'Sign in'; });
-      if (mode !== 'script') await updateBeforeClick(run.page, '#finish', '#password', mode);
+      if (mode !== 'script' && mode !== 'failure') await updateBeforeClick(run.page, '#finish', '#password', mode);
       if (mode === 'cancelled' || mode === 'invalidated') {
         const box = await run.page.locator('#finish').boundingBox();
         await run.page.mouse.move(box.x + 3, box.y + 3);
@@ -3981,8 +4136,7 @@ browserTest.describe('Chrome password autofill', () => {
           await run.unlock();
         }
       }
-      if (mode === 'expired') await run.page.locator('#finish').click({ delay: 2200 });
-      else await run.page.locator('#finish').click();
+      await run.page.locator('#finish').click();
       await expect(run.page.getByText(mode === 'failure' ? 'Login failed' : 'Signed in')).toBeVisible();
       await noSave(run);
       expect(run.saveFrames.size).toBe(0);
@@ -4001,6 +4155,109 @@ browserTest.describe('Chrome password autofill', () => {
         expect(await run.tracked()).toBeUndefined();
       }
     }
+  });
+
+  browserTest('EV04 native fill evidence survives beyond the former 2s button window', async ({ run }) => {
+    test.setTimeout(60_000);
+    const origin = 'https://native-evidence.test', account = 'delayed-native-evidence', password = 'fixture-delayed-evidence';
+    await run.unlock();
+    await seedNativeAccount(run.context, origin, account, password);
+    await serveSingle(run, origin);
+    await run.load({ origin });
+    await run.worker.evaluate(() => secretBoxLoginTrace.start());
+    await run.page.locator('#help').click();
+    await expect(run.page.locator('#user')).toHaveValue(account);
+    await expect(run.page.locator('#password')).toHaveValue(password);
+    expect(await run.page.locator('#password').evaluate((input) => input.matches(':autofill'))).toBe(true);
+    await updateBeforeClick(run.page, '#login', '#password', 'same');
+    await run.page.locator('#login').click({ delay: 2200 });
+    await expect(run.page.getByText('Signed in')).toBeVisible();
+    expect(await run.page.evaluate(() => JSON.parse(document.body.dataset.probe)))
+      .toMatchObject({ nativeBefore: 'true', sameValue: 'true', atClick: 'false' });
+    const hint = await run.waitForHint(saveTitle, account);
+    await expectHintCount(run, saveTitle, 1);
+    await confirmSavedHint(run, account);
+    const saved = (await run.ask({ type: 'items' })).items.filter((item) => item.account === account);
+    expect(saved).toHaveLength(1);
+    expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret).toMatchObject({ url: origin, password });
+    expect(await run.worker.evaluate(() => secretBoxLoginTrace.read().events.map(({ code }) => code)))
+      .toEqual(expect.arrayContaining(['login-password-fill-confirmed', 'login-submitted']));
+  });
+
+  browserTest('EV06 form reset invalidates recorded native fill evidence', async ({ run }) => {
+    test.setTimeout(60_000);
+    const origin = 'https://native-reset.test', account = 'reset-native-evidence', password = 'fixture-reset-evidence';
+    await run.unlock();
+    await seedNativeAccount(run.context, origin, account, password);
+    await serveReset(run, origin);
+    await run.load({ origin });
+    await run.worker.evaluate(() => secretBoxLoginTrace.start());
+    await run.page.locator('#help').click();
+    await expect(run.page.locator('#user')).toHaveValue(account);
+    await expect(run.page.locator('#password')).toHaveValue(password);
+    expect(await run.page.locator('#password').evaluate((input) => input.matches(':autofill'))).toBe(true);
+    await run.page.evaluate(([account, password]) => {
+      const user = document.getElementById('user');
+      const pass = document.getElementById('password');
+      user.setAttribute('value', account);
+      pass.setAttribute('value', password);
+      user.setAttribute('form', 'reset-form');
+      pass.setAttribute('form', 'reset-form');
+      const before = pass.value;
+      pass.value = before;
+      pass.setRangeText(before, 0, before.length, 'preserve');
+    }, [account, password]);
+    await expect.poll(() => run.page.locator('#password').evaluate((input) => input.matches(':autofill'))).toBe(false);
+    await run.page.locator('#reset').click();
+    await expect(run.page.locator('#user')).toHaveValue(account);
+    await expect(run.page.locator('#password')).toHaveValue(password);
+    await run.page.waitForTimeout(150);
+    await run.page.evaluate(() => {
+      const user = document.getElementById('user');
+      const pass = document.getElementById('password');
+      user.removeAttribute('form');
+      pass.removeAttribute('form');
+      if (pass.matches(':autofill')) {
+        const before = pass.value;
+        pass.value = before;
+        pass.setRangeText(before, 0, before.length, 'preserve');
+      }
+    });
+    await run.page.waitForTimeout(100);
+    await expect.poll(() => run.page.locator('#password').evaluate((input) => input.matches(':autofill'))).toBe(false);
+    await run.page.locator('#password').press('Enter');
+    await run.page.waitForTimeout(700);
+    await noSave(run);
+    const codes = await run.worker.evaluate(() => secretBoxLoginTrace.read().events.map(({ code }) => code));
+    expect(codes).toContain('login-password-fill-invalidated');
+    expect(codes).not.toContain('login-password-fill-confirmed');
+    expect(codes).not.toContain('login-submitted');
+    expect((await run.ask({ type: 'items' })).items.filter((item) => item.account === account)).toHaveLength(0);
+  });
+
+  browserTest('EV05 a same-document route change invalidates native fill evidence', async ({ run }) => {
+    test.setTimeout(60_000);
+    const origin = 'https://native-evidence.test', account = 'route-native-evidence', password = 'fixture-route-evidence';
+    await run.unlock();
+    await seedNativeAccount(run.context, origin, account, password);
+    await serveSingle(run, origin);
+    await run.load({ origin });
+    await run.worker.evaluate(() => secretBoxLoginTrace.start());
+    await run.page.locator('#help').click();
+    await expect(run.page.locator('#user')).toHaveValue(account);
+    expect(await run.page.locator('#password').evaluate((input) => input.matches(':autofill'))).toBe(true);
+    await run.page.locator('#password').evaluate((input) => {
+      const before = input.value;
+      input.value = before;
+      input.setRangeText(before, 0, before.length, 'preserve');
+    });
+    await expect.poll(() => run.page.locator('#password').evaluate((input) => input.matches(':autofill'))).toBe(false);
+    await run.page.evaluate(() => history.pushState({}, '', '/relocated-route'));
+    await run.page.waitForTimeout(100);
+    await run.page.locator('#login').click();
+    await expect(run.page.getByText('Signed in')).toBeVisible();
+    await noSave(run);
+    expect((await run.ask({ type: 'items' })).items.filter((item) => item.account === account)).toHaveLength(0);
   });
 
   async function pairedLogin(run, origin, account, password, keepMarker) {
@@ -5302,12 +5559,13 @@ browserTest('PARITY-012 authorized cross-origin frame fills and saves in its own
   await expect(save.getByText('已加密保存')).toBeVisible();
 });
 
-browserTest('PARITY-013 excluded parents cannot expose a candidate or fill a child', async ({ run }) => {
+browserTest('PARITY-013 authorized child frames are monitored under excluded parents while fill still requires same-origin ancestors', async ({ run }) => {
   await run.unlock();
   await run.page.goto(appOrigin + '/frame-root?style=parent');
   const child = run.page.frameLocator('iframe[title=first]');
-  await child.locator('#user').click();
-  await expectHintCount(run, accountsTitle, 0);
+  await child.locator('#user').press('ArrowDown');
+  await run.waitForHint(accountsTitle, 'Alice personal');
+  await expectHintCount(run, accountsTitle, 1);
   await expect(child.locator('#password')).toHaveValue('');
   await run.load({ style: 'parent', origin: otherOrigin });
   await run.ask({ type: 'lock' });
@@ -7061,4 +7319,495 @@ browserTest('SN08 writes update the snapshot immediately and version checks stay
   await run.ask({ type: 'state', captureTarget: true });
   await expect.poll(async () => (await fixtureCounts(run)).storage.readPointerHead).toBeGreaterThan(saved.storage.readPointerHead);
   expect((await fixtureCounts(run)).storage.listPasswordMetadata).toBe(saved.storage.listPasswordMetadata);
+});
+
+
+browserTest('UX-01 multilingual action, field and result labels recognize a Spanish login widget', async ({ run }) => {
+  await run.unlock();
+  await run.load({ style: 'spanish-widget', origin: loginOrigin });
+  await run.fill('usuario-uno', 'clave-fixture-1');
+  await run.page.locator('#login').click();
+  await expect(run.page.locator('h1')).toHaveText('Inicio de sesión correcto');
+  const save = await run.waitForHint(saveTitle, 'usuario-uno');
+  await expectHintCount(run, saveTitle, 1);
+  await confirmSavedHint(run, 'usuario-uno');
+  const saved = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'usuario-uno');
+  expect(saved).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret)
+    .toMatchObject({ url: loginOrigin, password: 'clave-fixture-1' });
+});
+
+browserTest('UX-02 multilingual failure and unrelated status texts are not treated as login results', async ({ run }) => {
+  await run.unlock();
+  const failures = [
+    ['fr', 'Échec de la connexion'],
+    ['de', 'Anmeldung fehlgeschlagen'],
+    ['es', 'Contraseña incorrecta'],
+    ['it', 'Accesso non riuscito'],
+    ['nl', 'Inloggen mislukt'],
+    ['pt', 'Falha no login'],
+  ];
+  for (const [lang, text] of failures) {
+    await run.page.route(loginOrigin + '/done', (route) => route.fulfill({
+      contentType: 'text/html; charset=utf-8', body: '<main><h1>' + text + '</h1></main>' }));
+    await run.load({ style: 'native' });
+    const account = 'failure-' + lang;
+    await run.fill(account, 'failure-secret-' + lang);
+    await run.page.locator('#login').click();
+    await expect(run.page).toHaveURL(loginOrigin + '/done');
+    await expect(run.page.locator('h1')).toHaveText(text);
+    await run.page.waitForTimeout(900);
+    await noSave(run);
+    expect((await run.ask({ type: 'items' })).items.some(({ account: saved }) => saved === account)).toBe(false);
+  }
+});
+
+browserTest('UX-03 a trusted field-group exit with no request or navigation evidence offers a save prompt', async ({ run }) => {
+  await run.unlock();
+  await run.load({ style: 'exit-only' });
+  await run.fill('exit-user', 'exit-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page.locator('h1')).toHaveText('Account home');
+  const save = await run.waitForHint(saveTitle, 'exit-user');
+  await expectHintCount(run, saveTitle, 1);
+  await confirmSavedHint(run, 'exit-user');
+  const saved = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'exit-user');
+  expect(saved).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret)
+    .toMatchObject({ url: loginOrigin, password: 'exit-secret' });
+
+  await run.load({ style: 'remain' });
+  await run.fill('remain-user', 'remain-secret');
+  await run.page.locator('#login').click();
+  await run.page.waitForTimeout(1500);
+  await noSave(run);
+  expect((await run.ask({ type: 'items' })).items.some(({ account }) => account === 'remain-user')).toBe(false);
+
+  await run.load({ style: 'exit-failure' });
+  await run.fill('failure-exit-user', 'failure-exit-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page.locator('h1')).toHaveText('Login failed');
+  await run.page.waitForTimeout(1500);
+  await noSave(run);
+  expect((await run.ask({ type: 'items' })).items.some(({ account }) => account === 'failure-exit-user')).toBe(false);
+
+  await run.load({ style: 'exit-navigate' });
+  await run.fill('navigate-exit-user', 'navigate-exit-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page.locator('#continue')).toBeVisible();
+  await run.page.locator('#continue').click();
+  await expect(run.page.locator('h1')).toHaveText('Other page');
+  await run.page.waitForTimeout(1500);
+  await noSave(run);
+  expect((await run.ask({ type: 'items' })).items.some(({ account }) => account === 'navigate-exit-user')).toBe(false);
+
+  await run.load({ style: 'exit-route-change' });
+  await run.fill('route-change-user', 'route-change-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page.locator('h1')).toHaveText('Account home');
+  await run.page.waitForTimeout(1500);
+  await noSave(run);
+  expect((await run.ask({ type: 'items' })).items.some(({ account }) => account === 'route-change-user')).toBe(false);
+
+  await run.load({ style: 'native' });
+  await run.fill('draft-exit-user', 'draft-exit-secret');
+  await expect.poll(() => run.tracked()).toMatchObject({ input: true, staged: true });
+  await run.page.locator('main').evaluate((main) => main.remove());
+  await noSave(run);
+  expect((await run.ask({ type: 'items' })).items.some(({ account }) => account === 'draft-exit-user')).toBe(false);
+
+  await run.load({ style: 'exit-only' });
+  await run.fill('timeout-exit-user', 'timeout-exit-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page.locator('h1')).toHaveText('Account home');
+  await run.waitForHint(saveTitle, 'timeout-exit-user');
+  await expectHintCount(run, saveTitle, 1);
+  const pending = await run.tracked();
+  expect(pending?.submittedAt).toEqual(expect.any(Number));
+  const switchTabs = () => run.worker.evaluate(async (loginUrl) => {
+    const tabs = await chrome.tabs.query({});
+    const target = tabs.find(({ url }) => url === loginUrl);
+    const other = tabs.find(({ id }) => id !== target?.id);
+    if (!target || !other) throw new Error('Missing tabs for activation');
+    await chrome.tabs.update(other.id, { active: true });
+    await chrome.tabs.update(target.id, { active: true });
+  }, run.page.url());
+  await switchTabs();
+  await expect.poll(async () => (await run.hints(saveTitle)).length).toBe(1);
+  await run.worker.evaluate((time) => {
+    globalThis.__realDateNow = Date.now;
+    Date.now = () => time;
+  }, pending.submittedAt + 121_000);
+  try {
+    await switchTabs();
+    await expect.poll(async () => (await run.hints(saveTitle)).length, { timeout: 5000 }).toBe(0);
+  } finally {
+    await run.worker.evaluate(() => {
+      if (globalThis.__realDateNow) Date.now = globalThis.__realDateNow;
+    });
+  }
+  expect((await run.ask({ type: 'items' })).items.some(({ account }) => account === 'timeout-exit-user')).toBe(false);
+});
+
+browserTest('UX-04 an authorized cross-origin login iframe is monitored under an unauthorized ancestor page', async ({ run }) => {
+  await run.unlock();
+  await run.page.route(appOrigin + '/frame-top', (route) => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: '<main><iframe title="Login" width="480" height="320" src="' + loginOrigin + '/frame-login"></iframe></main>' }));
+  await run.page.goto(appOrigin + '/frame-top');
+  const frame = run.page.frameLocator('iframe[title="Login"]');
+  await expect(frame.locator('#user')).toBeVisible();
+  await frame.locator('#user').fill('frame-user');
+  await frame.locator('#password').fill('frame-secret');
+  await frame.locator('#password').press('Escape');
+  await run.page.bringToFront();
+  await run.worker.evaluate(async () => {
+    const tabs = await chrome.tabs.query({});
+    const tab = tabs.find(({ url }) => url === 'https://vault.example.test/frame-top');
+    if (!tab) throw new Error('Missing fixture login tab');
+    await chrome.tabs.update(tab.id, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+  });
+  await frame.locator('#login').click();
+  await expect(frame.locator('h1')).toHaveText('Account home');
+  // The top page is not an authorized site, so the panel may fall back to a prompt window.
+  let savedHintText = '';
+  await expect.poll(async () => {
+    for (const candidate of await run.hints(saveTitle)) {
+      const text = await candidate.locator('main').innerText({ timeout: 1000 }).catch(() => '');
+      if (!text.includes('frame-user')) continue;
+      if (!text.includes('已加密保存')) {
+        await candidate.getByRole('button', { name: '保存登录信息' }).click({ timeout: 2000 }).catch(() => undefined);
+      }
+      savedHintText = await candidate.locator('main').innerText({ timeout: 1000 }).catch(() => '');
+      if (savedHintText.includes('已加密保存')) return true;
+    }
+    return false;
+  }, { timeout: 25_000 }).toBe(true);
+  expect(savedHintText).toContain(loginOrigin);
+  const saved = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'frame-user');
+  expect(saved).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret)
+    .toMatchObject({ url: loginOrigin, password: 'frame-secret' });
+});
+
+browserTest('UX-05 layout changes hide the anchored field without DOM attribute mutations and close the hint', async ({ run }) => {
+  await run.unlock();
+  await run.page.route('**/CAS/portal/loginAuth.html*', (route) => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: loginHtml('native').replace('<main>',
+      '<style>@media (max-width: 700px) { #password { display: none !important; } }</style><main>') }));
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const hint = await run.waitForHint(accountsTitle, 'alice');
+  await expectHintCount(run, accountsTitle, 1);
+  await run.page.setViewportSize({ width: 600, height: 768 });
+  await expect.poll(async () => (await run.hints(accountsTitle)).length).toBe(0);
+  await run.page.setViewportSize({ width: 1024, height: 768 });
+  await run.page.locator('#password').press('ArrowDown');
+  await run.waitForHint(accountsTitle, 'alice');
+});
+
+browserTest('UX-06 HTTP pages are monitored and save a credential to their own origin', async ({ run }) => {
+  await run.unlock();
+  await run.load({ style: 'native', origin: httpOrigin });
+  await run.fill('http-user', 'http-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page).toHaveURL(httpOrigin + '/done');
+  const save = await run.waitForHint(saveTitle, 'http-user');
+  await expect(save.getByText(httpOrigin, { exact: true })).toBeVisible();
+  await confirmSavedHint(run, 'http-user');
+  const saved = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'http-user');
+  expect(saved).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret)
+    .toMatchObject({ url: httpOrigin, password: 'http-secret' });
+
+  await run.load({ style: 'native', origin: httpOrigin });
+  await run.fill('http-user', 'http-updated-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page).toHaveURL(httpOrigin + '/done');
+  const update = await run.waitForHint(saveTitle, '更新密码');
+  await expect(update.getByText(httpOrigin, { exact: true })).toBeVisible();
+  await confirmHintAction(run, 'http-user', '更新密码', '密码已更新');
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret)
+    .toMatchObject({ url: httpOrigin, password: 'http-updated-secret' });
+});
+
+browserTest('UX-07 HTTP and HTTPS origins on the same host keep separate credentials', async ({ run }) => {
+  await run.unlock();
+  await run.load({ style: 'native', origin: httpOrigin });
+  await run.fill('scheme-user', 'scheme-http-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page).toHaveURL(httpOrigin + '/done');
+  const httpHint = await run.waitForHint(saveTitle, 'scheme-user');
+  await confirmSavedHint(run, 'scheme-user');
+
+  await run.load({ style: 'native', origin: httpsPairOrigin });
+  await run.fill('scheme-user', 'scheme-https-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page).toHaveURL(httpsPairOrigin + '/done');
+  const httpsHint = await run.waitForHint(saveTitle, 'scheme-user');
+  await expect(httpsHint.getByRole('button', { name: '保存登录信息' })).toBeVisible();
+  await expect(httpsHint.getByRole('button', { name: '更新密码' })).toHaveCount(0);
+  await expect(httpsHint.getByText(httpsPairOrigin, { exact: true })).toBeVisible();
+  await confirmSavedHint(run, 'scheme-user');
+  const saved = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'scheme-user');
+  expect(saved).toHaveLength(2);
+  const urls = [];
+  for (const item of saved) {
+    const { secret } = await run.ask({ type: 'detail', itemId: item.id });
+    urls.push(secret.url);
+    expect(secret.password).toBe(secret.url === httpOrigin ? 'scheme-http-secret' : 'scheme-https-secret');
+  }
+  expect(new Set(urls)).toEqual(new Set([httpOrigin, httpsPairOrigin]));
+});
+
+browserTest('UX-08 multilingual widgets and non-login controls recognize localized actions, fields and status texts', async ({ run }) => {
+  await run.unlock();
+  const languages = [
+    ['de', 'Anmeldung erfolgreich'],
+    ['fr', 'Connexion réussie'],
+    ['es', 'Inicio de sesión correcto'],
+    ['it', 'Accesso riuscito'],
+    ['nl', 'Succesvol ingelogd'],
+    ['pt', 'Login realizado com sucesso'],
+    ['zh', '登录成功'],
+  ];
+  for (const [lang, success] of languages) {
+    await run.load({ style: 'localized-widget', lang });
+    const account = 'multi-' + lang;
+    await run.fill(account, 'multi-secret-' + lang);
+    await run.page.locator('#login').click();
+    await expect(run.page.locator('h1')).toHaveText(success);
+    const save = await run.waitForHint(saveTitle, account);
+    await expectHintCount(run, saveTitle, 1);
+    await expect(save.getByText(loginOrigin, { exact: true })).toBeVisible();
+    await save.getByRole('button', { name: '忽略' }).click();
+    await expect.poll(async () => (await run.hints(saveTitle)).length).toBe(0);
+  }
+  await run.load({ style: 'localized-nonlogin' });
+  await run.fill('nonlogin-user', 'nonlogin-secret');
+  for (const [id, text] of [['#search', 'Buscar'], ['#signup', 'Crear cuenta'], ['#forgot', 'Olvidé mi contraseña']]) {
+    expect(await run.page.locator(id).innerText()).toBe(text);
+    await run.page.locator(id).click();
+  }
+  await run.page.waitForTimeout(600);
+  await noSave(run);
+  expect((await run.ask({ type: 'items' })).items.some(({ account }) => account === 'nonlogin-user')).toBe(false);
+});
+
+browserTest('UX-09 an authorized HTTP login iframe under an HTTP top page saves to its own origin', async ({ run }) => {
+  await run.unlock();
+  await run.page.route(httpOrigin + '/http-frame-top', (route) => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: '<main><iframe title="Login" width="480" height="320" src="' + httpFrameOrigin + '/fixture-login?style=native"></iframe></main>' }));
+  await run.page.goto(httpOrigin + '/http-frame-top');
+  const frame = run.page.frameLocator('iframe[title="Login"]');
+  await expect(frame.locator('#user')).toBeVisible();
+  await frame.locator('#user').fill('http-frame-user');
+  await frame.locator('#password').fill('http-frame-secret');
+  await frame.locator('#password').press('Escape');
+  await run.page.bringToFront();
+  await run.worker.evaluate(async () => {
+    const tabs = await chrome.tabs.query({});
+    const tab = tabs.find(({ url }) => url === 'http://plain.fixture.test/http-frame-top');
+    if (!tab) throw new Error('Missing fixture login tab');
+    await chrome.tabs.update(tab.id, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+  });
+  await frame.locator('#login').click();
+  await expect(frame.locator('h1')).toHaveText('Account home');
+  const save = await run.waitForHint(saveTitle, 'http-frame-user');
+  await expect(save.getByText(httpFrameOrigin, { exact: true })).toBeVisible();
+  await confirmSavedHint(run, 'http-frame-user');
+  const saved = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'http-frame-user');
+  expect(saved).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret)
+    .toMatchObject({ url: httpFrameOrigin, password: 'http-frame-secret' });
+});
+
+browserTest('UX-10 unauthorized or unprotected source frames are not monitored', async ({ run }) => {
+  await run.unlock();
+  for (const [name, sourceOrigin, revoke] of [['unauthorized', otherOrigin, true], ['unprotected', unprotectedHttpOrigin, false]]) {
+    const topOrigin = name === 'unprotected' ? httpOrigin : loginOrigin;
+    await run.page.route(topOrigin + '/source-top-' + name, (route) => route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: '<main><iframe title="Login" width="480" height="320" src="' + sourceOrigin + '/fixture-login?style=native"></iframe></main>' }));
+    if (revoke) {
+      await run.worker.evaluate((origin) => {
+        const contains = chrome.permissions.contains;
+        globalThis.fixtureRestorePermissions = () => { chrome.permissions.contains = contains; };
+        chrome.permissions.contains = (permissions, ...args) => permissions.origins?.includes(origin + '/*')
+          ? Promise.resolve(false) : contains.call(chrome.permissions, permissions, ...args);
+      }, sourceOrigin);
+    }
+    try {
+      await run.page.goto((name === 'unprotected' ? httpOrigin : loginOrigin) + '/source-top-' + name);
+      const frame = run.page.frameLocator('iframe[title="Login"]');
+      await expect(frame.locator('#user')).toBeVisible();
+      await frame.locator('#user').fill('blocked-' + name);
+      await frame.locator('#password').fill('blocked-secret-' + name);
+      await frame.locator('#login').click();
+      await expect(frame.locator('h1')).toHaveText('Account home');
+      await run.page.waitForTimeout(1000);
+      await noSave(run);
+      expect((await run.ask({ type: 'items' })).items.some(({ account }) => account === 'blocked-' + name)).toBe(false);
+    } finally {
+      if (revoke) await run.worker.evaluate(() => fixtureRestorePermissions());
+    }
+  }
+});
+
+browserTest('UX-11 HTTP and HTTPS accounts do not suggest or fill each other across schemes', async ({ run }) => {
+  await run.unlock();
+  await run.load({ style: 'native', origin: httpsPairOrigin });
+  await run.fill('https-only-account', 'https-only-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page).toHaveURL(httpsPairOrigin + '/done');
+  await confirmSavedHint(run, 'https-only-account');
+
+  await run.load({ style: 'native', origin: httpOrigin });
+  await expect(run.page.locator('#user')).toHaveValue('');
+  await expect(run.page.locator('#password')).toHaveValue('');
+  await run.page.locator('#user').click();
+  await run.page.waitForTimeout(500);
+  await expect(run.page.locator('#user')).toHaveValue('');
+  await expect(run.page.locator('#password')).toHaveValue('');
+  await run.page.locator('#password').press('ArrowDown');
+  await run.page.waitForTimeout(700);
+  for (const hint of await run.hints(accountsTitle)) {
+    const text = await hint.locator('main').innerText({ timeout: 1000 }).catch(() => '');
+    expect(text).not.toContain('https-only-account');
+  }
+  await run.page.keyboard.press('Escape');
+  await run.fill('http-only-account', 'http-only-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page).toHaveURL(httpOrigin + '/done');
+  await confirmSavedHint(run, 'http-only-account');
+
+  await run.load({ style: 'native', origin: httpsPairOrigin });
+  await expect(run.page.locator('#user')).toHaveValue('');
+  await expect(run.page.locator('#password')).toHaveValue('');
+  await run.page.locator('#password').press('ArrowDown');
+  const httpsList = await run.waitForHint(accountsTitle, 'https-only-account');
+  const httpsText = await httpsList.locator('main').innerText();
+  expect(httpsText).not.toContain('http-only-account');
+  await httpsList.getByRole('button', { name: '关闭' }).click();
+  await run.page.locator('#user').click();
+  await expect(run.page.locator('#user')).toHaveValue('https-only-account');
+  expect(await run.page.locator('#password').inputValue()).not.toBe('http-only-secret');
+
+  await run.load({ style: 'native', origin: httpOrigin });
+  await run.page.locator('#password').press('ArrowDown');
+  const httpList = await run.waitForHint(accountsTitle, 'http-only-account');
+  const httpText = await httpList.locator('main').innerText();
+  expect(httpText).not.toContain('https-only-account');
+});
+
+browserTest('UX-12 visibility rechecks keep hints on scroll or unrelated resize and close them when fields hide', async ({ run }) => {
+  await run.unlock();
+  await run.page.route('**/CAS/portal/loginAuth.html*', (route) => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: '<style>@media (max-width: 700px) { #wrap { display: none !important; } }</style>' +
+      '<main><div id="wrap"><form method="post" action="/done">' + fields +
+      '<button type="submit" id="login">Log in</button></form></div><div style="height: 1800px"></div></main>' }));
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  await run.waitForHint(accountsTitle, 'alice');
+  await expectHintCount(run, accountsTitle, 1);
+  await run.page.evaluate(() => window.scrollBy(0, 20));
+  await run.page.waitForTimeout(1200);
+  await expect.poll(async () => (await run.hints(accountsTitle)).length).toBe(1);
+  await run.page.setViewportSize({ width: 960, height: 720 });
+  await run.page.waitForTimeout(1200);
+  await expect.poll(async () => (await run.hints(accountsTitle)).length).toBe(1);
+  await run.page.setViewportSize({ width: 600, height: 768 });
+  await expect.poll(async () => (await run.hints(accountsTitle)).length).toBe(0);
+  await run.page.setViewportSize({ width: 1024, height: 768 });
+  await run.page.locator('#password').press('ArrowDown');
+  await run.waitForHint(accountsTitle, 'alice');
+});
+
+browserTest('UX-13 an authorized HTTPS login iframe is monitored under an HTTP top page', async ({ run }) => {
+  await run.unlock();
+  await run.page.route(httpOrigin + '/https-frame-top', (route) => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: '<main><iframe title="Login" width="480" height="320" src="' + loginOrigin + '/frame-login"></iframe></main>' }));
+  await run.page.goto(httpOrigin + '/https-frame-top');
+  const frame = run.page.frameLocator('iframe[title="Login"]');
+  await expect(frame.locator('#user')).toBeVisible();
+  await frame.locator('#user').fill('https-frame-user');
+  await frame.locator('#password').fill('https-frame-secret');
+  await frame.locator('#password').press('Escape');
+  await run.page.bringToFront();
+  await run.worker.evaluate(async () => {
+    const tabs = await chrome.tabs.query({});
+    const tab = tabs.find(({ url }) => url === 'http://plain.fixture.test/https-frame-top');
+    if (!tab) throw new Error('Missing fixture login tab');
+    await chrome.tabs.update(tab.id, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+  });
+  await frame.locator('#login').click();
+  await expect(frame.locator('h1')).toHaveText('Account home');
+  const save = await run.waitForHint(saveTitle, 'https-frame-user');
+  await expect(save.getByText(loginOrigin, { exact: true })).toBeVisible();
+  await confirmSavedHint(run, 'https-frame-user');
+  const saved = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'https-frame-user');
+  expect(saved).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret)
+    .toMatchObject({ url: loginOrigin, password: 'https-frame-secret' });
+});
+
+browserTest('UX-14 an authorized loopback HTTP login iframe is monitored inside an HTTPS top page', async ({ run }) => {
+  await run.unlock();
+  await run.page.route(loginOrigin + '/loopback-frame-top', (route) => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: '<main><iframe title="Login" width="480" height="320" src="' + loopbackHttpOrigin + '/fixture-login?style=native"></iframe></main>' }));
+  await run.page.goto(loginOrigin + '/loopback-frame-top');
+  const frame = run.page.frameLocator('iframe[title="Login"]');
+  await expect(frame.locator('#user')).toBeVisible();
+  await frame.locator('#user').fill('loopback-frame-user');
+  await frame.locator('#password').fill('loopback-frame-secret');
+  await frame.locator('#password').press('Escape');
+  await run.page.bringToFront();
+  await run.worker.evaluate(async () => {
+    const tabs = await chrome.tabs.query({});
+    const tab = tabs.find(({ url }) => url === 'https://id1.cloud.huawei.com/loopback-frame-top');
+    if (!tab) throw new Error('Missing fixture login tab');
+    await chrome.tabs.update(tab.id, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+  });
+  await frame.locator('#login').click();
+  await expect(frame.locator('h1')).toHaveText('Account home');
+  const save = await run.waitForHint(saveTitle, 'loopback-frame-user');
+  await expect(save.getByText(loopbackHttpOrigin, { exact: true })).toBeVisible();
+  await confirmSavedHint(run, 'loopback-frame-user');
+  const saved = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'loopback-frame-user');
+  expect(saved).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: saved[0].id })).secret)
+    .toMatchObject({ url: loopbackHttpOrigin, password: 'loopback-frame-secret' });
+});
+
+browserTest('UX-15 HTTPS-stored credentials offer a new save on an HTTP login of the same account', async ({ run }) => {
+  await run.unlock();
+  await run.load({ style: 'native', origin: httpsPairOrigin });
+  await run.fill('reverse-user', 'https-reverse-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page).toHaveURL(httpsPairOrigin + '/done');
+  await confirmSavedHint(run, 'reverse-user');
+  await run.load({ style: 'native', origin: httpOrigin });
+  await run.fill('reverse-user', 'http-reverse-secret');
+  await run.page.locator('#login').click();
+  await expect(run.page).toHaveURL(httpOrigin + '/done');
+  const save = await run.waitForHint(saveTitle, 'reverse-user');
+  await expect(save.getByRole('button', { name: '保存登录信息' })).toBeVisible();
+  await expect(save.getByRole('button', { name: '更新密码' })).toHaveCount(0);
+  await expect(save.getByText(httpOrigin, { exact: true })).toBeVisible();
+  await confirmSavedHint(run, 'reverse-user');
+  const saved = (await run.ask({ type: 'items' })).items.filter(({ account }) => account === 'reverse-user');
+  expect(saved).toHaveLength(2);
+  const records = [];
+  for (const item of saved) records.push((await run.ask({ type: 'detail', itemId: item.id })).secret);
+  expect(records.find(({ url }) => url === httpOrigin)?.password).toBe('http-reverse-secret');
+  expect(records.find(({ url }) => url === httpsPairOrigin)?.password).toBe('https-reverse-secret');
 });

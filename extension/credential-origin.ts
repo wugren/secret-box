@@ -3,7 +3,7 @@ import suffixList from './public-suffix-list.dat?raw';
 export function originOf(url: string): string | null {
   try {
     const value = new URL(url);
-    return value.protocol === 'https:' ? value.origin : null;
+    return value.protocol === 'https:' || value.protocol === 'http:' ? value.origin : null;
   } catch {
     return null;
   }

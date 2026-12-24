@@ -796,7 +796,7 @@ async function handle(command: VaultCommand, panelId?: string): Promise<unknown>
       if (pending.result?.state === 'saved') return { kind: 'duplicate' };
       const manualHint = command.activeManualHintId && hints.get(command.activeManualHintId);
       if (!command.manual && ((manualHint && manualHint.pending === pending && !manualHint.browser && manualHint.expiresAt > Date.now()) ||
-          ((command.paypalVerifiedReturn || saveOffer) && (pending.result || pending.promptEdited)))) return { kind: 'manual-pending' };
+          (saveOffer && (pending.result || pending.promptEdited)))) return { kind: 'manual-pending' };
       const { action, matchedId } = await classify(pending);
       if (pendingByTab.get(target.tabId) !== pending || Date.now() >= pending.expiresAt) return { kind: 'unavailable' };
       if (action === 'none') {
