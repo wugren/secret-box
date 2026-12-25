@@ -185,10 +185,7 @@ export class MetadataSnapshotCache {
 
   async read(): Promise<SnapshotEntry[]> {
     await this.ready();
-    if (this.snapshot) {
-      this.scheduleRevalidate();
-      return this.snapshot.entries;
-    }
+    if (this.snapshot) return this.snapshot.entries;
     return this.readRemote();
   }
 

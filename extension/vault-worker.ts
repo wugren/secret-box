@@ -1,5 +1,6 @@
 import { newUuid, sealRecord, verifyPublicKeyFingerprint } from '../shared/vault/crypto';
 import { VaultError } from '../shared/vault/errors';
+import { vaultBucketId } from '../shared/vault/identity';
 import { buildSecret, buildSummary } from '../shared/vault/items';
 import { VaultSession } from '../shared/vault/session';
 import { PanelAccess } from './panel-access';
@@ -8,6 +9,8 @@ import type { ItemContainer, PasswordInput, StoredPointer } from '../shared/vaul
 import { originOf, passwordOriginMatch } from './credential-origin';
 import { MetadataSnapshotCache, pointerHead, sameHead, type SnapshotEntry, type SnapshotVersion } from './metadata-snapshot';
 import { IndexedDbSnapshotPersistence } from './snapshot-store';
+import { VaultCache, pointerHeadOf } from './vault-cache';
+import { IndexedDbVaultCachePersistence } from './vault-cache-store';
 import { pendingSiteCandidates, resolvePendingMatches, siteAccountCandidates } from './site-match';
 import type {
   AccountChoice, AutomaticFillChoice, Binding, Credentials, FillDecision, HintView, PasswordDetail, PopupItems, RankedAccountChoice, Result, SaveMode, SaveResult, SiteEpoch, Target,
@@ -15,7 +18,17 @@ import type {
 } from './protocol';
 import { accountSuggestionText, accountUseKey, HINT_TTL, INPUT_TTL, MINIMUM_GENERATED_PASSWORD_LENGTH,
   sameBinding, sameSiteEpoch, siteEpoch, validLoginCredentials } from './protocol';
-import { ZoneAccess, ZoneAuthorizationError } from './zone';
+import { isAuthorizationFailure, isZoneUnreachable, ZoneAccess, ZoneAuthorizationError } from './zone';
+
+type SessionSource = 'cache' | 'remote';
+
+function isGenerationConflict(error: unknown): boolean {
+  return error instanceof VaultError && error.code === 'conflict' && /代际/.test(error.message);
+}
+
+function isRetryableConflict(error: unknown): boolean {
+  return error instanceof VaultError && error.code === 'conflict' && /正在更新/.test(error.message);
+}
 
 type PreparedWrite = { record: ItemContainer; conditions: WriteConditions };
 type HintAccount = AutomaticFillChoice;
@@ -75,7 +88,11 @@ let permitCounter = 0;
 const accountUseRequests = new Map<number, (uses: Record<string, unknown>) => void>();
 let accountUseCounter = 0;
 let metadataCache: MetadataSnapshotCache | undefined;
+let vaultCache: VaultCache | undefined;
+let sessionSource: SessionSource | undefined;
+let verification: Promise<StoredPointer> | undefined;
 const snapshotPersistence = new IndexedDbSnapshotPersistence();
+const vaultCachePersistence = new IndexedDbVaultCachePersistence();
 
 function createMetadataCache(bindingId: string): MetadataSnapshotCache {
   return new MetadataSnapshotCache({
@@ -110,15 +127,16 @@ async function readListing(storage: VaultStorage): Promise<{ version: SnapshotVe
   throw new VaultError('conflict', '保险箱列表正在更新，请重试');
 }
 
-function reset(connectionInvalid = false) {
+function reset(connectionInvalid = false, generationChanged = false) {
   const revokedExpiry = expiresAt;
   revision++;
   clearTimeout(lockTimer);
   session?.lock();
   session = undefined;
+  sessionSource = undefined;
+  verification = undefined;
   expiresAt = 0;
   access = binding ? new ZoneAccess(binding.appOrigin) : undefined;
-  if (connectionInvalid) void metadataCache?.invalidate();
   hints.clear();
   staging.clear();
   generatedDrafts.clear();
@@ -127,11 +145,38 @@ function reset(connectionInvalid = false) {
   permits.clear();
   for (const respond of accountUseRequests.values()) respond({});
   accountUseRequests.clear();
-  if (binding && (revokedExpiry || connectionInvalid)) {
+  if (binding && (revokedExpiry || connectionInvalid || generationChanged)) {
     self.postMessage({
       channel: 'vault-session-reset', bindingId: binding.bindingId, connectionInvalid,
+      ...(generationChanged ? { generationChanged: true } : {}),
     } satisfies VaultSessionReset);
   }
+}
+
+async function invalidateLocalCaches(): Promise<void> {
+  const failures: unknown[] = [];
+  try {
+    await vaultCache?.invalidate();
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await metadataCache?.invalidate();
+  } catch (error) {
+    failures.push(error);
+  }
+  if (failures.length) throw failures[0];
+}
+
+async function secureReset(connectionInvalid = false, generationChanged = false): Promise<void> {
+  let failure: unknown;
+  try {
+    await invalidateLocalCaches();
+  } catch (error) {
+    failure = error;
+  }
+  reset(connectionInvalid, generationChanged);
+  if (failure) throw failure instanceof Error ? failure : new Error('本地密文缓存清除失败');
 }
 
 function expireSession(now = Date.now()) {
@@ -154,16 +199,48 @@ function sessionExpiry(panelId?: string) {
   return canRead(panelId) ? expiresAt : 0;
 }
 
+function createVaultCache(next: Binding): VaultCache | undefined {
+  if (!next.bindingId) return undefined;
+  return new VaultCache({
+    bindingId: next.bindingId,
+    bucketId: vaultBucketId(next.userId),
+    persistence: vaultCachePersistence,
+  });
+}
+
 function setBinding(next: Binding | null) {
   if (sameBinding(binding, next)) return;
   if (binding?.bindingId !== next?.bindingId) {
     const previous = metadataCache;
     metadataCache = next?.bindingId ? createMetadataCache(next.bindingId) : undefined;
-    void previous?.invalidate();
+    void previous?.invalidate().catch(() => undefined);
+    const previousVault = vaultCache;
+    vaultCache = next ? createVaultCache(next) : undefined;
+    // Rebinding rotates bindingId, so the old cache key can never be loaded again; invalidate retries and clears it best-effort.
+    void previousVault?.invalidate().catch(() => undefined);
   }
   reset();
   binding = next;
   access = next ? new ZoneAccess(next.appOrigin) : undefined;
+  if (next) prefetchVaultCache();
+}
+
+function prefetchVaultCache() {
+  const context = captureContext();
+  const cache = context.cache;
+  if (!cache) return;
+  void (async () => {
+    try {
+      await cache.ready();
+      if (!contextCurrent(context) || cache.snapshot) return;
+      const storage = await authorizedStorage();
+      if (!contextCurrent(context) || cache.snapshot) return;
+      await cache.refreshOnline(storage);
+    } catch (error) {
+      if (!contextCurrent(context)) return;
+      if (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError) await secureReset(true);
+    }
+  })().catch(() => undefined);
 }
 
 function applyPolicy(next: VaultPolicy) {
@@ -184,23 +261,26 @@ function checkRevision(expected: number) {
   if (revision !== expected) throw new Error('操作已失效，请重新开始');
 }
 
-async function authorizedStorage(force = false): Promise<VaultStorage> {
+async function authorizedStorage(): Promise<VaultStorage> {
   const current = binding;
   const currentAccess = access;
   const expected = revision;
+  const context = captureContext();
   if (!current || !currentAccess) throw new Error('请先连接 BuckyOS 保险箱');
   let account: Binding;
   try {
-    account = await currentAccess.account({ refresh: force });
+    account = await currentAccess.account();
   } catch (error) {
-    if (expected === revision && error instanceof ZoneAuthorizationError) reset(true);
+    if (contextCurrent(context) && (error instanceof ZoneAuthorizationError || isAuthorizationFailure(error))) {
+      await secureReset(true);
+    }
     throw error;
   }
-  checkRevision(expected);
   if (account.userId !== current.userId) {
-    reset(true);
+    if (contextCurrent(context)) await secureReset(true);
     throw new Error('BuckyOS 账号已切换，请重新绑定');
   }
+  checkRevision(expected);
   return currentAccess.storage(current.userId);
 }
 
@@ -222,24 +302,129 @@ async function unlockedSession(panelId?: string): Promise<VaultSession> {
   return current;
 }
 
-async function verifyCurrentSession(current: VaultSession, force = false): Promise<StoredPointer> {
+function cachedPointerFor(current: VaultSession): StoredPointer | undefined {
+  const snapshot = vaultCache?.snapshot;
+  if (!snapshot || snapshot.pointer.value.generation !== current.currentGeneration) return undefined;
+  return {
+    value: snapshot.pointer.value,
+    version: snapshot.pointer.head.version,
+    etag: snapshot.pointer.head.etag,
+    objId: snapshot.pointer.head.objId,
+  };
+}
+
+async function recoverVaultCache(current: VaultSession): Promise<StoredPointer | undefined> {
   const expected = revision;
-  const storage = await authorizedStorage(force);
-  if (current !== session || current.isLocked) throw new Error('请先解锁保险箱');
-  let pointer: StoredPointer;
+  const context = captureContext();
+  const cache = context.cache;
+  if (!cache) return undefined;
+  let storage: VaultStorage;
   try {
-    pointer = await storage.requireActivePointer(current.currentGeneration);
+    storage = await authorizedStorage();
   } catch (error) {
-    if (error instanceof VaultError && error.code === 'conflict') {
-      void metadataCache?.invalidate();
-      reset();
+    if (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError) {
+      if (contextCurrent(context)) await secureReset(true);
+      throw error;
+    }
+    if (isZoneUnreachable(error)) {
+      if (contextCurrent(context)) return undefined;
+      throw error;
     }
     throw error;
   }
-  checkRevision(expected);
-  if (current !== session || current.isLocked) throw new Error('保险箱已锁定');
+  if (current !== session || current.isLocked || revision !== expected) throw new Error('操作已失效，请重新开始');
+  let snapshot;
+  try {
+    snapshot = await cache.refreshOnline(storage);
+  } catch (error) {
+    if (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError) {
+      if (contextCurrent(context)) await secureReset(true);
+      throw error;
+    }
+    if (isZoneUnreachable(error)) {
+      if (contextCurrent(context)) return undefined;
+      throw error;
+    }
+    throw error;
+  }
+  if (!snapshot) return undefined;
+  if (snapshot.pointer.value.generation !== current.currentGeneration) {
+    if (contextCurrent(context)) await secureReset(false, true);
+    throw new VaultError('conflict', '保险箱代际已变更，请重新加载并解锁');
+  }
+  if (current !== session || current.isLocked || revision !== expected) throw new Error('操作已失效，请重新开始');
+  metadataCache?.observePointer({
+    value: snapshot.pointer.value, version: snapshot.pointer.head.version,
+    etag: snapshot.pointer.head.etag, objId: snapshot.pointer.head.objId,
+  });
+  return cachedPointerFor(current);
+}
+
+async function runOnlineVerificationNow(current: VaultSession): Promise<StoredPointer> {
+  if (current !== session || current.isLocked) throw new Error('请先解锁保险箱');
+  if (verification) {
+    const pointer = await verification;
+    if (current !== session || current.isLocked) throw new Error('保险箱已锁定');
+    return pointer;
+  }
+  const task = performOnlineVerification(current);
+  const tracked = task.finally(() => {
+    if (verification === tracked) verification = undefined;
+  });
+  verification = tracked;
+  void tracked.catch(() => undefined);
+  return await task;
+}
+
+async function performOnlineVerification(current: VaultSession): Promise<StoredPointer> {
+  const expected = revision;
+  const context = captureContext();
+  let storage: VaultStorage;
+  try {
+    storage = await authorizedStorage();
+  } catch (error) {
+    if (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError) {
+      if (contextCurrent(context)) await secureReset(true);
+    }
+    throw error;
+  }
+  if (current !== session || current.isLocked || revision !== expected) throw new Error('操作已失效，请重新开始');
+  let pointer: StoredPointer;
+  try {
+    pointer = await storage.requireActivePointer(current.currentGeneration);
+    if (pointer.value.generation !== current.currentGeneration) {
+      throw new VaultError('conflict', '保险箱代际已变更，请重新加载并解锁');
+    }
+  } catch (error) {
+    if (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError) {
+      if (contextCurrent(context)) await secureReset(true);
+      throw error instanceof ZoneAuthorizationError ? error : new ZoneAuthorizationError('BuckyOS 登录已失效，请重新登录后再连接');
+    }
+    if (error instanceof VaultError && error.code === 'conflict') {
+      if (contextCurrent(context) && isGenerationConflict(error)) await secureReset(false, true);
+      throw error;
+    }
+    throw error;
+  }
+  if (current !== session || current.isLocked || revision !== expected) throw new Error('保险箱已锁定');
   metadataCache?.observePointer(pointer);
   return pointer;
+}
+
+async function verifyCurrentSession(current: VaultSession): Promise<StoredPointer> {
+  const expected = revision;
+  if (current !== session || current.isLocked) throw new Error('请先解锁保险箱');
+  if (sessionSource === 'cache') {
+    let cached = cachedPointerFor(current);
+    if (!cached) {
+      cached = await recoverVaultCache(current);
+      if (!cached) throw new Error('本地缓存已清除，请联网后重试');
+    }
+    checkRevision(expected);
+    if (current !== session || current.isLocked) throw new Error('保险箱已锁定');
+    return cached;
+  }
+  return await runOnlineVerificationNow(current);
 }
 
 async function prioritizeAccounts<T extends HintAccount>(accounts: T[], epoch: SiteEpoch): Promise<T[]> {
@@ -292,10 +477,29 @@ async function currentSiteMetadata(): Promise<SnapshotEntry[]> {
   return await cache.read();
 }
 
-async function freshSiteMetadata(): Promise<SnapshotEntry[]> {
-  const cache = metadataCache;
+async function freshSiteMetadata(cache = metadataCache): Promise<SnapshotEntry[]> {
   if (!cache) throw new Error('请先连接 BuckyOS 保险箱');
   return await cache.readFresh();
+}
+
+interface BindingContext {
+  revision: number;
+  binding: Binding | null;
+  cache: VaultCache | undefined;
+  metadata: MetadataSnapshotCache | undefined;
+}
+
+function captureContext(): BindingContext {
+  return { revision, binding, cache: vaultCache, metadata: metadataCache };
+}
+
+function contextCurrent(context: BindingContext): boolean {
+  return binding === context.binding && vaultCache === context.cache && metadataCache === context.metadata;
+}
+
+async function invalidateContextCache(context: BindingContext): Promise<void> {
+  if (!contextCurrent(context) || !context.cache) return;
+  await context.cache.invalidate();
 }
 
 async function matches(pending: Pending, rows?: SnapshotEntry[]): Promise<{ matchedId?: string; choices: HintAccount[]; preferredUpdateId?: string }> {
@@ -466,29 +670,64 @@ function generatedFor(pending: Pending) {
 }
 
 async function writePrepared(storage: VaultStorage, prepared: PreparedWrite, pending: Pending,
-  beforeCommit: () => Promise<void>, mode: SaveMode): Promise<SaveResult> {
+  beforeCommit: () => Promise<void>, mode: SaveMode, context: BindingContext): Promise<SaveResult> {
   const { record, conditions } = prepared;
   const saved: SaveResult = { state: 'saved', message: mode === 'new' ? '已加密保存' : '密码已更新' };
   async function confirmed() {
-    const existing = await storage.readContainer(record.generation_id, record.item_id).catch(() => null);
-    return existing?.value.record_version_id === record.record_version_id;
+    try {
+      const existing = await storage.readContainer(record.generation_id, record.item_id);
+      return existing?.value.record_version_id === record.record_version_id;
+    } catch (error) {
+      if (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError) {
+        if (contextCurrent(context)) await secureReset(true);
+        throw error;
+      }
+      return false;
+    }
+  }
+  async function invalidateWithWarning(): Promise<string> {
+    try {
+      await invalidateContextCache(context);
+      return saved.message;
+    } catch {
+      return `${saved.message}；本地缓存清理失败，请重新解锁`;
+    }
   }
   if (pending.result?.state === 'unknown' && await confirmed()) {
-    metadataCache?.scheduleRevalidate(true);
-    return saved;
+    if (contextCurrent(context)) context.metadata?.scheduleRevalidate(true);
+    return { ...saved, message: await invalidateWithWarning() };
   }
   try {
     const written = await storage.writeActiveContainer(record.generation_id, record, conditions, false, beforeCommit);
-    await applyWrittenSnapshot(record, written.pointer);
+    if (!contextCurrent(context)) return saved;
+    await applyWrittenSnapshot(context.metadata, record, written.pointer);
+    if (!context.cache) return saved;
+    const applied = await context.cache.applyWrite(record, written).catch(() => false);
+    if (!applied) return { ...saved, message: await invalidateWithWarning() };
     return saved;
   } catch (error) {
     if (error instanceof VaultError && error.code === 'conflict') {
       if (await confirmed()) {
-        metadataCache?.scheduleRevalidate(true);
-        return saved;
+        if (contextCurrent(context)) context.metadata?.scheduleRevalidate(true);
+        return { ...saved, message: await invalidateWithWarning() };
       }
       if (pending.result?.state === 'unknown') {
-        return { state: 'unknown', message: '代际或条目已变化。无法确认原写入，请在网页 App 核对。' };
+        let pointer: StoredPointer | null;
+        try {
+          pointer = await storage.readPointer();
+        } catch (readError) {
+          if (isAuthorizationFailure(readError) || readError instanceof ZoneAuthorizationError) {
+            if (contextCurrent(context)) await secureReset(true);
+            throw readError;
+          }
+          await invalidateContextCache(context).catch(() => undefined);
+          return { state: 'unknown', message: '代际或条目已变化。无法确认原写入，请在网页 App 核对。' };
+        }
+        if (!pointer || pointer.value.generation !== record.generation_id) {
+          if (contextCurrent(context)) await secureReset(false, true);
+          throw new VaultError('conflict', '保险箱代际已变更，请重新加载并解锁');
+        }
+        return { state: 'unknown', message: `代际或条目已变化。无法确认原写入，请在网页 App 核对。${await invalidateContextCache(context).then(() => '', () => '；本地缓存清理失败，请重新解锁')}` };
       }
       if (mode === 'update') pending.sealed = undefined;
     }
@@ -496,8 +735,7 @@ async function writePrepared(storage: VaultStorage, prepared: PreparedWrite, pen
   }
 }
 
-async function applyWrittenSnapshot(record: ItemContainer, pointer: PointerHead | undefined): Promise<void> {
-  const cache = metadataCache;
+async function applyWrittenSnapshot(cache: MetadataSnapshotCache | undefined, record: ItemContainer, pointer: PointerHead | undefined): Promise<void> {
   if (!cache) return;
   if (record.container_version !== 2 || !pointer) {
     cache.scheduleRevalidate(true);
@@ -506,6 +744,50 @@ async function applyWrittenSnapshot(record: ItemContainer, pointer: PointerHead 
   const head: SnapshotVersion = { generation: record.generation_id, ...pointer };
   const applied = await cache.applyWrite(record.metadata, record.record_version_id, head).catch(() => false);
   if (!applied) cache.scheduleRevalidate(true);
+}
+
+async function refreshCacheForWrite(current: VaultSession): Promise<void> {
+  if (sessionSource !== 'cache') return;
+  const expected = revision;
+  const context = captureContext();
+  let storage: VaultStorage;
+  try {
+    storage = await authorizedStorage();
+  } catch (error) {
+    if (contextCurrent(context) && (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError)) {
+      await secureReset(true);
+    }
+    throw error;
+  }
+  if (current !== session || current.isLocked || revision !== expected) throw new Error('操作已失效，请重新开始');
+  let pointer: StoredPointer;
+  try {
+    pointer = await storage.requireActivePointer(current.currentGeneration);
+  } catch (error) {
+    if (contextCurrent(context) && (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError)) {
+      await secureReset(true);
+    } else if (contextCurrent(context) && isGenerationConflict(error)) {
+      await secureReset(false, true);
+    }
+    throw error;
+  }
+  const cached = cachedPointerFor(current);
+  if (cached && cached.version === pointer.version && cached.etag === pointer.etag && cached.objId === pointer.objId) return;
+  try {
+    const snapshot = await vaultCache?.refreshOnline(storage);
+    if (!snapshot) throw new Error('本地缓存不可用，请联网后重试');
+    if (snapshot.pointer.value.generation !== current.currentGeneration) {
+      throw new VaultError('conflict', '保险箱代际已变更，请重新加载并解锁');
+    }
+  } catch (error) {
+    if (contextCurrent(context) && (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError)) {
+      await secureReset(true);
+    } else if (contextCurrent(context) && isGenerationConflict(error)) {
+      await secureReset(false, true);
+    }
+    throw error;
+  }
+  if (current !== session || current.isLocked || revision !== expected) throw new Error('操作已失效，请重新开始');
 }
 
 async function prepareUpdate(pending: Pending, choice: HintAccount): Promise<PreparedWrite> {
@@ -532,10 +814,13 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
     throw new Error('请先核对上次提交结果');
   }
   if (pending.result?.state === 'unknown' && !pending.result.retry) return pending.result;
-  const expected = revision;
+  const context = captureContext();
+  const expected = context.revision;
   const beforeCommit = async () => {
+    if (!contextCurrent(context)) throw new Error('操作已失效，请重新开始');
     // The storage method has captured its conditional pointer by this point.
-    const current = await classify(pending, await freshSiteMetadata());
+    const current = await classify(pending, await freshSiteMetadata(context.metadata));
+    if (!contextCurrent(context)) throw new Error('操作已失效，请重新开始');
     if (current.action !== mode || (mode === 'update' && !current.updates.some((choice) =>
       choice.id === pending.sealed?.record.item_id))) {
       throw new VaultError('conflict', '已有账号或保险箱状态已变化，请重新确认');
@@ -550,9 +835,14 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
   try {
     checkPending(hint, expected);
     const storage = await authorizedStorage();
+    if (!contextCurrent(context)) throw new Error('操作已失效，请重新开始');
+    if (session && !session.isLocked && sessionSource === 'cache') {
+      await refreshCacheForWrite(await unlockedSession());
+    }
     let prepared = pending.sealed;
     if (!prepared) {
-      const { action, updates } = await classify(pending, await freshSiteMetadata());
+      const { action, updates } = await classify(pending, await freshSiteMetadata(context.metadata));
+      if (!contextCurrent(context)) throw new Error('操作已失效，请重新开始');
       if (action === 'none') throw new Error('凭据已保存，无需再次写入');
       if (mode === 'new') {
         if (action !== 'new') throw new Error('账号已存在，请重新确认');
@@ -566,15 +856,41 @@ async function save(hint: Hint, mode: SaveMode, itemId?: string, automatic?: Aut
     }
     checkPending(hint, expected);
     pending.sealed = prepared;
-    pending.result = await writePrepared(storage, prepared, pending, beforeCommit, mode);
+    pending.result = await writePrepared(storage, prepared, pending, beforeCommit, mode, context);
   } catch (error) {
+    const authFailure = error instanceof ZoneAuthorizationError || isAuthorizationFailure(error);
+    const generationConflict = isGenerationConflict(error);
+    const retryableConflict = isRetryableConflict(error);
+    if (authFailure && contextCurrent(context)) await secureReset(true);
+    else if (generationConflict && contextCurrent(context) &&
+      (session !== undefined || context.cache?.snapshot !== undefined || context.metadata?.entries !== undefined)) {
+      await secureReset(false, true);
+    }
     const unknown = error instanceof VaultError && error.code === 'uncertain_state';
     const retry = pending.result?.state === 'unknown';
+    const unreachable = isZoneUnreachable(error) && !isAuthorizationFailure(error);
     pending.result = unknown || retry
       ? { state: 'unknown', retry: mode, message: '暂无法确认写入结果。可以重试同一操作或在网页 App 核对。' }
-      : { state: 'failed', message: `尚未保存。${error instanceof Error ? error.message : '请重试'}` };
+      : { state: 'failed', message: unreachable ? '尚未保存。需要联网后才能保存或更新'
+        : `尚未保存。${error instanceof Error ? error.message : '请重试'}` };
     // Before the retry prompt refreshes, align the snapshot with the server state that rejected the write.
-    if (pending.result.state !== 'unknown') await metadataCache?.revalidate({ force: true }).catch(() => undefined);
+    const resetClearedCaches = revision !== expected &&
+      (!context.cache || context.cache.snapshot === undefined) &&
+      (!context.metadata || context.metadata.entries === undefined);
+    if (contextCurrent(context) && !resetClearedCaches && !retryableConflict) {
+      if (pending.result.state !== 'unknown') {
+        await context.metadata?.revalidate({ force: true }).catch(() => undefined);
+        if (error instanceof VaultError && error.code === 'conflict' && !generationConflict) {
+          await invalidateContextCache(context).catch(() => {
+            pending.result = { ...pending.result!, message: `${pending.result!.message}；本地缓存清理失败，请重新解锁` };
+          });
+        }
+      } else {
+        await invalidateContextCache(context).catch(() => {
+          pending.result = { ...pending.result!, message: `${pending.result!.message}；本地缓存清理失败，请重新解锁` };
+        });
+      }
+    }
   }
   checkPending(hint, expected);
   if (pending.result.state === 'saved' || pending.result.state === 'unknown' && !pending.result.retry) {
@@ -599,8 +915,9 @@ async function handle(command: VaultCommand, panelId?: string): Promise<unknown>
     }
     case 'state': {
       const expiry = sessionExpiry(panelId);
+      const cacheBacked = expiry > 0 && sessionSource === 'cache';
       const pending = command.tabId === undefined ? undefined : pendingByTab.get(command.tabId);
-      if (!pending || pending.expiresAt <= Date.now()) return { expiresAt: expiry };
+      if (!pending || pending.expiresAt <= Date.now()) return { expiresAt: expiry, cacheBacked };
       const credentials = pending.credentials;
       const duplicate = !pending.result && canRead() &&
         (await classify(pending).catch(() => undefined))?.action === 'none' &&
@@ -608,44 +925,129 @@ async function handle(command: VaultCommand, panelId?: string): Promise<unknown>
       const pendingTab = !duplicate && pendingByTab.get(pending.target.tabId) === pending &&
         pending.expiresAt > Date.now() && pending.result?.state !== 'saved'
         ? { tabId: pending.target.tabId, origin: pending.target.origin } : undefined;
-      return { expiresAt: expiry, pendingTab };
+      return { expiresAt: expiry, pendingTab, cacheBacked };
     }
     case 'prepare-app-launch': {
       if (!binding || !access) throw new Error('请先连接密匣');
-      const expected = revision;
+      const context = captureContext();
       try {
         return await access.prepareAppLaunch(binding);
       } catch (error) {
-        if (expected === revision && error instanceof ZoneAuthorizationError) reset(true);
+        if (contextCurrent(context) && (error instanceof ZoneAuthorizationError || isAuthorizationFailure(error))) {
+          await secureReset(true);
+        }
         throw error;
       }
     }
-    case 'check-connection':
-      if (session && !session.isLocked) await verifyCurrentSession(session, true);
-      else await authorizedStorage(true);
-      return { expiresAt: sessionExpiry(panelId) };
+    case 'check-connection': {
+      const expiry = sessionExpiry(panelId);
+      return { expiresAt: expiry, cacheBacked: expiry > 0 && sessionSource === 'cache' };
+    }
     case 'lock': reset(); return null;
     case 'unlock': {
       if (![5, 15, 30, 60].includes(command.duration)) throw new Error('请选择有效的解锁时长');
-      const expected = revision;
-      const storage = await authorizedStorage();
-      const { pointer, keyring } = await readKeyring(storage);
-      const next = await VaultSession.unlock(storage, pointer, keyring, command.password);
-      let active: StoredPointer;
-      try {
-        await authorizedStorage();
+      const context = captureContext();
+      const expected = context.revision;
+      const cache = context.cache;
+      let next: VaultSession | undefined;
+      let source: SessionSource = 'remote';
+      let active: StoredPointer | undefined;
+      let localHit = false;
+      let unlockFailed: unknown;
+      if (cache) {
+        await cache.ready();
         checkRevision(expected);
-        active = await storage.requireActivePointer(next.currentGeneration);
-        checkRevision(expected);
-      } catch (error) {
-        next.lock();
-        throw error;
+        const snapshot = cache.snapshot;
+        if (snapshot) {
+          const pointer: StoredPointer = {
+            value: snapshot.pointer.value, version: snapshot.pointer.head.version,
+            etag: snapshot.pointer.head.etag, objId: snapshot.pointer.head.objId,
+          };
+          const keyring = {
+            value: snapshot.keyring.value, version: snapshot.keyring.head.version, etag: snapshot.keyring.head.etag,
+          };
+          try {
+            next = await VaultSession.unlock(cache.storage(), pointer, keyring, command.password);
+            if (!contextCurrent(context)) {
+              next.lock();
+              throw new Error('操作已失效，请重新开始');
+            }
+            source = 'cache';
+            active = pointer;
+            localHit = true;
+          } catch (error) {
+            if (error instanceof VaultError && error.code === 'unlock_failed') unlockFailed = error;
+            else if (error instanceof VaultError && (error.code === 'invalid_envelope' || error.code === 'storage_unavailable')) {
+              if (contextCurrent(context)) await cache.invalidate();
+            } else throw error;
+          }
+        }
       }
+      if (!next) {
+        try {
+          const storage = await authorizedStorage();
+          const { pointer, keyring } = await readKeyring(storage);
+          checkRevision(expected);
+          const cacheNow = context.cache;
+          let snapshot = null;
+          if (cacheNow) {
+            try {
+              snapshot = await cacheNow.refreshOnline(storage);
+            } catch (error) {
+              if (isAuthorizationFailure(error) || error instanceof ZoneAuthorizationError) {
+                if (contextCurrent(context)) await secureReset(true);
+                throw error;
+              }
+              if (error instanceof VaultError && error.code === 'conflict' && contextCurrent(context)) {
+                await cacheNow.invalidate();
+              }
+            }
+            checkRevision(expected);
+          }
+          if (snapshot && cacheNow) {
+            const pointerNow: StoredPointer = {
+              value: snapshot.pointer.value, version: snapshot.pointer.head.version,
+              etag: snapshot.pointer.head.etag, objId: snapshot.pointer.head.objId,
+            };
+            const keyringNow = {
+              value: snapshot.keyring.value, version: snapshot.keyring.head.version, etag: snapshot.keyring.head.etag,
+            };
+            next = await VaultSession.unlock(cacheNow.storage(), pointerNow, keyringNow, command.password);
+            if (!contextCurrent(context)) {
+              next.lock();
+              throw new Error('操作已失效，请重新开始');
+            }
+            source = 'cache';
+            active = pointerNow;
+          } else {
+            next = await VaultSession.unlock(storage, pointer, keyring, command.password);
+            source = 'remote';
+            let activePointer: StoredPointer;
+            try {
+              await authorizedStorage();
+              checkRevision(expected);
+              activePointer = await storage.requireActivePointer(next.currentGeneration);
+              checkRevision(expected);
+            } catch (error) {
+              next.lock();
+              throw error;
+            }
+            active = activePointer;
+          }
+        } catch (error) {
+          if (unlockFailed && isZoneUnreachable(error) && !isAuthorizationFailure(error)) throw unlockFailed;
+          throw error;
+        }
+      }
+      checkRevision(expected);
+      if (!contextCurrent(context)) throw new Error('操作已失效，请重新开始');
+      if (!next || !active) throw new Error('操作已失效，请重新开始');
       session?.lock();
       session = next;
-      metadataCache?.observePointer(active);
+      sessionSource = source;
       expiresAt = Date.now() + command.duration * 60_000;
       scheduleLock();
+      if (!localHit) metadataCache?.observePointer(active);
       return { expiresAt };
     }
     case 'items': {
@@ -960,6 +1362,7 @@ self.addEventListener('message', (event: MessageEvent<{ id: number; request: Vau
     return;
   }
   const expected = revision;
+  const commandContext = captureContext();
   // A dismissal can arrive while the stage is queued or while its metadata read is pending.
   if (request.command.type === 'submission-stage') staging.add(request.command);
   async function execute() {
@@ -969,6 +1372,9 @@ self.addEventListener('message', (event: MessageEvent<{ id: number; request: Vau
       result = { value: await handle(request.command, request.panelId) };
       checkRevision(expected);
     } catch (error) {
+      if (contextCurrent(commandContext) && (error instanceof ZoneAuthorizationError || isAuthorizationFailure(error))) {
+        await secureReset(true).catch(() => undefined);
+      }
       result = { error: error instanceof Error ? error.message : '保险箱操作失败' };
     } finally {
       if (request.command.type === 'submission-stage') staging.delete(request.command);

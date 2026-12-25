@@ -13,7 +13,6 @@ const hintId = params.get('unlock') ?? undefined;
 const fillId = params.get('fill') ?? undefined;
 const connectionDraftKey = 'buckyosConnectionDraft';
 const offscreenUrl = chrome.runtime.getURL('offscreen.html');
-const connectionCheckInterval = 10_000;
 // Only a successful state response with binding: null confirms an unbound vault.
 const emptyState: Omit<PopupState, 'binding'> & { binding?: PopupState['binding'] } = { expiresAt: 0 };
 
@@ -36,6 +35,7 @@ function Popup() {
   const [error, setError] = useState('');
   const [connectionError, setConnectionError] = useState('');
   const [notice, setNotice] = useState('');
+  const [cacheBacked, setCacheBacked] = useState(false);
   const viewRevision = useRef(0);
   const reloadRevision = useRef(0);
   const deadline = useRef(0);
@@ -64,6 +64,7 @@ function Popup() {
 
   function lockView() {
     clearSensitive();
+    setCacheBacked(false);
     setToolbarTarget(undefined);
     setPassword('');
     setState((current) => ({ binding: current.binding, expiresAt: 0 }));
@@ -93,6 +94,7 @@ function Popup() {
       setToolbarTarget((current) => current ?? next.toolbarTarget);
       setToolbarAccounts(expiresAt ? next.toolbarAccounts : undefined);
     }
+    setCacheBacked(next.cacheBacked === true && expiresAt > 0);
     setState({ binding: next.binding, expiresAt, pendingSite: next.pendingSite });
   }
 
@@ -205,8 +207,6 @@ function Popup() {
 
   useEffect(() => {
     if (hintId) return;
-    let canceled = false;
-    let checking = false;
     function clearConnection(message: string) {
       lockView();
       setConnectionError(message);
@@ -215,6 +215,7 @@ function Popup() {
       if (message?.channel !== 'vault-session-reset' || sender.id !== chrome.runtime.id ||
           sender.url !== offscreenUrl || sender.tab || (binding && message.bindingId !== binding.bindingId)) return;
       if (message.connectionInvalid) clearConnection('BuckyOS 登录已失效或账号已切换，请重新登录或连接。');
+      else if (message.generationChanged) clearConnection('保险箱代际已变更，请重新解锁');
       else if (deadline.current || !binding) lockView();
       else {
         // A delayed worker timeout may arrive after the local timer and during a fresh unlock.
@@ -223,24 +224,8 @@ function Popup() {
       }
       if (!binding) void reload().catch(() => setError('无法读取密匣状态，请重新打开密匣'));
     }
-    function checkConnection() {
-      const revision = viewRevision.current;
-      if (checking || !currentView(revision)) return;
-      checking = true;
-      void ask<{ expiresAt: number }>({ type: 'check-connection' }).then((next) => {
-        if (canceled || !currentView(revision)) return;
-        setConnectionError('');
-        if (next.expiresAt !== deadline.current) lockView();
-      }).catch((reason: unknown) => {
-        if (canceled || !currentView(revision)) return;
-        clearConnection(reason instanceof Error ? reason.message : '无法验证 BuckyOS 登录状态');
-      }).finally(() => { checking = false; });
-    }
-    const timer = unlocked ? window.setInterval(checkConnection, connectionCheckInterval) : undefined;
     chrome.runtime.onMessage.addListener(sessionReset);
     return () => {
-      canceled = true;
-      window.clearInterval(timer);
       chrome.runtime.onMessage.removeListener(sessionReset);
     };
   }, [binding?.bindingId, binding?.appOrigin, binding?.userId, state.expiresAt, unlocked]);
@@ -296,6 +281,7 @@ function Popup() {
     setPassword('');
     void run(async () => {
       await ask({ type: 'unlock', password: key, duration, hintId, fillId });
+      setConnectionError('');
       if (hintId) window.close();
       else if (revision === viewRevision.current) await reload(true);
     });
@@ -406,6 +392,7 @@ function Popup() {
     {error && <p role="alert" className="notice error">{error}</p>}
     {connectionError && connectionError !== error && <p role="alert" className="notice error">{connectionError}</p>}
     {notice && <p role="status" className="notice success">{notice}</p>}
+    {unlocked && cacheBacked && <p role="status" className="notice">当前使用本地缓存；保存或更新密码需要联网</p>}
     {binding === undefined ? !error && <p role="status" className="muted">正在读取密匣状态…</p> : <>
       {!hintId && (!binding || settings) && <form className="panel" onSubmit={bind}>
         <h2>{binding ? '连接保险箱' : '连接 BuckyOS 密匣'}</h2>

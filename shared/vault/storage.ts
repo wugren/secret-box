@@ -59,7 +59,7 @@ function assertTimestamp(value: unknown, label: string): string {
   return value;
 }
 
-function assertPointer(value: unknown): Pointer {
+export function parsePointer(value: unknown): Pointer {
   if (!isRecord(value) || value.format !== 'secret-vault-pointer' || value.pointer_version !== 1) {
     throw new VaultError('invalid_envelope', '保险箱指针格式或版本不受支持');
   }
@@ -203,7 +203,7 @@ export class VaultStorage {
       try {
         const stored = await this.readJson<unknown>(POINTER_KEY);
         if (!stored.objId) throw new VaultError('invalid_envelope', '活动指针缺少对象 ID');
-        return { ...stored, value: assertPointer(stored.value), objId: stored.objId };
+        return { ...stored, value: parsePointer(stored.value), objId: stored.objId };
       } catch (error) {
         if (error instanceof VaultError && error.code === 'not_found') {
           if (error.cause === MISSING_OBJECT_BYTES) continue;

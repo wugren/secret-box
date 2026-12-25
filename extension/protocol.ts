@@ -135,6 +135,7 @@ export type VaultSessionReset = {
   channel: 'vault-session-reset';
   bindingId: string | undefined;
   connectionInvalid: boolean;
+  generationChanged?: boolean;
   webOnly?: boolean;
 };
 export type AccountChoice = Pick<ItemSummary, 'id' | 'name' | 'account' | 'tag'> & { sourceOrigin?: string };
@@ -171,6 +172,7 @@ export interface PopupState {
   pendingSite?: string;
   toolbarTarget?: Omit<Target, 'formId'>;
   toolbarAccounts?: string[];
+  cacheBacked?: boolean;
 }
 
 export type SiteRequest =

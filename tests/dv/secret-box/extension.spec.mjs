@@ -223,7 +223,40 @@ const browserTest = test.extend({
       credentials_enable_service: nativePasswords, profile: { password_manager_enabled: nativePasswords },
     }));
     let context;
-    try {
+    let worker;
+    let extension;
+    let control;
+    let page;
+    const saveFrames = new Set();
+    const fixtureOrigins = [loginOrigin, otherOrigin, appOrigin, httpOrigin, httpsPairOrigin, unprotectedHttpOrigin, httpFrameOrigin, loopbackHttpOrigin, ...matchingOrigins];
+    const routeFixture = async (route) => {
+      const url = new URL(route.request().url());
+      if (!fixtureOrigins.includes(url.origin)) return route.abort();
+      if (route.request().resourceType() === 'fetch' || route.request().resourceType() === 'xhr') {
+        return route.fulfill({ status: url.pathname === '/api-fail' ? 400 : 200, body: '' });
+      }
+      const body = url.pathname === '/done' ? authenticated : url.pathname === '/outside' ? '<h1>Other page</h1>'
+        : url.searchParams.get('style') === 'manual' ? '<input id="user"><input id="other"><input id="custom-password" type="password" autocomplete="one-time-code">'
+        : url.pathname === '/password-step' ? '<main><form method="post" action="/done">' +
+            '<input id="password" type="password" autocomplete="current-password" required><button id="login">Sign in</button></form></main>'
+        : url.pathname === '/password-step-with-user' ? '<main><form method="post" action="/done">' +
+            '<input id="inside" name="entry_a" value="inside-account">' +
+            '<input id="password" type="password" autocomplete="current-password" required><button id="login">Sign in</button></form></main>'
+        : url.pathname === '/frame-login' ? loginHtml('native')
+        : url.pathname === '/frame-script-login' ? '<form id="login-form">' + scriptLoginFields +
+            '<a id="dologin" href="javascript:void(0)">登&nbsp;&nbsp;录</a></form><script>' +
+            'function login(){if(!["manual","unrelated","shortcut"].includes(' + JSON.stringify(url.searchParams.get('outcome')) + '))' +
+            'parent.postMessage("fixture-login-success", ' + JSON.stringify(otherOrigin) + ')}' +
+            'document.querySelector("#dologin").addEventListener("click",login);' +
+            'document.querySelector("#pwd").addEventListener("keydown", (event) =>' +
+            '{ if (event.key === "Enter") { event.preventDefault(); login() } });</script>'
+        : url.pathname === '/login-retry' ? loginHtml('native', 'fail')
+        : loginHtml(url.searchParams.get('style') ?? 'huawei', url.searchParams.get('outcome'), url.searchParams.get('lang'));
+      await route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+    };
+    const browserSave = (candidate) => candidate.url().startsWith(extension + '/hint.html?surface=save#');
+    const panelSave = (candidate) => candidate.url().startsWith(extension + '/hint.html?surface=panel&');
+    async function launch() {
       context = await chromium.launchPersistentContext(profile, {
         channel: 'chromium',
         headless: !nativeChooser,
@@ -233,55 +266,30 @@ const browserTest = test.extend({
           ...(nativeChooser ? ['--force-renderer-accessibility', '--lang=en-US'] : [])],
         viewport: { width: 1024, height: 768 },
       });
-      const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker', { timeout: 15_000 });
-      const extension = 'chrome-extension://' + new URL(worker.url()).hostname;
-      await worker.evaluate(() => { chrome.action.openPopup = undefined; });
-      const fixtureOrigins = [loginOrigin, otherOrigin, appOrigin, httpOrigin, httpsPairOrigin, unprotectedHttpOrigin, httpFrameOrigin, loopbackHttpOrigin, ...matchingOrigins];
-      const routeFixture = async (route) => {
-        const url = new URL(route.request().url());
-        if (!fixtureOrigins.includes(url.origin)) return route.abort();
-        if (route.request().resourceType() === 'fetch' || route.request().resourceType() === 'xhr') {
-          return route.fulfill({ status: url.pathname === '/api-fail' ? 400 : 200, body: '' });
-        }
-        const body = url.pathname === '/done' ? authenticated : url.pathname === '/outside' ? '<h1>Other page</h1>'
-          : url.searchParams.get('style') === 'manual' ? '<input id="user"><input id="other"><input id="custom-password" type="password" autocomplete="one-time-code">'
-          : url.pathname === '/password-step' ? '<main><form method="post" action="/done">' +
-              '<input id="password" type="password" autocomplete="current-password" required><button id="login">Sign in</button></form></main>'
-          : url.pathname === '/password-step-with-user' ? '<main><form method="post" action="/done">' +
-              '<input id="inside" name="entry_a" value="inside-account">' +
-              '<input id="password" type="password" autocomplete="current-password" required><button id="login">Sign in</button></form></main>'
-          : url.pathname === '/frame-login' ? loginHtml('native')
-          : url.pathname === '/frame-script-login' ? '<form id="login-form">' + scriptLoginFields +
-              '<a id="dologin" href="javascript:void(0)">登&nbsp;&nbsp;录</a></form><script>' +
-              'function login(){if(!["manual","unrelated","shortcut"].includes(' + JSON.stringify(url.searchParams.get('outcome')) + '))' +
-              'parent.postMessage("fixture-login-success", ' + JSON.stringify(otherOrigin) + ')}' +
-              'document.querySelector("#dologin").addEventListener("click",login);' +
-              'document.querySelector("#pwd").addEventListener("keydown", (event) =>' +
-              '{ if (event.key === "Enter") { event.preventDefault(); login() } });</script>'
-          : url.pathname === '/login-retry' ? loginHtml('native', 'fail')
-          : loginHtml(url.searchParams.get('style') ?? 'huawei', url.searchParams.get('outcome'), url.searchParams.get('lang'));
-        await route.fulfill({ contentType: 'text/html; charset=utf-8', body });
-      };
       await context.route('https://**/*', routeFixture);
       await context.route('http://**/*', routeFixture);
-      const control = context.pages()[0];
+      worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker', { timeout: 15_000 });
+      extension = 'chrome-extension://' + new URL(worker.url()).hostname;
+      await worker.evaluate(() => { chrome.action.openPopup = undefined; });
+      control = context.pages()[0];
       await control.goto(extension + '/popup.html');
-      async function ask(message) {
-        const reply = await control.evaluate((request) => chrome.runtime.sendMessage(request), message);
-        if (reply?.error) throw new Error(reply.error);
-        return reply?.value;
-      }
-      await ask({ type: 'bind', appOrigin });
-      const page = await context.newPage();
-      const saveFrames = new Set();
-      const browserSave = (candidate) => candidate.url().startsWith(extension + '/hint.html?surface=save#');
-      const panelSave = (candidate) => candidate.url().startsWith(extension + '/hint.html?surface=panel&');
+      page = await context.newPage();
       page.on('framenavigated', (frame) => { if (panelSave(frame)) saveFrames.add(frame); });
       context.on('page', (candidate) => {
         const recordSave = () => { if (browserSave(candidate)) saveFrames.add(candidate); };
         candidate.on('domcontentloaded', recordSave);
         recordSave();
       });
+      saveFrames.clear();
+    }
+    try {
+      await launch();
+      async function ask(message) {
+        const reply = await control.evaluate((request) => chrome.runtime.sendMessage(request), message);
+        if (reply?.error) throw new Error(reply.error);
+        return reply?.value;
+      }
+      await ask({ type: 'bind', appOrigin });
       async function load(options = {}) {
         const url = new URL(options.origin ? options.origin + '/fixture-login' : huaweiLogin);
         await Promise.all(context.pages().filter(browserSave).map((candidate) => candidate.close()));
@@ -359,7 +367,17 @@ const browserTest = test.extend({
           return (await chrome.storage.session.get(key))[key];
         }, page.url());
       }
-      await use({ context, control, page, ask, frame, hints, saveFrames, waitForHint, load, fill, unlock, tracked, worker });
+      async function restart() {
+        await context.close();
+        await launch();
+      }
+      await use({
+        get context() { return context; },
+        get control() { return control; },
+        get page() { return page; },
+        get worker() { return worker; },
+        ask, frame, hints, saveFrames, waitForHint, load, fill, unlock, tracked, restart,
+      });
     } finally {
       await context?.close();
       await rm(profile, { recursive: true, force: true, maxRetries: 4 });
@@ -801,17 +819,19 @@ browserTest('PARITY-039 preserves an in-form username and uses a marked PSL user
   }
 });
 
-browserTest('PARITY-040 rejects a changed record after cross-origin confirmation is displayed', async ({ run }) => {
+browserTest('PARITY-040 cached toolbar fill uses the cached record without server rotation reads', async ({ run }) => {
   await run.unlock();
   await run.load({ style: 'manual', origin: otherOrigin });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
   const field = run.page.locator('#custom-password');
   await field.click();
+  const before = await fixtureCounts(run);
   await run.control.reload();
   await run.control.getByRole('button', { name: /Toolbar rotating record/ }).click();
   await run.control.getByRole('button', { name: '填入选中的密码字段' }).click();
   await run.control.getByRole('button', { name: '确认填充' }).click();
-  await expect(run.control.getByText(/条目已变化/u)).toBeVisible();
-  await expect(field).toHaveValue('');
+  await expect(field).toHaveValue('fixture-Old1!');
+  expectNoZoneReads(before, await fixtureCounts(run));
 });
 
 browserTest('PARITY-041 retries autofocus after loading known usernames and keeps the current WebAuthn password role', async ({ run }) => {
@@ -6954,6 +6974,12 @@ async function fixtureCounts(run) {
   }));
 }
 
+function expectNoZoneReads(before, after) {
+  expect(after.account.total).toBe(before.account.total);
+  expect(after.account.refresh).toBe(before.account.refresh);
+  expect(after.storage).toEqual(before.storage);
+}
+
 async function fixtureSignal(run, message) {
   await run.worker.evaluate((payload) => new Promise((resolve) => {
     const channel = new BroadcastChannel('dv-panel');
@@ -6986,6 +7012,104 @@ async function storedSnapshots(run) {
     } finally {
       database.close();
     }
+  });
+}
+
+async function openVaultCache(run, mode, action) {
+  return await run.control.evaluate(async ({ mode, action }) => {
+    if (mode === 'read' && !(await indexedDB.databases()).some(({ name }) => name === 'secret-box-vault-cache')) return null;
+    const opening = indexedDB.open('secret-box-vault-cache', 1);
+    opening.onupgradeneeded = () => {
+      if (!opening.result.objectStoreNames.contains('vaults')) opening.result.createObjectStore('vaults');
+    };
+    const database = await new Promise((resolve, reject) => {
+      opening.onsuccess = () => resolve(opening.result);
+      opening.onerror = () => reject(opening.error);
+    });
+    try {
+      if (!database.objectStoreNames.contains('vaults')) return null;
+      const transaction = database.transaction('vaults', mode);
+      const store = transaction.objectStore('vaults');
+      if (action.type === 'getAll') {
+        const request = store.getAll();
+        return await new Promise((resolve, reject) => {
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+      }
+      if (action.type === 'get') {
+        const request = store.get(action.key);
+        return await new Promise((resolve, reject) => {
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+      }
+      if (action.type === 'put') store.put(action.value, action.key);
+      else if (action.type === 'delete') store.delete(action.key);
+      await new Promise((resolve, reject) => {
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () => reject(transaction.error);
+      });
+      return true;
+    } finally {
+      database.close();
+    }
+  }, { mode, action });
+}
+
+async function storedVaultCaches(run) {
+  const values = await openVaultCache(run, 'readonly', { type: 'getAll' });
+  return (values ?? []).map((value) => ({
+    bindingId: value?.bindingId, schema: value?.schema, generation: value?.generation,
+    pointer: value?.pointer?.head, savedAt: value?.savedAt,
+    itemIds: Array.isArray(value?.items) ? value.items.map((item) => item.id) : [],
+  }));
+}
+
+async function storedVaultCacheText(run) {
+  return JSON.stringify(await openVaultCache(run, 'readonly', { type: 'getAll' }));
+}
+
+async function getVaultCacheEntry(run, bindingId) {
+  return await openVaultCache(run, 'readonly', { type: 'get', key: bindingId });
+}
+
+async function putVaultCacheEntry(run, bindingId, value) {
+  await openVaultCache(run, 'readwrite', { type: 'put', key: bindingId, value });
+}
+
+async function deleteVaultCacheEntry(run, bindingId) {
+  await openVaultCache(run, 'readwrite', { type: 'delete', key: bindingId });
+}
+
+async function setStoredOffline(run, value) {
+  await run.control.evaluate(async (offline) => {
+    const opening = indexedDB.open('dv-fixture-state', 1);
+    opening.onupgradeneeded = () => {
+      if (!opening.result.objectStoreNames.contains('flags')) opening.result.createObjectStore('flags');
+    };
+    const database = await new Promise((resolve, reject) => {
+      opening.onsuccess = () => resolve(opening.result);
+      opening.onerror = () => reject(opening.error);
+    });
+    try {
+      const transaction = database.transaction('flags', 'readwrite');
+      transaction.objectStore('flags').put(offline, 'offline');
+      await new Promise((resolve, reject) => {
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () => reject(transaction.error);
+      });
+    } finally {
+      database.close();
+    }
+  }, value);
+}
+
+async function closeOffscreen(run) {
+  await run.worker.evaluate(async () => {
+    await chrome.offscreen.closeDocument().catch(() => undefined);
   });
 }
 
@@ -7058,7 +7182,7 @@ browserTest('SN01 suggestions and save prompts render from the snapshot while se
   }
 });
 
-browserTest('SN02 first match persists the snapshot, a restarted worker matches locally and rebinding drops old data or a new generation drops old data', async ({ run }) => {
+browserTest('SN02 first match persists the snapshot, a restarted worker matches locally and rebinding drops old data', async ({ run }) => {
   test.setTimeout(120_000);
   expect(await storedSnapshots(run)).toEqual([]);
   await run.load({ style: 'native' });
@@ -7093,86 +7217,35 @@ browserTest('SN02 first match persists the snapshot, a restarted worker matches 
   await run.waitForHint(accountsTitle, 'alice');
   await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
   expect((await storedSnapshots(run))[0].bindingId).toBe(rebound.bindingId);
-
-  await run.ask({ type: 'unlock', password: master, duration: 5 });
-  const switched = await fixtureSnapshot(run, { action: 'newGeneration' });
-  expect(switched.generation).not.toBe(info.generation);
-  await run.ask({ type: 'unlock', password: master, duration: 5 });
-  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
-  await run.load({ style: 'native' });
-  await expect.poll(async () => {
-    const [snapshot] = await storedSnapshots(run);
-    return snapshot?.version.generation === switched.generation;
-  }).toBe(true);
-  expect((await storedSnapshots(run))[0].accounts).toEqual([]);
 });
 
-browserTest('SN03 version checks stay cheap until the server pointer advances, then refresh the snapshot', async ({ run }) => {
+browserTest('SN03 local snapshot reads stay local without background HEAD checks or metadata refresh', async ({ run }) => {
   test.setTimeout(120_000);
+  await stopPopupPolling(run);
   await run.unlock();
   await run.load({ style: 'native' });
   await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
   const baseline = await fixtureCounts(run);
+  const stable = await storedSnapshots(run);
   await fixtureSignal(run, { offset: 6_000 });
   await run.ask({ type: 'state', captureTarget: true });
-  await expect.poll(async () => (await fixtureCounts(run)).storage.readPointerHead).toBeGreaterThan(baseline.storage.readPointerHead);
-  let counts = await fixtureCounts(run);
-  expect(counts.storage.listPasswordMetadata).toBe(baseline.storage.listPasswordMetadata);
-  await run.ask({ type: 'state', captureTarget: true });
-  expect((await fixtureCounts(run)).storage.readPointerHead).toBe(counts.storage.readPointerHead);
-
-  const items = (await run.ask({ type: 'items' })).items;
-  const bobId = items.find(({ account }) => account === 'bob').id;
-  const conflictId = items.find(({ account }) => account === 'conflict').id;
-  const added = await fixtureSnapshot(run, { action: 'add', input: {
-    type: 'password', name: 'Late record', account: 'newcomer', password: 'fixture-N1!', url: loginOrigin, tag: 'fixture', note: '',
-  } });
-  await fixtureSnapshot(run, { action: 'update', id: bobId, input: {
-    type: 'password', name: 'Bob work', account: 'bob-renamed', password: 'fixture-B9!', url: loginOrigin, tag: 'fixture', note: '',
-  } });
-  await fixtureSnapshot(run, { action: 'delete', id: conflictId });
-  await fixtureSnapshot(run, { action: 'fail', head: true });
-  await fixtureSignal(run, { offset: 12_000 });
-  await run.load({ style: 'native' });
   await run.page.locator('#password').press('ArrowDown');
-  const staleHint = await run.waitForHint(accountsTitle, 'alice');
-  await expect(staleHint.locator('main')).not.toContainText('newcomer');
-  await fixtureSnapshot(run, { action: 'fail', head: false });
-  await run.ask({ type: 'check-connection' });
-  await expect.poll(async () => {
-    const [snapshot] = await storedSnapshots(run);
-    return snapshot?.accounts.includes('newcomer') && snapshot.accounts.includes('bob-renamed') &&
-      !snapshot.accounts.includes('conflict') && snapshot.entries.some(({ id }) => id === added.id);
-  }).toBe(true);
-  const refreshedInfo = await fixtureSnapshot(run, { action: 'info' });
-  const [refreshed] = await storedSnapshots(run);
-  expect(refreshed.version).toEqual({ generation: refreshedInfo.generation, ...refreshedInfo.pointer });
-  await run.load({ style: 'native' });
-  await run.page.locator('#password').press('ArrowDown');
-  const hint = await run.waitForHint(accountsTitle, 'newcomer');
-  await expect(hint.locator('main')).toContainText('bob-renamed');
-  await expect(hint.locator('main')).not.toContainText('conflict');
-
-  await run.load({ style: 'native' });
-  await fixtureSnapshot(run, { action: 'fail', listing: true, head: true });
-  try {
-    await fixtureSignal(run, { offset: 24_000 });
-    const stable = await storedSnapshots(run);
-    const beforeFailure = await fixtureCounts(run);
-    await run.ask({ type: 'state', captureTarget: true });
-    await expect.poll(async () => (await fixtureCounts(run)).storage.readPointerHead).toBeGreaterThan(beforeFailure.storage.readPointerHead);
-    expect(await storedSnapshots(run)).toEqual(stable);
-    await run.load({ style: 'native' });
-    await run.page.locator('#password').press('ArrowDown');
-    const stillLocal = await run.waitForHint(accountsTitle, 'newcomer');
-    await expect(stillLocal.locator('main')).toContainText('bob-renamed');
-  } finally {
-    await fixtureSnapshot(run, { action: 'fail', listing: false, head: false });
-  }
+  const hint = await run.waitForHint(accountsTitle, 'alice');
+  await expect(hint.locator('main')).toContainText('bob');
+  await run.ask({ type: 'items' });
+  const checked = await run.ask({ type: 'check-connection' });
+  expect(checked.expiresAt).toBeGreaterThan(Date.now());
+  expect(checked.cacheBacked).toBe(true);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  expect(await storedSnapshots(run)).toEqual(stable);
+  const counts = await fixtureCounts(run);
+  expectNoZoneReads(baseline, counts);
+  expect(counts.storage.readPointerHead).toBe(baseline.storage.readPointerHead);
 });
 
-browserTest('SN04 filling a stale snapshot record is rejected by the server and then uses the refreshed password', async ({ run }) => {
+browserTest('SN04 cached fill uses the cached record without server reads', async ({ run }) => {
   test.setTimeout(120_000);
+  await stopPopupPolling(run);
   await run.unlock();
   await run.load({ style: 'native' });
   await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
@@ -7184,23 +7257,14 @@ browserTest('SN04 filling a stale snapshot record is rejected by the server and 
     } });
     const stale = (await storedSnapshots(run))[0].entries.find(({ id }) => id === alice.id);
     expect(stale.recordVersion).not.toBe(updated.recordVersion);
+    const before = await fixtureCounts(run);
     await run.load({ style: 'native' });
     await run.page.locator('#password').press('ArrowDown');
     const hint = await run.waitForHint(accountsTitle, 'alice');
     await clickUntil(() => hint.getByRole('button', { name: /alice/u }).click(),
-      async () => (await hint.locator('main').innerText().catch(() => '')).includes('条目已变化'));
-    await expect(run.page.locator('#password')).toHaveValue('');
-
-    await fixtureSnapshot(run, { action: 'fail', head: false });
-    await run.ask({ type: 'check-connection' });
-    await expect.poll(async () => (await storedSnapshots(run))[0].entries.find(({ id }) => id === alice.id)?.recordVersion)
-      .toBe(updated.recordVersion);
-    await run.load({ style: 'native' });
-    await run.page.locator('#password').press('ArrowDown');
-    const refreshed = await run.waitForHint(accountsTitle, 'alice');
-    await clickUntil(() => refreshed.getByRole('button', { name: /alice/u }).click(),
-      async () => (await run.page.locator('#password').inputValue()) === 'fixture-A9!');
-    await expect(run.page.locator('#password')).toHaveValue('fixture-A9!');
+      async () => (await run.page.locator('#password').inputValue()) === secretFixtures.alice);
+    await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+    expectNoZoneReads(before, await fixtureCounts(run));
   } finally {
     await fixtureSnapshot(run, { action: 'fail', head: false });
   }
@@ -7242,7 +7306,7 @@ browserTest('SN05 a stale snapshot save is rejected as a duplicate, corrected to
   }
 });
 
-browserTest('SN06 connection checks force a fresh identity while local panels reuse the session; logout revokes access', async ({ run }) => {
+browserTest('SN06 local cache checks stay local; server logout is handled by the next server operation', async ({ run }) => {
   test.setTimeout(75_000);
   await stopPopupPolling(run);
   await run.unlock();
@@ -7253,35 +7317,40 @@ browserTest('SN06 connection checks force a fresh identity while local panels re
   await run.page.locator('#password').press('ArrowDown');
   await run.waitForHint(accountsTitle, 'alice');
   await run.ask({ type: 'items' });
-  const local = await fixtureCounts(run);
-  expect(local.account.refresh).toBe(before.account.refresh);
-  expect(local.account.total).toBeGreaterThan(before.account.total);
-
-  await run.ask({ type: 'check-connection' });
-  const checked = await fixtureCounts(run);
-  expect(checked.account.refresh).toBe(before.account.refresh + 1);
+  const checked = await run.ask({ type: 'check-connection' });
+  expect(checked.expiresAt).toBeGreaterThan(Date.now());
+  expect(checked.cacheBacked).toBe(true);
+  expectNoZoneReads(before, await fixtureCounts(run));
 
   await fixtureSignal(run, { logout: true });
-  await expect(run.ask({ type: 'check-connection' })).rejects.toThrow(/BuckyOS 会话已失效/);
+  const stillLocal = await run.ask({ type: 'check-connection' });
+  expect(stillLocal.expiresAt).toBeGreaterThan(Date.now());
+  await expect(run.ask({ type: 'bind', appOrigin })).rejects.toThrow(/失效|登录/);
   expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
   expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
   await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
 });
 
-browserTest('SN07 an account switch is detected on the next connection check and revokes access', async ({ run }) => {
-  test.setTimeout(75_000);
+browserTest('SN07 an account switch is handled by the next server operation and revokes access', async ({ run }) => {
+  test.setTimeout(150_000);
   await stopPopupPolling(run);
   await run.unlock();
   await run.load({ style: 'native' });
   await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
   await fixtureSignal(run, { switchAccount: true });
-  await expect(run.ask({ type: 'check-connection' })).rejects.toThrow(/BuckyOS 账号已切换/);
+  expect((await run.ask({ type: 'items' })).locked).toBe(false);
+  await run.fill('switched-account', 'switched-pass-1!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'switched-account');
+  await save.getByRole('button', { name: '保存登录信息' }).click().catch(() => undefined);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
   expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
   expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
   await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
 });
 
-browserTest('SN08 writes update the snapshot immediately and version checks stay throttled without new polling', async ({ run }) => {
+browserTest('SN08 writes update the snapshot immediately; local reads never issue version HEAD checks', async ({ run }) => {
   test.setTimeout(120_000);
   await stopPopupPolling(run);
   await run.unlock();
@@ -7290,18 +7359,11 @@ browserTest('SN08 writes update the snapshot immediately and version checks stay
   const baseline = await fixtureCounts(run);
   await run.ask({ type: 'unlock', password: master, duration: 5 });
   await run.ask({ type: 'items' });
-  let counts = await fixtureCounts(run);
-  expect(counts.storage.listPasswordMetadata).toBe(baseline.storage.listPasswordMetadata);
-
   await fixtureSignal(run, { offset: 6_000 });
   await run.ask({ type: 'state', captureTarget: true });
-  await expect.poll(async () => (await fixtureCounts(run)).storage.readPointerHead).toBeGreaterThan(baseline.storage.readPointerHead);
-  counts = await fixtureCounts(run);
-  expect(counts.storage.listPasswordMetadata).toBe(baseline.storage.listPasswordMetadata);
-  await run.ask({ type: 'state', captureTarget: true });
-  expect((await fixtureCounts(run)).storage.readPointerHead).toBe(counts.storage.readPointerHead);
-  await run.page.waitForTimeout(1_200);
-  expect((await fixtureCounts(run)).storage.readPointerHead).toBe(counts.storage.readPointerHead);
+  await run.page.waitForTimeout(500);
+  let counts = await fixtureCounts(run);
+  expectNoZoneReads(baseline, counts);
 
   await run.fill('fresh-account', 'fresh-password');
   await run.page.locator('#login').click();
@@ -7317,10 +7379,881 @@ browserTest('SN08 writes update the snapshot immediately and version checks stay
   await fixtureSignal(run, { offset: 24_000 });
   await run.load({ style: 'native' });
   await run.ask({ type: 'state', captureTarget: true });
-  await expect.poll(async () => (await fixtureCounts(run)).storage.readPointerHead).toBeGreaterThan(saved.storage.readPointerHead);
-  expect((await fixtureCounts(run)).storage.listPasswordMetadata).toBe(saved.storage.listPasswordMetadata);
+  await run.page.waitForTimeout(500);
+  counts = await fixtureCounts(run);
+  expect(counts.storage.readPointerHead).toBe(saved.storage.readPointerHead);
+  expect(counts.storage.listPasswordMetadata).toBe(saved.storage.listPasswordMetadata);
 });
 
+
+browserTest('DV01 offline unlock reads cached list/detail/copy and fills after browser restart', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  const onlineItems = (await run.ask({ type: 'items' })).items;
+  const alice = onlineItems.find(({ account }) => account === 'alice');
+  expect(alice).toBeTruthy();
+  const cacheText = await storedVaultCacheText(run);
+  for (const forbidden of [master, secretFixtures.alice, secretFixtures.bob, 'fixture note']) {
+    expect(cacheText).not.toContain(forbidden);
+  }
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await run.ask({ type: 'lock' });
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await run.restart();
+  await run.load({ style: 'native' });
+  const { toolbarTarget } = await run.ask({ type: 'state', captureTarget: true });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect(run.ask({ type: 'unlock', password: 'wrong-master-password', duration: 5 })).rejects.toThrow(/主密码错误/);
+  const before = await fixtureCounts(run);
+  const unlocked = await run.ask({ type: 'unlock', password: master, duration: 5 });
+  expect(unlocked.expiresAt).toBeGreaterThan(Date.now());
+  const state = await run.ask({ type: 'state' });
+  expect(state.cacheBacked).toBe(true);
+  const checked = await run.ask({ type: 'check-connection' });
+  expect(checked).toMatchObject({ expiresAt: unlocked.expiresAt, cacheBacked: true });
+  const items = await run.ask({ type: 'items' });
+  expect(items.locked).toBe(false);
+  expect(items.items.map(({ account }) => account)).toEqual(expect.arrayContaining(['alice', 'bob']));
+  const detail = await run.ask({ type: 'detail', itemId: alice.id });
+  expect(detail.secret.password).toBe(secretFixtures.alice);
+  await run.ask({ type: 'toolbar-fill', itemId: alice.id, target: toolbarTarget });
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+
+  await run.control.reload();
+  await run.control.evaluate(() => {
+    window.__copied = [];
+    Object.defineProperty(navigator, 'clipboard', { value: { async writeText(value) { window.__copied.push(value); } } });
+  });
+  const aliceRow = run.control.locator('.password-list .row').filter({ hasText: 'Alice personal' });
+  await expect(aliceRow).toBeVisible();
+  await aliceRow.click();
+  await expect(run.control.locator('.detail h2')).toHaveText('Alice personal');
+  await run.control.locator('.detail button').filter({ hasText: /^复制$/ }).last().click();
+  await expect.poll(async () => run.control.evaluate(() => window.__copied)).toContain(secretFixtures.alice);
+  expectNoZoneReads(before, await fixtureCounts(run));
+});
+
+browserTest('DV02 server pointer advances do not trigger automatic cache or metadata reads', async ({ run }) => {
+  test.setTimeout(120_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const before = await fixtureCounts(run);
+  const added = await fixtureSnapshot(run, { action: 'add', input: {
+    type: 'password', name: 'Late cache record', account: 'late-cache', password: 'fixture-L1!', url: loginOrigin, tag: 'fixture', note: '',
+  } });
+  const items = await run.ask({ type: 'items' });
+  expect(items.items.find(({ account }) => account === 'late-cache')).toBeUndefined();
+  const cached = (await storedVaultCaches(run))[0];
+  expect(cached.itemIds).not.toContain(added.id);
+  const checked = await run.ask({ type: 'check-connection' });
+  expect(checked.expiresAt).toBeGreaterThan(Date.now());
+  expect(checked.cacheBacked).toBe(true);
+  expectNoZoneReads(before, await fixtureCounts(run));
+});
+
+browserTest('DV02 authorization rejection waits for the next server operation and blocks offline fallback when cache is gone', async ({ run }) => {
+  test.setTimeout(120_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await fixtureSignal(run, { logout: true });
+  expect((await run.ask({ type: 'items' })).locked).toBe(false);
+  await expect(run.ask({ type: 'bind', appOrigin })).rejects.toThrow(/失效|登录/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await expect(run.ask({ type: 'unlock', password: master, duration: 5 })).rejects.toThrow(/无法连接|BuckyOS/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+});
+
+browserTest('DV02 account switch clears the encrypted cache on the next server operation', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await fixtureSignal(run, { switchAccount: true });
+  expect((await run.ask({ type: 'items' })).locked).toBe(false);
+  await run.fill('switch-account', 'switch-pass-1!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'switch-account');
+  await save.getByRole('button', { name: '保存登录信息' }).click().catch(() => undefined);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+});
+
+browserTest('DV02 direct unlock after master password change replaces old cache', async ({ run }) => {
+  test.setTimeout(120_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  const old = (await storedVaultCaches(run))[0];
+  const changed = await fixtureSnapshot(run, { action: 'newGeneration', legacy: true });
+  expect(changed.generation).not.toBe(old.generation);
+  const unlocked = await run.ask({ type: 'unlock', password: 'old', duration: 5 });
+  expect(unlocked.expiresAt).toBeGreaterThan(Date.now());
+  await expect.poll(async () => (await storedVaultCaches(run))[0]?.generation).toBe(changed.generation);
+  const items = await run.ask({ type: 'items' });
+  expect(items.locked).toBe(false);
+  await run.ask({ type: 'lock' });
+  await expect(run.ask({ type: 'unlock', password: master, duration: 5 })).rejects.toThrow(/主密码错误/);
+});
+
+browserTest('DV02 direct detail uses the cached record without server reads', async ({ run }) => {
+  test.setTimeout(120_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  const alice = (await run.ask({ type: 'items' })).items.find(({ account }) => account === 'alice');
+  const before = await fixtureCounts(run);
+  const updated = await fixtureSnapshot(run, { action: 'update', id: alice.id, input: {
+    type: 'password', name: 'Alice personal', account: 'alice', password: 'fixture-A7!', url: loginOrigin, tag: 'fixture', note: 'fixture note',
+  } });
+  const detail = await run.ask({ type: 'detail', itemId: alice.id });
+  expect(detail.secret.password).toBe(secretFixtures.alice);
+  expect(detail.recordVersion).not.toBe(updated.recordVersion);
+  expectNoZoneReads(before, await fixtureCounts(run));
+});
+
+browserTest('DV02 bucket 403 authorization failure clears cache on the next server operation and blocks offline fallback', async ({ run }) => {
+  test.setTimeout(120_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await fixtureSnapshot(run, { action: 'bucketAuth', status: 403 });
+  await expect(run.ask({ type: 'bind', appOrigin })).rejects.toThrow(/无法访问 BuckyOS 存储|登录已失效/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await expect(run.ask({ type: 'unlock', password: master, duration: 5 })).rejects.toThrow(/无法连接|BuckyOS/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  await fixtureSnapshot(run, { action: 'offline', value: false });
+  await expect(run.ask({ type: 'unlock', password: master, duration: 5 })).rejects.toThrow(/无法访问 BuckyOS 存储|登录已失效/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+});
+
+browserTest('DV02 bucket 401 during save clears cache and session', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await run.load({ style: 'native' });
+  await fixtureSnapshot(run, { action: 'bucketAuth', status: 401 });
+  await run.fill('bucket-fail-account', 'bucket-fail-pass!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'bucket-fail-account');
+  await save.getByRole('button', { name: '保存登录信息' }).click();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await fixtureSnapshot(run, { action: 'account', account: 'bucket-fail-account' })).toHaveLength(0);
+});
+
+browserTest('DV02 online uncertain write keeps session and retries after cache recovery', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await run.load({ style: 'native' });
+  await fixtureSnapshot(run, { action: 'uncertain', value: true });
+  await run.fill('uncertain-account', 'uncertain-pass-1!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'uncertain-account');
+  await save.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(save.getByText(/暂无法确认写入结果/)).toBeVisible();
+  expect((await run.ask({ type: 'state' })).expiresAt).toBeGreaterThan(Date.now());
+  const items = await run.ask({ type: 'items' });
+  expect(items.locked).toBe(false);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect(save.getByRole('button', { name: '重试保存' })).toBeVisible();
+  await fixtureSnapshot(run, { action: 'uncertain', value: false });
+  await save.getByRole('button', { name: '重试保存' }).click();
+  await expect(save.getByText('已加密保存')).toBeVisible();
+  const stored = await fixtureSnapshot(run, { action: 'account', account: 'uncertain-account' });
+  expect(stored).toHaveLength(1);
+  expect((await run.ask({ type: 'detail', itemId: stored[0].id })).secret.password).toBe('uncertain-pass-1!');
+});
+
+browserTest('DV02 online uncertain retry conflict refreshes cache after recovery', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await run.load({ style: 'native' });
+  await fixtureSnapshot(run, { action: 'uncertain', value: true });
+  await run.fill('retry-conflict', 'retry-pass-1!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'retry-conflict');
+  await save.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(save.getByText(/暂无法确认写入结果/)).toBeVisible();
+  const infoBefore = await fixtureSnapshot(run, { action: 'info' });
+  const recovered = await run.ask({ type: 'items' });
+  expect(recovered.locked).toBe(false);
+  await expect.poll(async () => (await storedVaultCaches(run))[0]?.pointer.version).toBe(infoBefore.pointer.version);
+  const external = await fixtureSnapshot(run, { action: 'add', input: {
+    type: 'password', name: 'External race', account: 'retry-conflict', password: 'external-pw', url: loginOrigin, tag: 'fixture', note: '',
+  } });
+  expect(external.pointer.version).not.toBe(infoBefore.pointer.version);
+  await fixtureSnapshot(run, { action: 'uncertain', value: false });
+  await save.getByRole('button', { name: '重试保存' }).click();
+  await expect(save.getByText(/代际或条目已变化/)).toBeVisible();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBeGreaterThan(Date.now());
+  const detail = await run.ask({ type: 'detail', itemId: external.id });
+  expect(detail.secret.password).toBe('external-pw');
+  await expect.poll(async () => (await storedVaultCaches(run))[0]?.pointer.version).toBe(external.pointer.version);
+});
+
+browserTest('DV02 online uncertain retry conflict on generation change resets stale cache', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await run.load({ style: 'native' });
+  await fixtureSnapshot(run, { action: 'uncertain', value: true });
+  await run.fill('generation-race', 'generation-pass-1!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'generation-race');
+  await save.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(save.getByText(/暂无法确认写入结果/)).toBeVisible();
+  const recovered = await run.ask({ type: 'items' });
+  expect(recovered.locked).toBe(false);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await fixtureSnapshot(run, { action: 'newGeneration' });
+  await fixtureSnapshot(run, { action: 'uncertain', value: false });
+  await save.getByRole('button', { name: '重试保存' }).click();
+  await expect.poll(async () => (await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await expect(run.ask({ type: 'unlock', password: master, duration: 5 })).rejects.toThrow(/无法连接|BuckyOS/);
+});
+
+browserTest('DV02 offline cache recovery failure keeps session and pending prompt', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await run.load({ style: 'native' });
+  await fixtureSnapshot(run, { action: 'uncertain', value: true });
+  await run.fill('recover-offline', 'recover-offline-pass!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'recover-offline');
+  await save.getByRole('button', { name: '保存登录信息' }).click();
+  await expect(save.getByText(/暂无法确认写入结果/)).toBeVisible();
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await expect(run.ask({ type: 'items' })).rejects.toThrow(/本地缓存已清除|联网/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBeGreaterThan(Date.now());
+  await expect(save.getByRole('button', { name: '重试保存' })).toBeVisible();
+  await fixtureSnapshot(run, { action: 'offline', value: false });
+  const recovered = await run.ask({ type: 'items' });
+  expect(recovered.locked).toBe(false);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await fixtureSnapshot(run, { action: 'uncertain', value: false });
+  await save.getByRole('button', { name: '重试保存' }).click();
+  await expect(save.getByText('已加密保存')).toBeVisible();
+});
+
+browserTest('DV02 online lock during in-flight save still updates cache', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await run.load({ style: 'native' });
+  await fixtureSnapshot(run, { action: 'holdCommit' });
+  const before = (await fixtureSnapshot(run, { action: 'info' })).commitAttempts;
+  try {
+    await run.fill('locked-save', 'locked-save-pass!');
+    await run.page.locator('#login').click();
+    const save = await run.waitForHint(saveTitle, 'locked-save');
+    await save.getByRole('button', { name: '保存登录信息' }).click();
+    await expect.poll(async () => (await fixtureSnapshot(run, { action: 'info' })).commitAttempts).toBeGreaterThan(before);
+    await run.ask({ type: 'lock' });
+    expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  } finally {
+    await fixtureSnapshot(run, { action: 'releaseCommit' });
+  }
+  const stored = await fixtureSnapshot(run, { action: 'account', account: 'locked-save' });
+  expect(stored).toHaveLength(1);
+  await expect.poll(async () => (await storedVaultCaches(run))[0]?.itemIds.includes(stored[0].id)).toBe(true);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await run.ask({ type: 'unlock', password: master, duration: 5 });
+  const detail = await run.ask({ type: 'detail', itemId: stored[0].id });
+  expect(detail.secret.password).toBe('locked-save-pass!');
+});
+
+browserTest('DV02 in-flight server operation auth rejection clears cache even with a queued lock', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await fixtureSnapshot(run, { action: 'holdAccount' });
+  let pending;
+  let lock;
+  try {
+    const before = await fixtureCounts(run);
+    pending = run.ask({ type: 'bind', appOrigin }).then(() => null, (error) => error.message);
+    await expect.poll(async () => (await fixtureCounts(run)).account.total).toBeGreaterThan(before.account.total);
+    lock = run.ask({ type: 'lock' });
+    await fixtureSignal(run, { logout: true });
+  } finally {
+    await fixtureSnapshot(run, { action: 'releaseAccount' });
+  }
+  expect(await pending).toMatch(/失效|登录/);
+  await lock;
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await expect(run.ask({ type: 'unlock', password: master, duration: 5 })).rejects.toThrow(/无法连接|BuckyOS/);
+});
+
+browserTest('DV03 offline writes fail clearly and synchronize after reconnect', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  const before = (await storedVaultCaches(run))[0];
+  await run.load({ style: 'native' });
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await expect(run.ask({ type: 'bind', appOrigin })).rejects.toThrow(/无法连接|BuckyOS|联网/);
+  await run.fill('offline-new', 'offline-pass-1!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'offline-new');
+  await expect(save.getByRole('button', { name: '保存登录信息' })).toBeVisible();
+  await clickSavePrompt(save, '保存登录信息', '尚未保存');
+  await expect(save.locator('main')).toContainText('需要联网后才能保存或更新');
+  expect(await fixtureSnapshot(run, { action: 'account', account: 'offline-new' })).toHaveLength(0);
+  expect((await storedVaultCaches(run))[0].itemIds).toEqual(before.itemIds);
+  await fixtureSnapshot(run, { action: 'offline', value: false });
+  await clickSavePrompt(save, '保存登录信息', '已加密保存');
+  const stored = await fixtureSnapshot(run, { action: 'account', account: 'offline-new' });
+  expect(stored).toHaveLength(1);
+  await expect.poll(async () => (await storedVaultCaches(run))[0]?.itemIds.includes(stored[0].id)).toBe(true);
+  const detail = await run.ask({ type: 'detail', itemId: stored[0].id });
+  expect(detail.secret.password).toBe('offline-pass-1!');
+});
+
+browserTest('DV03 offline update of an existing password fails clearly and succeeds after reconnect', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  const alice = (await run.ask({ type: 'items' })).items.find(({ account }) => account === 'alice');
+  const before = await fixtureSnapshot(run, { action: 'account', account: 'alice' });
+  await run.load({ style: 'native' });
+  await run.fill('alice', 'fixture-A8!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, '更新密码');
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await clickSavePrompt(save, '更新密码', '尚未保存');
+  await expect(save.locator('main')).toContainText('需要联网后才能保存或更新');
+  expect(await fixtureSnapshot(run, { action: 'account', account: 'alice' })).toEqual(before);
+  await fixtureSnapshot(run, { action: 'offline', value: false });
+  await clickSavePrompt(save, '更新密码', '密码已更新');
+  const after = await fixtureSnapshot(run, { action: 'account', account: 'alice' });
+  expect(after).toHaveLength(1);
+  expect(after[0].recordVersion).not.toBe(before[0].recordVersion);
+  const detail = await run.ask({ type: 'detail', itemId: alice.id });
+  expect(detail.secret.password).toBe('fixture-A8!');
+});
+
+browserTest('DV04 unbind and rebind clear cache and isolate another binding cache', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  const binding = (await run.ask({ type: 'state' })).binding;
+  const oldCache = (await storedVaultCaches(run))[0];
+  expect(oldCache.bindingId).toBe(binding.bindingId);
+  const oldSnapshot = await getVaultCacheEntry(run, binding.bindingId);
+  await run.ask({ type: 'unbind' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await run.ask({ type: 'bind', appOrigin });
+  const rebound = (await run.ask({ type: 'state' })).binding;
+  expect(rebound.bindingId).not.toBe(binding.bindingId);
+  await expect.poll(async () => (await storedVaultCaches(run)).some(({ bindingId }) => bindingId === rebound.bindingId)).toBe(true);
+  await putVaultCacheEntry(run, oldCache.bindingId, oldSnapshot);
+  await deleteVaultCacheEntry(run, rebound.bindingId);
+  await setStoredOffline(run, true);
+  await closeOffscreen(run);
+  await expect(run.ask({ type: 'unlock', password: master, duration: 5 })).rejects.toThrow(/无法连接|BuckyOS/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  const caches = await storedVaultCaches(run);
+  expect(caches.some(({ bindingId }) => bindingId === oldCache.bindingId)).toBe(true);
+  expect(caches.some(({ bindingId }) => bindingId === rebound.bindingId)).toBe(false);
+});
+
+browserTest('DV04 concurrent rebind during in-flight save keeps new binding cache isolated', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  const oldBinding = (await run.ask({ type: 'state' })).binding;
+  await run.load({ style: 'native' });
+  await run.fill('binding-race', 'binding-race-pass!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'binding-race');
+  await run.worker.evaluate(() => {
+    const original = chrome.storage.local.set.bind(chrome.storage.local);
+    self.__releasePolicySet = undefined;
+    let held = false;
+    chrome.storage.local.set = async (items) => {
+      if (!held && items && typeof items === 'object' && 'revision' in items && 'binding' in items) {
+        held = true;
+        await new Promise((resolve) => { self.__releasePolicySet = resolve; });
+      }
+      return original(items);
+    };
+  });
+  const rebind = run.ask({ type: 'bind', appOrigin });
+  await expect.poll(() => run.worker.evaluate(() => typeof self.__releasePolicySet === 'function')).toBe(true);
+  await fixtureSnapshot(run, { action: 'holdWrite' });
+  try {
+    const beforeWrite = (await fixtureSnapshot(run, { action: 'info' })).writeAttempts;
+    await save.getByRole('button', { name: '保存登录信息' }).click();
+    await expect(save.getByRole('button', { name: '保存登录信息' })).toBeDisabled();
+    await expect.poll(async () => (await fixtureSnapshot(run, { action: 'info' })).writeAttempts).toBeGreaterThan(beforeWrite);
+    await run.worker.evaluate(() => self.__releasePolicySet());
+    await rebind;
+    const rebound = (await run.ask({ type: 'state' })).binding;
+    expect(rebound.bindingId).not.toBe(oldBinding.bindingId);
+    await expect.poll(async () => (await storedVaultCaches(run)).some(({ bindingId }) => bindingId === rebound.bindingId)).toBe(true);
+    const caches = await storedVaultCaches(run);
+    expect(caches.some(({ bindingId }) => bindingId === oldBinding.bindingId)).toBe(false);
+  } finally {
+    await fixtureSnapshot(run, { action: 'releaseWrite' });
+  }
+  const rebound = (await run.ask({ type: 'state' })).binding;
+  expect(rebound.bindingId).not.toBe(oldBinding.bindingId);
+  await expect.poll(async () => (await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  const finalCaches = await storedVaultCaches(run);
+  expect(finalCaches.every(({ bindingId }) => bindingId === rebound.bindingId)).toBe(true);
+  expect(finalCaches.some(({ bindingId }) => bindingId === oldBinding.bindingId)).toBe(false);
+  await run.ask({ type: 'unlock', password: master, duration: 5 });
+  expect((await run.ask({ type: 'items' })).locked).toBe(false);
+});
+
+browserTest('DV05 corrupt cache falls back online and refills; offline corrupt cache refuses unlock', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  const binding = (await run.ask({ type: 'state' })).binding;
+  await run.ask({ type: 'lock' });
+  await putVaultCacheEntry(run, binding.bindingId, { bindingId: binding.bindingId, schema: 999, broken: true });
+  await closeOffscreen(run);
+  await run.ask({ type: 'unlock', password: master, duration: 5 });
+  await expect.poll(async () => (await storedVaultCaches(run))[0]?.schema).toBe(1);
+  await expect.poll(async () => (await storedVaultCaches(run))[0]?.itemIds.length ?? 0).toBeGreaterThan(0);
+  const items = await run.ask({ type: 'items' });
+  expect(items.items.map(({ account }) => account)).toEqual(expect.arrayContaining(['alice', 'bob']));
+  const alice = items.items.find(({ account }) => account === 'alice');
+  expect((await run.ask({ type: 'detail', itemId: alice.id })).secret.password).toBe(secretFixtures.alice);
+
+  await run.ask({ type: 'lock' });
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await putVaultCacheEntry(run, binding.bindingId, { bindingId: binding.bindingId, schema: 999, broken: true });
+  await closeOffscreen(run);
+  await expect(run.ask({ type: 'unlock', password: master, duration: 5 })).rejects.toThrow(/无法连接|BuckyOS/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+});
+
+browserTest('DV06 cache-backed popup shows local-cache status without polling and expiry still locks', async ({ run }) => {
+  test.setTimeout(120_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await run.ask({ type: 'lock' });
+  const page = run.control;
+  await page.clock.install();
+  await page.reload();
+  await expect(page.getByLabel('保险箱主密码')).toBeVisible();
+  const before = await fixtureCounts(run);
+  await page.getByLabel('保险箱主密码').fill(master);
+  await page.getByRole('button', { name: '解锁', exact: true }).click();
+  await expect(page.locator('.password-list .row').filter({ hasText: 'Alice personal' })).toBeVisible();
+  const notice = page.locator('.notice').filter({ hasText: '当前使用本地缓存' });
+  await expect(notice).toHaveText('当前使用本地缓存；保存或更新密码需要联网');
+  await expect(page.locator('.notice').filter({ hasText: '离线' })).toHaveCount(0);
+  const state = await run.ask({ type: 'state' });
+  expect(state.cacheBacked).toBe(true);
+  expect(state.expiresAt).toBeGreaterThan(Date.now());
+
+  await page.clock.fastForward(11_000);
+  await page.waitForTimeout(300);
+  await expect(page.locator('.password-list .row').filter({ hasText: 'Alice personal' })).toBeVisible();
+  await expect(notice).toBeVisible();
+  const after = await fixtureCounts(run);
+  expectNoZoneReads(before, after);
+  expect(after['check-connection']).toBe(before['check-connection']);
+  expect(await run.ask({ type: 'state' })).toMatchObject({ cacheBacked: true, expiresAt: state.expiresAt });
+  const checked = await run.ask({ type: 'check-connection' });
+  expect(checked).toMatchObject({ cacheBacked: true, expiresAt: state.expiresAt });
+
+  await page.getByRole('button', { name: '锁定', exact: true }).click();
+  await expect(page.getByLabel('保险箱主密码')).toBeVisible();
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  const again = await run.ask({ type: 'unlock', password: master, duration: 5 });
+  expect(again.expiresAt).toBeGreaterThan(Date.now());
+  await fixtureSignal(run, { offset: 6 * 60_000 });
+  await page.clock.fastForward(6 * 60_000);
+  await expect(page.getByLabel('保险箱主密码')).toBeVisible();
+  await expect.poll(async () => (await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect((await run.ask({ type: 'items' })).locked).toBe(true);
+});
+
+browserTest('DV06 cached listing does not wait for a hanging background online check', async ({ run }) => {
+  test.setTimeout(120_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await run.ask({ type: 'lock' });
+  await fixtureSnapshot(run, { action: 'holdAccount' });
+  try {
+    await run.ask({ type: 'unlock', password: master, duration: 5 });
+    const items = await Promise.race([
+      run.ask({ type: 'items' }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('items waited for a hanging online check')), 3000)),
+    ]);
+    expect(items.locked).toBe(false);
+    expect(items.items.map(({ account }) => account)).toEqual(expect.arrayContaining(['alice', 'bob']));
+    expect((await run.ask({ type: 'state' })).cacheBacked).toBe(true);
+  } finally {
+    await fixtureSnapshot(run, { action: 'releaseAccount' });
+  }
+});
+
+browserTest('017-DV01 cache-backed reads and hint, toolbar and automatic fills make no zone reads', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const before = await fixtureCounts(run);
+
+  await run.load({ style: 'prefilled' });
+  await run.page.locator('#password').click();
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+  await expect(run.page.locator('#user')).toHaveValue('alice');
+
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const hint = await run.waitForHint(accountsTitle, 'alice');
+  await clickUntil(() => hint.getByRole('button', { name: /alice/u }).click(),
+    async () => (await run.page.locator('#password').inputValue()) === secretFixtures.alice);
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+  await expect(run.page.locator('#user')).toHaveValue('alice');
+
+  const { toolbarTarget } = await run.ask({ type: 'state', captureTarget: true });
+  const alice = (await run.ask({ type: 'items' })).items.find(({ account }) => account === 'alice');
+  await run.page.locator('#user').fill('');
+  await run.page.locator('#password').fill('');
+  await run.ask({ type: 'toolbar-fill', itemId: alice.id, target: toolbarTarget });
+  await expect(run.page.locator('#password')).toHaveValue(secretFixtures.alice);
+
+  const detail = await run.ask({ type: 'detail', itemId: alice.id });
+  expect(detail.secret.password).toBe(secretFixtures.alice);
+  await run.control.reload();
+  await run.control.evaluate(() => {
+    window.__copied = [];
+    Object.defineProperty(navigator, 'clipboard', { value: { async writeText(value) { window.__copied.push(value); } } });
+  });
+  const aliceRow = run.control.locator('.password-list .row').filter({ hasText: 'Alice personal' });
+  await expect(aliceRow).toBeVisible();
+  await aliceRow.click();
+  await expect(run.control.locator('.detail h2')).toHaveText('Alice personal');
+  await run.control.locator('.detail button').filter({ hasText: /^复制$/ }).last().click();
+  await expect.poll(async () => run.control.evaluate(() => window.__copied)).toContain(secretFixtures.alice);
+
+  expectNoZoneReads(before, await fixtureCounts(run));
+});
+
+browserTest('017-DV04 server logout is handled by the next server operation', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const before = await fixtureCounts(run);
+  await fixtureSignal(run, { logout: true });
+  const items = await run.ask({ type: 'items' });
+  expect(items.locked).toBe(false);
+  const alice = items.items.find(({ account }) => account === 'alice');
+  expect((await run.ask({ type: 'detail', itemId: alice.id })).secret.password).toBe(secretFixtures.alice);
+  expect((await run.ask({ type: 'check-connection' })).expiresAt).toBeGreaterThan(Date.now());
+  expectNoZoneReads(before, await fixtureCounts(run));
+  await expect(run.ask({ type: 'bind', appOrigin })).rejects.toThrow(/失效|登录/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+});
+
+browserTest('017-DV04 server account switch is handled by the next server operation', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await fixtureSignal(run, { switchAccount: true });
+  expect((await run.ask({ type: 'items' })).locked).toBe(false);
+  await run.fill('next-op-account', 'next-op-pass-1!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'next-op-account');
+  await save.getByRole('button', { name: '保存登录信息' }).click().catch(() => undefined);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+  await expect(run.control.getByRole('alert').first()).toContainText(/失效|账号|登录/);
+});
+
+browserTest('017-DV04 server generation change is handled by the next server operation', async ({ run }) => {
+  test.setTimeout(180_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const alice = (await run.ask({ type: 'items' })).items.find(({ account }) => account === 'alice');
+  expect(alice).toBeTruthy();
+  await fixtureSnapshot(run, { action: 'newGeneration' });
+  await run.fill('generation-next', 'generation-next-pass!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'generation-next');
+  await save.getByRole('button', { name: '保存登录信息' }).click().catch(() => undefined);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
+  await expect(run.control.getByRole('alert').first()).toContainText(/代际|重新解锁|重新加载/);
+});
+
+browserTest('017-DV05 metadata snapshot reads stay local and writes update them immediately', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const before = await fixtureCounts(run);
+  await run.ask({ type: 'state', captureTarget: true });
+  await run.page.locator('#password').press('ArrowDown');
+  const hint = await run.waitForHint(accountsTitle, 'alice');
+  await expect(hint.locator('main')).toContainText('bob');
+  await run.ask({ type: 'items' });
+  await run.ask({ type: 'check-connection' });
+  expectNoZoneReads(before, await fixtureCounts(run));
+
+  await run.load({ style: 'native' });
+  await run.fill('snapshot-write', 'snapshot-write-pass!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'snapshot-write');
+  await clickSavePrompt(save, '保存登录信息', '已加密保存');
+  const info = await fixtureSnapshot(run, { action: 'info' });
+  await expect.poll(async () => {
+    const [snapshot] = await storedSnapshots(run);
+    return snapshot?.version.version === info.pointer.version &&
+      snapshot.accounts.filter((account) => account === 'snapshot-write').length === 1;
+  }).toBe(true);
+  await run.load({ style: 'native' });
+  await run.page.locator('#password').press('ArrowDown');
+  const updated = await run.waitForHint(accountsTitle, 'snapshot-write');
+  await expect(updated.locator('main')).toContainText('snapshot-write');
+});
+
+browserTest('017-DV06 corrupt metadata snapshot falls back online and refills', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const binding = (await run.ask({ type: 'state' })).binding;
+  await run.control.evaluate(async (bindingId) => {
+    const opening = indexedDB.open('secret-box-metadata', 1);
+    const database = await new Promise((resolve, reject) => {
+      opening.onsuccess = () => resolve(opening.result);
+      opening.onerror = () => reject(opening.error);
+    });
+    try {
+      const transaction = database.transaction('snapshots', 'readwrite');
+      transaction.objectStore('snapshots').put({ bindingId, schema: 999, broken: true }, bindingId);
+      await new Promise((resolve, reject) => {
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error);
+      });
+    } finally {
+      database.close();
+    }
+  }, binding.bindingId);
+  await closeOffscreen(run);
+  await run.load({ style: 'native' });
+  const before = await fixtureCounts(run);
+  await run.page.locator('#password').press('ArrowDown');
+  const hint = await run.waitForHint(accountsTitle, 'alice');
+  await expect(hint.locator('main')).toContainText('bob');
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  expect((await fixtureCounts(run)).storage.listPasswordMetadata).toBeGreaterThan(before.storage.listPasswordMetadata);
+});
+
+browserTest('017-DV04 update authorization failure clears cache and snapshot', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await run.fill('alice', 'updated-alice-pass!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, '更新密码');
+  await fixtureSignal(run, { logout: true });
+  await save.getByRole('button', { name: '更新密码' }).click().catch(() => undefined);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+});
+
+browserTest('017-DV04 opening the app with rejected authorization clears cache', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await launchGateway(run, 'expired');
+  const { binding } = await run.ask({ type: 'state' });
+  await expect(run.ask({ type: 'open-app', bindingId: binding.bindingId }))
+    .rejects.toThrow(/重新登录|失效|登录/);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+});
+
+browserTest('017-DV07 remote-added record survives local new save and later update', async ({ run }) => {
+  test.setTimeout(180_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  const remote = await fixtureSnapshot(run, { action: 'add', input: {
+    type: 'password', name: 'Remote added', account: 'remote-added', password: 'remote-added-pass!', url: loginOrigin, tag: 'fixture', note: '',
+  } });
+  await run.fill('local-new', 'local-new-pass!');
+  await run.page.locator('#login').click();
+  const saveNew = await run.waitForHint(saveTitle, 'local-new');
+  await clickSavePrompt(saveNew, '保存登录信息', '已加密保存');
+  const local = await fixtureSnapshot(run, { action: 'account', account: 'local-new' });
+  expect(local).toHaveLength(1);
+  await expect.poll(async () => {
+    const ids = (await storedVaultCaches(run))[0]?.itemIds ?? [];
+    return ids.includes(remote.id) && ids.includes(local[0].id);
+  }).toBe(true);
+  const items = await run.ask({ type: 'items' });
+  expect(items.items.map(({ account }) => account)).toEqual(expect.arrayContaining(['remote-added', 'local-new']));
+
+  await run.load({ style: 'native' });
+  await run.fill('remote-added', 'remote-added-pass-2!');
+  await run.page.locator('#login').click();
+  const saveUpdate = await run.waitForHint(saveTitle, '更新密码');
+  await clickSavePrompt(saveUpdate, '更新密码', '密码已更新');
+  const updated = await fixtureSnapshot(run, { action: 'account', account: 'remote-added' });
+  expect(updated).toHaveLength(1);
+  expect(updated[0].recordVersion).not.toBe(remote.recordVersion);
+  expect((await run.ask({ type: 'detail', itemId: remote.id })).secret.password).toBe('remote-added-pass-2!');
+});
+
+browserTest('017-DV07 retryable pointer conflict keeps cache and allows retry', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await fixtureSnapshot(run, { action: 'pointerConflict', value: true });
+  const save = await (async () => {
+    await run.fill('retryable-account', 'retryable-pass-1!');
+    await run.page.locator('#login').click();
+    return await run.waitForHint(saveTitle, 'retryable-account');
+  })();
+  try {
+    await clickSavePrompt(save, '保存登录信息', '尚未保存');
+    await expect(save.locator('main')).toContainText(/活动指针正在更新|请重试/);
+    expect((await storedVaultCaches(run)).length).toBe(1);
+    expect((await run.ask({ type: 'state' })).expiresAt).toBeGreaterThan(Date.now());
+    expect((await run.ask({ type: 'items' })).locked).toBe(false);
+    await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  } finally {
+    await fixtureSnapshot(run, { action: 'pointerConflict', value: false });
+  }
+  await clickSavePrompt(save, '保存登录信息', '已加密保存');
+  const stored = await fixtureSnapshot(run, { action: 'account', account: 'retryable-account' });
+  expect(stored).toHaveLength(1);
+});
+
+browserTest('017-DV07 write-path generation conflict resets session and cache', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await fixtureSnapshot(run, { action: 'writeGenerationConflict', value: true });
+  await run.fill('write-gen-account', 'write-gen-pass-1!');
+  await run.page.locator('#login').click();
+  const save = await run.waitForHint(saveTitle, 'write-gen-account');
+  await save.getByRole('button', { name: '保存登录信息' }).click().catch(() => undefined);
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
+  await expect(run.control.getByRole('alert').first()).toContainText(/代际|重新解锁|重新加载/);
+});
+
+browserTest('017-DV07 locked write-path generation conflict clears retained cache', async ({ run }) => {
+  test.setTimeout(150_000);
+  await stopPopupPolling(run);
+  await run.unlock();
+  await run.load({ style: 'native' });
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(1);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(1);
+  await fixtureSnapshot(run, { action: 'writeGenerationConflict', value: true });
+  await fixtureSnapshot(run, { action: 'holdWrite' });
+  const before = (await fixtureSnapshot(run, { action: 'info' })).writeAttempts;
+  try {
+    await run.fill('locked-gen-account', 'locked-gen-pass-1!');
+    await run.page.locator('#login').click();
+    const save = await run.waitForHint(saveTitle, 'locked-gen-account');
+    await save.getByRole('button', { name: '保存登录信息' }).click();
+    await expect.poll(async () => (await fixtureSnapshot(run, { action: 'info' })).writeAttempts).toBeGreaterThan(before);
+    await run.ask({ type: 'lock' });
+    expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+    expect((await storedVaultCaches(run)).length).toBe(1);
+  } finally {
+    await fixtureSnapshot(run, { action: 'releaseWrite' });
+  }
+  await expect.poll(async () => (await storedVaultCaches(run)).length).toBe(0);
+  await expect.poll(async () => (await storedSnapshots(run)).length).toBe(0);
+  expect((await run.ask({ type: 'state' })).expiresAt).toBe(0);
+  expect(await run.ask({ type: 'items' })).toEqual({ locked: true, items: [] });
+  await fixtureSnapshot(run, { action: 'offline', value: true });
+  await expect(run.ask({ type: 'unlock', password: master, duration: 5 })).rejects.toThrow(/无法连接|BuckyOS/);
+  await expect(run.control.getByRole('alert').first()).toContainText(/代际|重新解锁|重新加载/);
+});
 
 browserTest('UX-01 multilingual action, field and result labels recognize a Spanish login widget', async ({ run }) => {
   await run.unlock();

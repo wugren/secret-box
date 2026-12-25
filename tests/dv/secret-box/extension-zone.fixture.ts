@@ -4,8 +4,66 @@ import { buildSecret, buildSummary } from '../../../shared/vault/items';
 import type { VaultStorage, WriteConditions } from '../../../shared/vault/storage';
 import type { ItemContainer, PasswordInput, StoredObject, StoredPointer } from '../../../shared/vault/types';
 import type { Binding } from '../../../extension/protocol';
-import { ZoneAccess as RealZoneAccess, ZoneAuthorizationError } from '../../../extension/zone';
-export { ZoneAuthorizationError } from '../../../extension/zone';
+import { ZoneAccess as RealZoneAccess, ZoneAuthorizationError, ZoneUnavailableError } from '../../../extension/zone';
+export { ZoneAuthorizationError, ZoneUnavailableError, isAuthorizationFailure, isZoneUnreachable } from '../../../extension/zone';
+
+const FIXTURE_STATE_DB = 'dv-fixture-state';
+const FIXTURE_STATE_STORE = 'flags';
+let offlineValue: boolean | undefined;
+let offlineLoad: Promise<boolean> | undefined;
+
+function fixtureStateDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const opening = indexedDB.open(FIXTURE_STATE_DB, 1);
+    opening.onupgradeneeded = () => {
+      if (!opening.result.objectStoreNames.contains(FIXTURE_STATE_STORE)) opening.result.createObjectStore(FIXTURE_STATE_STORE);
+    };
+    opening.onsuccess = () => resolve(opening.result);
+    opening.onerror = () => reject(opening.error ?? new Error('fixture state db unavailable'));
+  });
+}
+
+async function readOffline(): Promise<boolean> {
+  if (offlineValue !== undefined) return offlineValue;
+  offlineLoad ??= (async () => {
+    try {
+      const database = await fixtureStateDb();
+      try {
+        const transaction = database.transaction(FIXTURE_STATE_STORE, 'readonly');
+        const request = transaction.objectStore(FIXTURE_STATE_STORE).get('offline');
+        return (await new Promise((resolve, reject) => {
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        })) === true;
+      } finally {
+        database.close();
+      }
+    } catch {
+      return false;
+    }
+  })().then((value) => {
+    offlineValue = value;
+    return value;
+  });
+  return await offlineLoad;
+}
+
+async function writeOffline(value: boolean): Promise<void> {
+  offlineValue = value;
+  offlineLoad = Promise.resolve(value);
+  const database = await fixtureStateDb();
+  try {
+    const transaction = database.transaction(FIXTURE_STATE_STORE, 'readwrite');
+    transaction.objectStore(FIXTURE_STATE_STORE).put(value, 'offline');
+    await new Promise<void>((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error);
+    });
+  } finally {
+    database.close();
+  }
+}
 
 const generation = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 // The DV worker runs in an isolated extension profile. Observe command names only.
@@ -15,11 +73,23 @@ let clockOffset = 0;
 Date.now = () => realNow() + clockOffset;
 let loginExpired = false;
 let accountSwitched = false;
+let bucketAuthStatus = 0;
+let uncertainWrite = false;
+let writeHold: Promise<void> | undefined;
+let releaseWriteHold: (() => void) | undefined;
+let writeAttempts = 0;
+let commitHold: Promise<void> | undefined;
+let releaseCommitHold: (() => void) | undefined;
+let commitAttempts = 0;
+let accountHold: Promise<void> | undefined;
+let releaseAccountHold: (() => void) | undefined;
 const panelReads = { items: 0, 'toolbar-accounts': 0, 'check-connection': 0 };
-const storageReads = { readPointerHead: 0, listPasswordMetadata: 0, readPointer: 0, readContainer: 0, listItemBindings: 0 };
+const storageReads = { readPointerHead: 0, listPasswordMetadata: 0, readPointer: 0, readContainer: 0, listItemBindings: 0, requireActivePointer: 0 };
 const accountReads = { total: 0, refresh: 0 };
 let listingFailure = false;
 let headFailure = false;
+let pointerConflict = false;
+let writeGenerationConflict = false;
 let snapshotHold: Promise<void> | undefined;
 let releaseSnapshotHold: (() => void) | undefined;
 self.addEventListener('message', ({ data }) => {
@@ -156,10 +226,49 @@ async function setup() {
   async function control(command: Record<string, unknown>) {
     switch (command.action) {
       case 'info':
-        return { pointer: pointerHead(), generation: activeGeneration, records: records.size };
+        return { pointer: pointerHead(), generation: activeGeneration, records: records.size, writeAttempts, commitAttempts };
+      case 'offline':
+        await writeOffline(command.value === true);
+        return true;
+      case 'bucketAuth':
+        bucketAuthStatus = command.status === 401 || command.status === 403 ? command.status : 0;
+        return true;
+      case 'uncertain':
+        uncertainWrite = command.value === true;
+        return true;
+      case 'holdWrite':
+        writeHold = new Promise<void>((resolve) => { releaseWriteHold = resolve; });
+        return true;
+      case 'releaseWrite':
+        releaseWriteHold?.();
+        releaseWriteHold = undefined;
+        writeHold = undefined;
+        return true;
+      case 'holdCommit':
+        commitHold = new Promise<void>((resolve) => { releaseCommitHold = resolve; });
+        return true;
+      case 'releaseCommit':
+        releaseCommitHold?.();
+        releaseCommitHold = undefined;
+        commitHold = undefined;
+        return true;
+      case 'holdAccount':
+        accountHold = new Promise<void>((resolve) => { releaseAccountHold = resolve; });
+        return true;
+      case 'releaseAccount':
+        releaseAccountHold?.();
+        releaseAccountHold = undefined;
+        accountHold = undefined;
+        return true;
       case 'fail':
         listingFailure = command.listing === true;
         headFailure = command.head === true;
+        return true;
+      case 'pointerConflict':
+        pointerConflict = command.value === true;
+        return true;
+      case 'writeGenerationConflict':
+        writeGenerationConflict = command.value === true;
         return true;
       case 'hold':
         snapshotHold = new Promise<void>((resolve) => { releaseSnapshotHold = resolve; });
@@ -226,11 +335,13 @@ async function setup() {
     },
     readPointer: async () => {
       await waitSnapshotGate();
+      if (pointerConflict) throw new VaultError('conflict', '活动指针正在更新，请重试');
       return pointer;
     },
     readKeyring: async () => ({ value: keyring, version: 1, etag: 'keyring' }),
     requireActivePointer: async () => {
       await waitSnapshotGate();
+      if (pointerConflict) throw new VaultError('conflict', '活动指针正在更新，请重试');
       return pointer;
     },
     listItemBindings: async () => {
@@ -269,6 +380,23 @@ async function setup() {
     },
     writeActiveContainer: async (_generation: string, record: ItemContainer, conditions: WriteConditions,
       _release: boolean, beforeCommit?: () => Promise<void>) => {
+      writeAttempts += 1;
+      if (uncertainWrite) throw new VaultError('uncertain_state', 'fixture uncertain write');
+      if (writeHold) await writeHold;
+      if (writeGenerationConflict) {
+        writeGenerationConflict = false;
+        const next = newUuid();
+        const created = await createKeyring(master, newUuid(), next);
+        keyring = created.keyring;
+        activeGeneration = next;
+        records.clear();
+        pointer = {
+          value: { format: 'secret-vault-pointer', pointer_version: 1, generation: next, updated_at: keyring.created_at },
+          version: 1, etag: 'pointer-new', objId: 'fixture-pointer-2',
+        };
+        throw new VaultError('conflict', '保险箱代际已变更，请重新加载并解锁');
+      }
+      if (_generation !== activeGeneration) throw new VaultError('conflict', '保险箱代际已变更，请重新加载并解锁');
       if (record.container_version === 2 && record.metadata.account === 'concurrent-new' && conditions.ifNoneMatch === '*' &&
           ![...records.keys()].some((id) => {
             const latestRecord = latest(id).value;
@@ -280,6 +408,8 @@ async function setup() {
       }
       const observedPointer = pointer.version;
       await beforeCommit?.();
+      commitAttempts += 1;
+      if (commitHold) await commitHold;
       if (record.container_version === 2 && record.metadata.account === 'conflict' && !conflictExercised) {
         conflictExercised = true;
         const input: PasswordInput = { type: 'password', name: 'Conflict fixture', account: 'conflict',
@@ -314,6 +444,8 @@ export class ZoneAccess {
   async account(options: { refresh?: boolean } = {}): Promise<Binding> {
     accountReads.total += 1;
     if (options.refresh === true) accountReads.refresh += 1;
+    if (await readOffline()) throw new ZoneUnavailableError('无法连接 BuckyOS，请检查网络后重试');
+    if (accountHold) await accountHold;
     if (loginExpired) throw new ZoneAuthorizationError('BuckyOS 会话已失效，请重新登录后再打开密匣');
     return { appOrigin: this.appOrigin, userId: accountSwitched ? 'fixture-account-2' : 'fixture-account',
       zoneHost: 'vault.example.test', label: 'Fixture' };
@@ -326,6 +458,13 @@ export class ZoneAccess {
         if (property === 'then') return undefined;
         const name = String(property);
         return async (...args: unknown[]) => {
+          if (await readOffline()) throw new VaultError('storage_unavailable', '无法访问 BuckyOS 存储');
+          if (bucketAuthStatus) {
+            throw new VaultError('storage_unavailable', '无法访问 BuckyOS 存储',
+              Object.assign(new Error(bucketAuthStatus === 403 ? 'Forbidden' : 'Unauthorized'), {
+                status: bucketAuthStatus, code: 'http_error', data: { status: bucketAuthStatus },
+              }));
+          }
           if (name in storageReads) storageReads[name as keyof typeof storageReads]++;
           if (unreadable && property === 'readContainer' && args[1] === unreadableId) {
             throw new VaultError('not_found', 'fixture record temporarily unavailable');

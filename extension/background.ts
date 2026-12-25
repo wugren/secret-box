@@ -2140,9 +2140,9 @@ async function handle(message: ExtensionRequest & { panelToken?: string }, sende
         }
       }
       const state = binding && await hasOrigin(binding.appOrigin)
-        ? await vault<{ expiresAt: number; pendingTab?: { tabId: number; origin: string } }>({ type: 'state', tabId: tab?.id }, binding, undefined, panelId)
-          .catch(() => ({ expiresAt: 0, pendingTab: undefined }))
-        : { expiresAt: 0, pendingTab: undefined };
+        ? await vault<{ expiresAt: number; pendingTab?: { tabId: number; origin: string }; cacheBacked?: boolean }>({ type: 'state', tabId: tab?.id }, binding, undefined, panelId)
+          .catch(() => ({ expiresAt: 0, pendingTab: undefined, cacheBacked: false }))
+        : { expiresAt: 0, pendingTab: undefined, cacheBacked: false };
       const tracked = state.pendingTab && await trackedLogin(state.pendingTab.tabId);
       const pendingTarget = manualPendingTarget(tracked);
       const pendingSite = state.pendingTab && pendingTarget && await siteAccess(saved, pendingTarget) ?
@@ -2154,7 +2154,8 @@ async function handle(message: ExtensionRequest & { panelToken?: string }, sende
           epoch: toolbarEpoch }, binding, { ...toolbarTarget, epoch: toolbarEpoch }, panelId)
           .catch(() => undefined);
       }
-      return { binding, toolbarTarget, toolbarAccounts, expiresAt: state.expiresAt, pendingSite } satisfies PopupState;
+      return { binding, toolbarTarget, toolbarAccounts, expiresAt: state.expiresAt, pendingSite,
+        cacheBacked: state.cacheBacked === true && state.expiresAt > 0 } satisfies PopupState;
     }
     case 'bind': {
       const appOrigin = appOriginOf(message.appOrigin);
