@@ -8,6 +8,7 @@ import { passwordStrength } from '../vault/format';
 import { missingMasterPasswordRules } from '../vault/master-password';
 import { Icon } from './Icons';
 import { ExtensionDownload } from './ExtensionDownload';
+import { RepoLink } from './RepoLink';
 
 interface LockScreenProps {
   mode: 'checking' | 'setup' | 'unlock';
@@ -64,7 +65,10 @@ export function LockScreen({ mode, identity, busy, error, onSignIn, onUnlock, on
 
   return (
     <section className="lock-screen">
-      <ExtensionDownload />
+      <div className="lock-top-actions">
+        <ExtensionDownload />
+        <RepoLink />
+      </div>
       <div className="lock-visual">
         <div className="lock-emblem">
           <div className="orbit orbit-1" />

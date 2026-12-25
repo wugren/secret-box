@@ -165,7 +165,7 @@ svg{display:block}
 .search-box input{width:100%;height:40px;padding-inline:40px 14px;border-radius:11px;background:var(--surface);border:1px solid var(--line);font-size:13px;transition:.2s}
 .search-box input:focus{border-color:rgba(94,234,212,.4);background:var(--surface2)}
 .search-box input::placeholder{color:var(--faint)}
-.top-actions{margin-inline-start:auto;display:flex;align-items:center;gap:10px}
+.top-actions{margin-inline-start:auto;display:flex;align-items:center;gap:10px;position:relative}
 .kbd{font-size:10px;color:var(--faint);border:1px solid var(--line2);border-radius:5px;padding:2px 6px;margin-inline-start:6px}
 .avatar{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;background:linear-gradient(135deg,#3b82f6,#8b5cf6);font-size:12px;font-weight:700;border:1px solid rgba(255,255,255,.12)}
 .content{padding:30px clamp(20px,3.4vw,44px) 60px;flex:1}
@@ -652,17 +652,29 @@ html:has(.overlay[open]){overflow:hidden}
   position:relative;display:flex;align-items:center;flex:none;
   background:var(--surface);border:1px solid var(--line2);border-radius:11px;
 }
-.lock-screen>.extension-download{position:absolute;top:16px;inset-inline-end:20px;z-index:3}
+.lock-top-actions{
+  position:absolute;top:16px;inset-inline-end:20px;z-index:3;
+  display:flex;align-items:center;gap:10px;
+}
+.top-actions .extension-download,.lock-top-actions .extension-download{position:static}
 .extension-download-link,.extension-help-toggle{
   display:flex;align-items:center;justify-content:center;min-width:38px;height:38px;
   color:var(--teal2);border-radius:10px;
 }
-.extension-download-link{gap:7px;padding-inline:12px;text-decoration:none;font-size:13px;font-weight:600;white-space:nowrap}
+.extension-download-link{padding:0;text-decoration:none}
 .extension-download svg{width:18px;height:18px}
 .extension-help-toggle{position:relative;color:var(--muted)}
 .extension-help-toggle::before{content:"";position:absolute;inset-inline-start:0;height:18px;border-inline-start:1px solid var(--line2)}
 .extension-download-link:hover,.extension-help-toggle:is(:hover,[aria-expanded=true]){background:#eef2ff;color:var(--teal2)}
 .extension-download :focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.repo-link{
+  display:flex;align-items:center;justify-content:center;flex:none;width:38px;height:38px;
+  color:var(--muted);background:var(--surface);border:1px solid var(--line2);border-radius:11px;
+  text-decoration:none;transition:.18s;
+}
+.repo-link svg{width:18px;height:18px}
+.repo-link:hover{background:#eef2ff;color:var(--teal2)}
+.repo-link:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 .extension-help{
   position:absolute;top:calc(100% + 10px);inset-inline-end:0;width:min(350px,calc(100vw - 44px));
   max-height:calc(100dvh - 84px);overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;
@@ -674,19 +686,11 @@ html:has(.overlay[open]){overflow:hidden}
 .extension-help li+li{margin-top:8px}
 .extension-help li::marker{color:var(--teal2);font-weight:600}
 .extension-help code{display:block;width:fit-content;margin-top:4px;padding:2px 6px;background:var(--surface3);border-radius:5px;user-select:all}
-@media(max-width:1100px){
-  .topbar .extension-download-link{padding:0}
-  .topbar .extension-download-link span{display:none}
-}
 @media(max-width:900px){
   .topbar:has(.extension-help){z-index:43}
 }
 @media(max-width:680px){
   .mobile-brand span{display:none}
-}
-@media(max-width:560px){
-  .lock-screen .extension-download-link{padding:0}
-  .lock-screen .extension-download-link span{display:none}
 }
 @media(max-width:480px){
   .btn.workspace-create-mobile{width:40px;height:40px;padding:0}

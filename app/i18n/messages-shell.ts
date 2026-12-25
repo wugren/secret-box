@@ -1,5 +1,10 @@
 // Translation order: zh-TW, en, ja, ko, fr, de, es, ru, ar.
 export const shellMessages = {
+  '在 GitHub 上查看项目': [
+    '在 GitHub 上檢視專案', 'View project on GitHub', 'GitHub でプロジェクトを表示', 'GitHub에서 프로젝트 보기',
+    'Voir le projet sur GitHub', 'Projekt auf GitHub ansehen', 'Ver el proyecto en GitHub',
+    'Посмотреть проект на GitHub', 'عرض المشروع على GitHub',
+  ],
   '下载浏览器扩展': [
     '下載瀏覽器擴充功能', 'Download browser extension', 'ブラウザー拡張機能をダウンロード', '브라우저 확장 프로그램 다운로드',
     'Télécharger l’extension du navigateur', 'Browsererweiterung herunterladen', 'Descargar extensión del navegador',

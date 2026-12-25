@@ -42,7 +42,6 @@ export function ExtensionDownload() {
         title={downloadLabel}
       >
         <Icon name="download" />
-        <span>{downloadLabel}</span>
       </a>
       <div ref={help}>
         <button

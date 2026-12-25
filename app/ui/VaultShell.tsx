@@ -26,6 +26,7 @@ import {
 } from '../vault/format';
 import { Icon } from './Icons';
 import { ExtensionDownload } from './ExtensionDownload';
+import { RepoLink } from './RepoLink';
 import { ItemCard } from './ItemCard';
 import { ItemDetailDialog, ItemEditorDialog, TagEditDialog } from './ItemDialog';
 import { ArticleWorkspace } from './ArticleWorkspace';
@@ -917,6 +918,7 @@ export function VaultShell({ identity, session, onLock }: VaultShellProps) {
             <div className="top-actions">
               {createButton(primaryWorkspace ? 'workspace-create-mobile' : 'management-create')}
               <ExtensionDownload />
+              <RepoLink />
               <div className="avatar">{initials || 'S'}</div>
             </div>
           </header>
